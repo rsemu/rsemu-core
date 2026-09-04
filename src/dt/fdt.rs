@@ -14,8 +14,30 @@
 //! `docs/platforms/riscv-virt.md` is explicit: the device tree is produced
 //! *mechanically from the realized machine graph*, because a topology that
 //! cannot describe itself is a topology that is only accidentally right. This
-//! module is the encoder half of that; [`dt`](super::dt) is the half that walks
-//! the machine.
+//! module is the encoder half of that.
+//!
+//! # The format is shared; the generator is not
+//!
+//! There is one of these and there are two generators, and that split is the
+//! design rather than an accident of who wrote what first.
+//!
+//! Chapter 5 describes a container: a header, a reservation block, a stream of
+//! begin/property/end tokens and an interned strings block. Not one byte of it
+//! knows what a hart or a GIC is, and every integer in it is big-endian
+//! whatever the guest's byte order is (§5.2) — an AArch64 guest reads this
+//! blob byte-swapped, as every device tree reader on every architecture always
+//! has. So a single encoder serves every board that will ever want one, and
+//! this file is it, behind `dev-fdt`.
+//!
+//! What is emphatically *not* shared is the thing that decides which nodes to
+//! write. [`dev::riscv::dt`](crate::dev::riscv::dt) wraps its peripherals in a
+//! `/soc` node, numbers interrupts in one cell out of a PLIC's source table
+//! and emits `riscv,isa`; [`dev::arm::dt`](crate::dev::arm::dt) puts its
+//! peripherals at the root, numbers interrupts in three cells out of a GIC —
+//! and *subtracts the base again*, so architectural id 33 is `<0 1 4>` — and
+//! emits a `psci` node. Those are two different documents that happen to be
+//! encoded the same way, and merging them would produce a generator with an
+//! architecture switch in every branch.
 //!
 //! # Shape of the API
 //!
@@ -89,9 +111,11 @@ impl FdtWriter {
         FdtWriter::default()
     }
 
-    /// Set the header's `boot_cpuid_phys` — the hart id the firmware entered on.
-    pub fn set_boot_cpu(&mut self, hartid: u32) {
-        self.boot_cpu = hartid;
+    /// Set the header's `boot_cpuid_phys` — the processor the client program
+    /// is entered on. A hart id on one board, an `MPIDR_EL1` affinity on
+    /// another; the format does not care which.
+    pub fn set_boot_cpu(&mut self, id: u32) {
+        self.boot_cpu = id;
     }
 
     /// Reserve a physical range so the client program leaves it alone (§5.3).
