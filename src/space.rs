@@ -448,6 +448,24 @@ mod monitor;
 mod region;
 mod store;
 
+/// The memory an idle-loop tracker asks about ([`core::idle`](crate::core::idle)),
+/// read without side effect.
+impl crate::core::idle::Memory for AddressSpace {
+    fn value(&self, addr: u64, width: u8) -> Option<u64> {
+        Width::from_bytes(u64::from(width)).and_then(|w| self.read(addr, w, MemAttrs::DEBUG).ok())
+    }
+
+    fn steady(&self, addr: u64, width: u8) -> bool {
+        Width::from_bytes(u64::from(width)).is_some_and(|w| self.steady_read(addr, w))
+    }
+
+    fn kind(&self, addr: u64, width: u8) -> crate::core::idle::StoreKind {
+        Width::from_bytes(u64::from(width)).map_or(crate::core::idle::StoreKind::Other, |w| {
+            self.store_kind(addr, w)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -999,6 +1017,19 @@ impl AddressSpace {
             .is_some_and(|v| v.steady_store(addr, width, value))
     }
 
+    /// What a `width` store at `addr` would hit, for
+    /// [`core::idle`](crate::core::idle): plain RAM, a device register whose
+    /// [`MemOps::plain_write`] vouches the write only stores, or anything
+    /// else (unmapped, straddling, combined, redirected, held by a
+    /// retopology).
+    #[must_use]
+    pub fn store_kind(&self, addr: u64, width: Width) -> crate::core::idle::StoreKind {
+        self.try_view()
+            .map_or(crate::core::idle::StoreKind::Other, |v| {
+                v.store_kind(addr, width)
+            })
+    }
+
     /// Read `width` bytes at `addr` and assemble them into a value using the
     /// target region's byte order.
     ///
@@ -1328,6 +1359,34 @@ impl SpaceView<'_> {
         };
         e.read_value(rel, width, MemAttrs::DEBUG)
             .is_ok_and(|old| old == value & mask)
+    }
+
+    /// [`AddressSpace::store_kind`] under this view.
+    #[must_use]
+    pub fn store_kind(&self, addr: u64, width: Width) -> crate::core::idle::StoreKind {
+        use crate::core::idle::StoreKind;
+        let Some(i) = self.locate(addr) else {
+            return StoreKind::Other;
+        };
+        let Some(e) = self.topo.flat.entry(i) else {
+            return StoreKind::Other;
+        };
+        let rel = addr - e.start();
+        if e.write_to().is_some() || e.run_len(rel) < width.bytes() {
+            return StoreKind::Other;
+        }
+        if e.is_direct_ram() {
+            return StoreKind::Ram;
+        }
+        let Some(leaf) = e.leaf() else {
+            return StoreKind::Other;
+        };
+        match leaf.target() {
+            FlatTarget::Io(ops, _) if ops.plain_write(leaf.offset_of(rel), width.bytes()) => {
+                StoreKind::Register
+            }
+            _ => StoreKind::Other,
+        }
     }
 
     /// Read `width` bytes at `addr` and assemble them into a value using the

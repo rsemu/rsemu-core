@@ -667,6 +667,25 @@ pub trait MemOps: fmt::Debug + Send + Sync {
         let _ = (offset, len);
         false
     }
+
+    /// Whether a write of the `len` bytes at region-relative `offset`, made
+    /// **now**, is *plain*: it only stores the value — no side effect, nothing
+    /// started, cleared or sent — a side-effect-free read of the same bytes
+    /// (`MemAttrs::DEBUG`) then answers everything the write changed in the
+    /// device, and the value has no say in how the device moves with time
+    /// (its rate, its events), so nothing outside the processor sees it while
+    /// it stands. So writes that leave the register reading what it read
+    /// before have changed nothing.
+    ///
+    /// What [`core::idle`](crate::core::idle) asks of a poll loop's stores to
+    /// a device: a loop that writes a configuration register and puts it back
+    /// every iteration (a kernel switching its protection on and off around
+    /// a system call) is as idle as one that never wrote it. `false` — the
+    /// default — disqualifies the loop.
+    fn plain_write(&self, offset: u64, len: u64) -> bool {
+        let _ = (offset, len);
+        false
+    }
 }
 
 /// One run of equally sized erase blocks inside a programmable region.

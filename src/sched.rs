@@ -1322,12 +1322,22 @@ impl TickCursor {
                 next = next.min(at.max(now));
             }
         }
-        // A device with an event this runnable has no live view of — one on
-        // a crystal another runnable shares — cannot be placed in its ticks:
-        // its event could fall anywhere, so it is taken to be now.
+        // A device this runnable has no live view of — one on a crystal
+        // another runnable shares, or on a tree the forest cannot convert to
+        // its ticks — is not caught up to the runnable's position at all:
+        // within the call an access catches it up to the position the
+        // scheduler last published (the round's start), and its own events
+        // bound the round and are delivered at its end
+        // (`Scheduler::arm_live_cursors`). So nothing the runnable can see of
+        // it moves with the runnable's own time, and it bounds no skip —
+        // unless it answers reads at each reader's own position
+        // (`LazyHandle::read_at_readers`), which do.
         let every = self.inner.every.lock().clone();
         for slot in every.iter().flat_map(|s| s.iter()) {
-            if slot.next_event_tick().is_some() && slot.cursor_deadline(now).is_none() {
+            if slot.read_at_readers.load(AtomicOrdering::Relaxed)
+                && slot.next_event_tick().is_some()
+                && slot.cursor_deadline(now).is_none()
+            {
                 return now;
             }
         }
@@ -6439,6 +6449,79 @@ mod tests {
             sched.forest().ticks(other).unwrap(),
             sched.forest().ticks(cpu).unwrap()
         );
+    }
+
+    /// Records what [`TickCursor::next_device_event`] answers at the start
+    /// of each budget.
+    struct Asker {
+        cursor: Arc<Mutex<Option<TickCursor>>>,
+        answers: Arc<Mutex<Vec<u64>>>,
+        total: u64,
+    }
+
+    impl Runnable for Asker {
+        fn run(&mut self, budget: Budget) -> Consumed {
+            let cursor = self.cursor.lock().clone().expect("wired");
+            self.answers
+                .lock()
+                .push(cursor.next_device_event(self.total));
+            self.total += budget.ticks;
+            Consumed::new(budget.ticks)
+        }
+    }
+
+    /// A device a runnable has no live view of — here, on a crystal two
+    /// runnables share — stands at the published position all round and is
+    /// delivered its events at the round's end, so it bounds no idle skip;
+    /// on a crystal of its own the runnable is told where the event falls.
+    #[test]
+    fn an_unarmed_device_does_not_bound_an_idle_skip() {
+        for shared in [true, false] {
+            let (mut sched, cpu, ppu) = nes_scheduler();
+            sched.add_lazy_device(
+                ppu,
+                Box::new(Ppu {
+                    next_event: Some(1_000_000),
+                    ..Ppu::default()
+                }),
+            );
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            let domains = if shared {
+                vec![
+                    cpu,
+                    sched.forest_mut().add_domain("cpu1", cpu, 1, 1).unwrap(),
+                ]
+            } else {
+                vec![cpu]
+            };
+            let mut wiring = Vec::new();
+            for domain in domains {
+                let cursor = Arc::new(Mutex::new(None));
+                let id = sched.add_runnable(
+                    domain,
+                    Box::new(Asker {
+                        cursor: Arc::clone(&cursor),
+                        answers: Arc::clone(&answers),
+                        total: 0,
+                    }),
+                );
+                wiring.push((id, cursor));
+            }
+            for (id, cursor) in &wiring {
+                *cursor.lock() = Some(sched.runnable_cursor(*id).unwrap());
+            }
+            sched.run_quantum().unwrap();
+            let answers = answers.lock().clone();
+            assert!(!answers.is_empty());
+            for at in answers {
+                if shared {
+                    assert_eq!(at, u64::MAX, "an unarmed device bounds nothing");
+                } else {
+                    // The PPU's dot 1 000 000 is a third as many CPU cycles.
+                    assert!(at > 0 && at < u64::MAX, "the armed device's event: {at}");
+                }
+            }
+        }
     }
 
     #[test]
