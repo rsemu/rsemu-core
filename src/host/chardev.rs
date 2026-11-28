@@ -89,6 +89,14 @@ pub trait CharDevice: Send + Sync + fmt::Debug {
     /// nothing.
     fn flush(&self) {}
 
+    /// Whether a byte is waiting for the guest, if the backend can say
+    /// without taking it. `None` — the default — for a backend that cannot
+    /// (a terminal): a device asked whether a read would take one then has
+    /// to assume it might ([`MemOps::steady_read`](crate::core::space::MemOps::steady_read)).
+    fn input_pending(&self) -> Option<bool> {
+        None
+    }
+
     /// One byte from the host, if there is one.
     fn read_byte(&self) -> Option<u8> {
         let mut byte = [0u8; 1];
@@ -218,6 +226,10 @@ impl CharPort {
 }
 
 impl CharDevice for CharPort {
+    fn input_pending(&self) -> Option<bool> {
+        Some(self.pending_input() > 0)
+    }
+
     fn read(&self, dst: &mut [u8]) -> usize {
         let mut state = self.state.lock();
         let mut taken = 0;

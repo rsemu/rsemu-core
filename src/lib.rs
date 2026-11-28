@@ -42,6 +42,7 @@ pub mod device;
 pub mod error;
 pub mod exec;
 pub mod hosts;
+pub mod idle;
 pub mod props;
 pub mod rand;
 pub mod record;

@@ -1140,6 +1140,10 @@ struct CursorInner {
     deadline: AtomicU64,
     /// The slots to catch up when that tick arrives.
     slots: Mutex<Option<Arc<[Arc<LazySlot>]>>>,
+    /// Every lazily-advanced device in the machine, live view or not — what
+    /// [`TickCursor::next_device_event`] asks whether anything at all is
+    /// pending.
+    every: Mutex<Option<Arc<[Arc<LazySlot>]>>>,
     /// *Unwind at your next block boundary* (`ROADMAP.md` §4.7). Carried here
     /// rather than on [`Budget`] because every runnable device is already
     /// handed a cursor and no core's signature has to change to consult one.
@@ -1196,6 +1200,7 @@ impl TickCursor {
                 ticks: AtomicU64::new(0),
                 deadline: AtomicU64::new(u64::MAX),
                 slots: Mutex::new(None),
+                every: Mutex::new(None),
                 exit,
                 view: Mutex::new(None),
                 requester: AtomicU32::new(0),
@@ -1297,6 +1302,42 @@ impl TickCursor {
     #[must_use]
     pub fn get(&self) -> u64 {
         self.inner.ticks.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The first tick, in the runnable's own domain, at which a
+    /// lazily-advanced device has an event of its own, counting from `now`,
+    /// or `u64::MAX` when none has one — recomputed from the devices as they
+    /// stand, not the deadline cached when the call began: an event a device
+    /// took on during the call (a frame a write started) is in it. A
+    /// runnable skipping ahead ([`core::idle`](crate::core::idle)) stops
+    /// short of it.
+    #[must_use]
+    pub fn next_device_event(&self, now: u64) -> u64 {
+        // Cloned out, as in `reach`: the slot list's lock is a leaf, and so
+        // is each slot's.
+        let slots = self.inner.slots.lock().clone();
+        let mut next = u64::MAX;
+        for slot in slots.iter().flat_map(|s| s.iter()) {
+            if let Some(at) = slot.cursor_deadline(now) {
+                next = next.min(at.max(now));
+            }
+        }
+        // A device with an event this runnable has no live view of — one on
+        // a crystal another runnable shares — cannot be placed in its ticks:
+        // its event could fall anywhere, so it is taken to be now.
+        let every = self.inner.every.lock().clone();
+        for slot in every.iter().flat_map(|s| s.iter()) {
+            if slot.next_event_tick().is_some() && slot.cursor_deadline(now).is_none() {
+                return now;
+            }
+        }
+        next
+    }
+
+    /// Hand the cursor the machine's every lazily-advanced device (see
+    /// [`TickCursor::next_device_event`]).
+    fn watch_every(&self, slots: Option<Arc<[Arc<LazySlot>]>>) {
+        *self.inner.every.lock() = slots;
     }
 
     /// A device's event tick has arrived: catch every device up and work out
@@ -4706,6 +4747,7 @@ impl Scheduler {
         if self.lazy_snapshot.is_none() {
             self.lazy_snapshot = Some(self.lazy.iter().cloned().collect());
         }
+        cursor.watch_every(self.lazy_snapshot.clone());
         self.build_ratios();
         let domain = self.runnables[index].domain;
         let Ok(osc) = self.forest.root_of(domain) else {

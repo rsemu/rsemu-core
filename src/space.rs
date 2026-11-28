@@ -979,6 +979,26 @@ impl AddressSpace {
         self.try_view()?.direct_span(addr, len, need)
     }
 
+    /// Whether a `width` read at `addr` is *steady*: RAM or ROM, or a device
+    /// register its [`MemOps::steady_read`] vouches for — no side effect, and
+    /// a value only a bus write or an event can change. `false` for anything
+    /// unmapped, straddling, combined, or held by a retopology. What
+    /// [`core::idle`](crate::core::idle) asks of a poll loop's loads.
+    #[must_use]
+    pub fn steady_read(&self, addr: u64, width: Width) -> bool {
+        self.try_view().is_some_and(|v| v.steady_read(addr, width))
+    }
+
+    /// Whether writing `value` (`width` bytes) at `addr` would change
+    /// nothing: the target is plain RAM that already holds it. What
+    /// [`core::idle`](crate::core::idle) asks of a poll loop's stores — a
+    /// `push` of unchanged registers to the same stack slots is no work.
+    #[must_use]
+    pub fn steady_store(&self, addr: u64, width: Width, value: u64) -> bool {
+        self.try_view()
+            .is_some_and(|v| v.steady_store(addr, width, value))
+    }
+
     /// Read `width` bytes at `addr` and assemble them into a value using the
     /// target region's byte order.
     ///
@@ -1266,6 +1286,48 @@ impl SpaceView<'_> {
         alias.cell().store(offset, Ordering::Relaxed);
         self.topo.flat.rebase(&self.topo.rebase_index, alias.id());
         Ok(())
+    }
+
+    /// [`AddressSpace::steady_read`] under this view.
+    #[must_use]
+    pub fn steady_read(&self, addr: u64, width: Width) -> bool {
+        let Some(i) = self.locate(addr) else {
+            return false;
+        };
+        let Some(e) = self.topo.flat.entry(i) else {
+            return false;
+        };
+        let rel = addr - e.start();
+        if e.read_run_len(rel) < width.bytes() {
+            return false;
+        }
+        let Some(leaf) = e.leaf() else { return false };
+        match leaf.target() {
+            FlatTarget::Ram(_) | FlatTarget::Rom { .. } => true,
+            FlatTarget::Io(ops, _) => ops.steady_read(leaf.offset_of(rel), width.bytes()),
+        }
+    }
+
+    /// [`AddressSpace::steady_store`] under this view.
+    #[must_use]
+    pub fn steady_store(&self, addr: u64, width: Width, value: u64) -> bool {
+        let Some(i) = self.locate(addr) else {
+            return false;
+        };
+        let Some(e) = self.topo.flat.entry(i) else {
+            return false;
+        };
+        let rel = addr - e.start();
+        if !e.is_direct_ram() || e.run_len(rel) < width.bytes() {
+            return false;
+        }
+        let mask = if width.bytes() >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (8 * width.bytes())) - 1
+        };
+        e.read_value(rel, width, MemAttrs::DEBUG)
+            .is_ok_and(|old| old == value & mask)
     }
 
     /// Read `width` bytes at `addr` and assemble them into a value using the

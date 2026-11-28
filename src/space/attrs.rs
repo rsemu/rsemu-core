@@ -649,6 +649,24 @@ pub trait MemOps: fmt::Debug + Send + Sync {
     fn flash_layout(&self) -> Option<FlashLayout> {
         None
     }
+
+    /// Whether a read of the `len` bytes at region-relative `offset`, made
+    /// **now**, is *steady*: it has no side effect (it pops no FIFO, clears
+    /// no flag, starts or serves nothing), and the value it returns can only
+    /// change through a write on the bus, a scheduler event, or a
+    /// lazily-advanced device's own event — never with the mere passage of
+    /// time between those (a free-running counter is not steady).
+    ///
+    /// What [`core::idle`](crate::core::idle) asks before it lets a
+    /// processor's poll loop be skipped: a loop whose loads are all steady,
+    /// and that leaves its registers as it found them, does the same thing
+    /// every iteration until the next event. `false` — the default — keeps
+    /// every loop that touches the register interpreted, which is always
+    /// correct; a device says `true` only for registers it has checked.
+    fn steady_read(&self, offset: u64, len: u64) -> bool {
+        let _ = (offset, len);
+        false
+    }
 }
 
 /// One run of equally sized erase blocks inside a programmable region.
