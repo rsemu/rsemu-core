@@ -436,6 +436,14 @@ mod wide {
     );
     wide!(
         /// Eight cells as one [`AtomicU64`].
+        ///
+        /// Unused on a 32-bit host with no 64-bit access to make, where
+        /// `load_u64` and `store_u64` go by halves; kept compiled there so
+        /// the layout assertions and this body are checked on every target.
+        #[cfg_attr(
+            not(any(target_pointer_width = "64", target_arch = "wasm32")),
+            allow(dead_code)
+        )]
         u64,
         AtomicU64,
         8
