@@ -8,95 +8,130 @@
 //! be able to live in a shared linear memory. Handing out a slice would either
 //! require a lock on the hottest path in the emulator or an aliasing `unsafe`.
 //!
-//! A `Vec<AtomicU8>` gives byte-offset addressing that is `Sync` **with no
-//! `unsafe` at all**. Relaxed byte loads and stores compile to ordinary `mov`
-//! on x86-64 and `ldrb`/`strb` on AArch64 — the atomicity is in the type
-//! system, not in the instruction stream. What it costs is bulk copies: a page
-//! copy is a byte loop rather than a `memcpy`. That is the one place where the
-//! sanctioned "RAM host-pointer fast path" `unsafe` (`ROADMAP.md` §0) would
-//! buy something, and it can be added later *behind this same API* without
-//! touching a single caller. It is deliberately not taken now.
+//! A `Vec<AtomicU8>` gives byte-offset addressing that is `Sync`, and the byte
+//! is the unit every access can fall back on. Relaxed byte loads and stores
+//! compile to ordinary `mov` on x86-64 and `ldrb`/`strb` on AArch64 — the
+//! atomicity is in the type system, not in the instruction stream. What a byte
+//! at a time costs is every access wider than one: a four-byte load was four
+//! loads and the shifts to assemble them, an eight-byte one twice that, and a
+//! page was a byte loop rather than a `memcpy`. So a group of cells that sits
+//! at a naturally aligned host address is reached as the one wider atomic
+//! that occupies the same bytes — the private `wide` module below. That is the
+//! sanctioned "RAM host-pointer fast path" `unsafe` (`ROADMAP.md` §0), it is
+//! the only `unsafe` under `core::space`, and it went in *behind this same
+//! API* without touching a single caller, which is what this paragraph used
+//! to promise of it.
 //!
 //! Ordering is `Relaxed` throughout. Guest atomicity and guest barriers are
-//! the IR lifter's job (§4.7): the store provides per-byte atomicity so that a
-//! racing access is never undefined behaviour, and nothing more.
+//! the IR lifter's job (§4.7). The store provides single-copy atomicity for a
+//! naturally aligned access of two, four or eight bytes, per-byte atomicity
+//! for everything else, and nothing more.
 //!
-//! # What per-byte atomicity is not
+//! # Single-copy atomicity, and where it stops
 //!
-//! "Per-byte, and nothing more" is a stronger claim than it looks, so it is
-//! spelled out rather than left to be discovered. A four-byte guest store is
-//! **four independent byte stores**, and a four-byte guest load that overlaps
-//! one comes back holding a mixture of the old and the new word — a value that
-//! was never in memory. Every architecture in the tree forbids that for a
-//! naturally aligned access up to its register width: *Intel SDM* volume 3
-//! §9.1.1, ARM DDI 0487 B2.2.1 ("single-copy atomicity"), RISC-V Unprivileged
-//! ISA §1.4. A guest that publishes a pointer with an ordinary store and reads
-//! it with an ordinary load — which is every `WRITE_ONCE`/`READ_ONCE` pair in a
-//! Linux kernel — is relying on exactly that guarantee.
+//! Every architecture in the tree forbids a naturally aligned access up to its
+//! register width from being seen in pieces: *Intel SDM* volume 3 §9.1.1, ARM
+//! DDI 0487 B2.2.1 ("single-copy atomicity"), RISC-V Unprivileged ISA §1.4. A
+//! guest that publishes a pointer with an ordinary store and reads it with an
+//! ordinary load — which is every `WRITE_ONCE`/`READ_ONCE` pair in a Linux
+//! kernel — is relying on exactly that guarantee.
 //!
-//! It is reachable, and `tests/smp_single_copy_atomicity.rs` reaches it: sixty
-//! thousand aligned four-byte loads racing sixty thousand aligned four-byte
-//! stores tear **117 to 361 times** on two host threads. On **one** host thread
-//! it tears zero times however finely the two programs are interleaved, because
-//! nothing runs between the bytes of a store — so this is a
-//! `ThreadingMode::Parallel` property, and `Parallel` is opt-in
-//! (`--threading parallel`, or a `threading` statement in a machine file; no
-//! board in `machines/` asks for it, and `usermode`'s `ThreadSet` runs every
-//! guest thread on one host thread by design).
+//! For as long as every access here was a byte loop, the store did not keep
+//! it. A four-byte guest store was **four independent byte stores**, and a
+//! four-byte guest load that overlapped one came back holding a mixture of the
+//! old and the new word — a value that was never in memory.
+//! `tests/smp_single_copy_atomicity.rs` reached it: sixty thousand aligned
+//! four-byte loads racing sixty thousand aligned four-byte stores tore **117
+//! to 361 times** on two host threads, and tear **none** now, with eight
+//! thousand of the loads seeing the other value to prove the two overlapped.
+//! On **one** host thread it never tore however finely the two programs were
+//! interleaved, because nothing runs between the bytes of a store — so this
+//! was only ever a `ThreadingMode::Parallel` property, and `Parallel` is
+//! opt-in (`--threading parallel`, or a `threading` statement in a machine
+//! file; no board in `machines/` asks for it, and `usermode`'s `ThreadSet`
+//! runs every guest thread on one host thread by design).
 //!
-//! ## Who has it and who does not, which is not what this said before
+//! ## What is kept
 //!
-//! This section used to say the gap was "engine-dependent … a store the JIT
-//! *inlines* never comes through here at all: `jit::x86` emits one host store
-//! of the guest's width, so on an x86-64 host an inlined aligned access **is**
-//! single-copy atomic". Every clause of that is true and the conclusion a
-//! reader draws from it is wrong twice.
+//! **Tearing is a property of the *store*, not of the access.** A store made
+//! in four pieces can be seen in halves by any observer, and no care on the
+//! loading side un-tears it. So the guarantee is made where the bytes are
+//! written: [`RamStore::write_value`], and [`RamStore::write_at`] when it is
+//! handed exactly two, four or eight bytes, perform **one host store of that
+//! width** whenever the offset is naturally aligned. The loads take the same
+//! one access, which is where most of the speed is.
+//! `an_aligned_store_is_never_seen_in_pieces` at the bottom of this file is
+//! the gate, and it is an equality rather than a printed count.
 //!
-//! **First: tearing is a property of the *store*, not of the access.** A store
-//! made in four pieces can be seen in halves by any observer, and no care on
-//! the loading side un-tears it — an inlined four-byte host `mov` reading a
-//! word another core is part-way through writing byte by byte returns exactly
-//! the mixture the byte loop left there. So an inlined *store* cannot be seen
-//! in halves by anybody (`jit::x86::compile`'s `store` emits one `store_trunc`
-//! of the guest's width and its `probe` refuses anything not naturally aligned,
-//! so the host instruction is atomic by *Intel SDM* volume 3 §9.1.1), while an
-//! inlined *load* is no defence at all. The guarantee follows whoever is
-//! storing.
+//! "Naturally aligned" is decided on the **host address**, by testing it. The
+//! allocation is [`HOST_PAGE`] aligned (below), so an offset into the store is
+//! aligned exactly when its host address is, and a region mapped at an aligned
+//! guest address gives an aligned guest access an aligned offset.
 //!
-//! **Second: `jit::x86` is the host backend, not the guest.** Inlining exists
-//! only where a core publishes `FastMem::load_plan` and `FastMem::store_plan`,
-//! and the two that do are **AArch64 and RISC-V**. Nothing under `cpu::x86`
-//! mentions `MemPlan` at all — an **x86 guest inlines no memory access
-//! whatever**, so every x86 guest store goes through this byte loop in *both*
-//! engines. `tests/smp_single_copy_atomicity.rs` runs two 486s, so what it
-//! measures is not "the interpreter's residual"; it is that guest's residual,
-//! full stop.
+//! It is also the access the JIT backends have always emitted for an inlined
+//! store — one host store of the guest's width, refused unless it is naturally
+//! aligned — and that used to be the *only* store in the tree that could not
+//! be seen in halves. Inlining exists only where a core publishes
+//! `FastMem::store_plan`, so the same word was atomic or not depending on the
+//! guest architecture, the engine, and whether the block had ended one
+//! instruction earlier: the shape a differential test between engines is least
+//! likely to catch, because each engine was self-consistent. Every aligned
+//! store now performs the access the inlined one does.
 //!
-//! So the shape is: an aligned store by an AArch64 or RISC-V core, from inside
-//! a compiled block, through a filled fast-store entry, is single-copy atomic.
-//! Every other store in the tree is not — including that same core's store one
-//! instruction later if the block ended, the entry missed, or the instruction
-//! did not lift. Two engines therefore disagree about the same word, and so do
-//! two guest architectures. That is the shape a differential test between
-//! engines is least likely to catch, because each engine is self-consistent.
+//! ## What is not
 //!
-//! ## What removing it would cost, measured
+//! * **An access that is not naturally aligned** is the byte loop it always
+//!   was, and can be seen in pieces. ARM and RISC-V promise nothing else. x86
+//!   does — *Intel SDM* volume 3 §9.1.1 also makes an unaligned access atomic
+//!   when it fits inside one cache line — and that part of an x86 guest's
+//!   contract is still not kept.
+//! * **Eight bytes on a 32-bit host** that has no 64-bit store are two
+//!   four-byte halves (`store_u64`). wasm32 has one and is not affected.
+//! * **A transfer of any other length**, and [`RamStore::fill`], are many
+//!   accesses and no architecture says otherwise.
+//! * **Anything made of two accesses** — a read-modify-write, a load-reserved
+//!   pair — is the lifter's, the bus lock's and the monitor's
+//!   (`docs/techniques/memory-models.md`), not this file's.
+//!
+//! ## What the three shapes cost, measured
 //!
 //! Three shapes are built and timed by `tests/memory_model_costs.rs` (release,
-//! best of five, four million operations, nanoseconds per access):
+//! best of five, four million operations, nanoseconds per access). The first
+//! row is what this file was, the third is the shape it has now, and the
+//! table is the one the decision was made from:
 //!
 //! | | store 1 B | 2 B | 4 B | 8 B | load 1 B | 2 B | 4 B | 8 B |
 //! | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-//! | `Vec<AtomicU8>` — today | 0.74 | 0.89 | 1.25 | 1.99 | 0.67 | 0.90 | 1.30 | 2.12 |
+//! | `Vec<AtomicU8>`, a byte loop | 0.74 | 0.89 | 1.25 | 1.99 | 0.67 | 0.90 | 1.30 | 2.12 |
 //! | `Vec<AtomicU64>`, sub-word writes by CAS | 3.86 | 4.05 | 4.24 | 1.55 | 0.65 | 0.72 | 1.03 | 1.53 |
 //! | `Vec<AtomicU8>` + a wide aligned atomic through a cast pointer | 1.34 | 1.34 | 1.40 | 1.40 | 1.22 | 1.27 | 1.31 | 1.35 |
 //!
 //! Read the third row **per width**, not as an average. "Roughly cost-neutral"
 //! was the wrong summary: it is one instruction whatever the width, so it is
-//! dearer than today at one and two bytes and *cheaper* at four and eight —
+//! dearer than the byte loop at one and two bytes and *cheaper* at four and eight —
 //! and at eight bytes it is cheaper by a third on a store and by 40% on a load.
 //! For a 64-bit guest, whose stores are mostly four and eight bytes wide, the
 //! wide shape is a **speed-up** that happens to also be correct.
+//!
+//! The store here does better than the model in that third row at one byte,
+//! because a one-byte access never asks whether it is aligned, and
+//! `benches/ram_cells.rs` prices the real thing rather than a model of it. A
+//! random naturally aligned access inside the host's first-level cache, the
+//! byte loop against the wide path, in host instructions (about ten of them
+//! the benchmark's own loop) and nanoseconds:
+//!
+//! | | byte loop | wide |
+//! | --- | --- | --- |
+//! | load 2 B | 29, 0.76 ns | 28, 0.74 ns |
+//! | load 4 B | 37, 1.06 ns | 26, 0.65 ns |
+//! | load 8 B | 53, 1.71 ns | 26, 0.65 ns |
+//! | store 2 B | 47, 1.22 ns | 47, 1.27 ns |
+//! | store 4 B | 53, 1.55 ns | 46, 1.37 ns |
+//! | store 8 B | 65, 1.87 ns | 46, 1.37 ns |
+//!
+//! What it charges is the test: an access that is *not* aligned pays three
+//! more instructions to find that out before taking the byte loop it took
+//! anyway — 38 to 41 for a four-byte load, 1.15 ns to 1.40.
 //!
 //! ### And the denominator, which was quoted rather than measured
 //!
@@ -142,15 +177,6 @@
 //! 13.17/13.36/13.42/13.85 in the same run. The read is now the cheaper of the
 //! two, which is the order the work says it should have been in all along.
 //!
-//! One case is *not* measured and should be before anyone spends the money: a
-//! compiled block whose store takes the **slow** path. An AArch64 or RISC-V
-//! block that inlines its stores never reaches this file and pays nothing; an
-//! x86 block reaches it for every store, and a compiled instruction is several
-//! times cheaper than an interpreted one, so the same three nanoseconds are a
-//! larger fraction there. That measurement needs the JIT and a lifted block,
-//! and it belongs with whoever implements a fix rather than with the file that
-//! prices one.
-//!
 //! ## Why the safe-looking shape is not the safe one
 //!
 //! `Vec<AtomicU64>` with sub-word writes by compare-exchange reads as the
@@ -159,7 +185,7 @@
 //!
 //! **It charges the most to the access that needed the fix least.** A one-byte
 //! store is already single-copy atomic and always was; under word cells it
-//! becomes a `lock cmpxchg` costing five times today's, spent entirely on not
+//! becomes a `lock cmpxchg` costing five times a byte store, spent entirely on not
 //! disturbing seven neighbours the byte representation kept apart for free.
 //!
 //! **It does not remove the mixed-size assumption, it hides it.** The JIT's
@@ -179,91 +205,79 @@
 //! written between its load and its swap fails the compare and it retries.
 //! That was worth checking and it holds.)
 //!
-//! ## The `unsafe` question, stated for the design review
+//! ## The `unsafe` question, and how it was answered
 //!
-//! The wide shape needs one `unsafe` block in this file: take
-//! `cells.as_ptr()`, offset it, cast to `AtomicU16`/`U32`/`U64`, and do one
-//! relaxed access. `CLAUDE.md` says an eighth sanctioned subsystem is a design
-//! review rather than a commit, so here is the case both ways.
+//! The wide shape needs one `unsafe` expression and it is in `wide`: take a
+//! `&[AtomicU8; N]`, test its address, and reborrow it as the
+//! `AtomicU16`/`U32`/`U64` that occupies the same bytes. `CLAUDE.md` says an
+//! eighth sanctioned subsystem is a design review rather than a commit, so
+//! here is the case both ways, as it was weighed.
 //!
-//! **For it being the first subsystem rather than an eighth.** `ROADMAP.md` §0
+//! **It is the first subsystem rather than an eighth.** `ROADMAP.md` §0
 //! sanctions "the RAM host-pointer fast path"; [`RamStore::host_ptr`] is that
 //! seam and it is *in this file*. The operation is the one the sanction names,
-//! on the bytes the sanction is about, under the three obligations `host_ptr`
-//! already writes down — and they are easier to discharge here than in the
-//! backend, because the store owns the allocation and can see the bounds. The
-//! tree already performs this exact access: `jit::x86` stores an aligned host
-//! word of the guest's width to these same bytes on every inlined store.
-//! Subsystems are counted by seam and not by file — `accel/sys.rs` and
-//! `accel/kvm.rs` are one subsystem across two files and seventeen sites — so
-//! this would be one seam across two.
+//! on the bytes the sanction is about, and its obligations are easier to
+//! discharge here than in a backend, because the store owns the allocation and
+//! can see the bounds. The tree already performed this exact access:
+//! `jit::x86` stores an aligned host word of the guest's width to these same
+//! bytes on every inlined store. Subsystems are counted by seam and not by
+//! file — `accel/sys.rs` and `accel/kvm.rs` are one subsystem across two files
+//! and seventeen sites.
 //!
-//! Two details make it sound and neither is obvious. **The alignment comes free
-//! from the KVM slack**: a `Vec<AtomicU8>` has layout alignment 1, so a
-//! naturally aligned *guest offset* would ordinarily say nothing at all about
-//! the host address — it is the [`HOST_PAGE`]` - 1` bytes of padding added so a
-//! store can be a memory slot that makes guest byte zero 4 KiB aligned, and
-//! therefore makes an aligned offset an aligned host address. And **the pointer
-//! has to come from `cells.as_ptr()`**, which carries whole-allocation
-//! provenance, rather than from `&cells[i]`, which carries one byte's; reading
-//! eight bytes through the latter is what would make the cast wrong rather than
-//! merely unusual.
+//! Two details make the reborrow sound and neither is obvious. **The alignment
+//! is tested, not inferred.** A `Vec<AtomicU8>` has layout alignment 1, so a
+//! naturally aligned *guest offset* says nothing by itself about the host
+//! address; the [`HOST_PAGE`] slack is what makes the two agree, but nothing
+//! `unsafe` leans on that — `wide` asks the pointer. And **the reference is
+//! made from a slice of exactly the cells it covers**, which carries
+//! provenance for all of them, rather than from `&cells[i]`, which carries one
+//! byte's; reading eight bytes through the latter is what would make the cast
+//! wrong rather than merely unusual.
 //!
-//! **Against, and this is what actually decides it.** The seven sanctioned
-//! sites are all "this pointer, lifetime or thread invariant is upheld by
-//! construction". This one is different in kind: *the language does not define
-//! it*. Eight `AtomicU8`s and one `AtomicU64` covering the same bytes are
-//! different memory locations that overlap, and the Rust and C++ models state
-//! the data-race rule per location; the hardware defines mixed-size access and
-//! the models decline to. Today the tree gets away with it because the two
-//! widths are in different translation units *by construction* — one of them is
-//! machine code LLVM never sees — so no optimiser can act on the overlap.
-//! Writing it in Rust puts both widths in front of the same optimiser for the
-//! first time. What that optimiser does today is checkable and was checked: one
-//! machine access per atomic access, no splitting, no merging, no forwarding
-//! across them, and `memory_model_costs`'s mixed-size litmus finds no illegal
-//! value in five million rounds. "What it does today" is the whole guarantee on
-//! offer, and it is not the same thing as a guarantee.
+//! **What the language does not define, stated rather than hidden.** The seven
+//! sanctioned sites are all "this pointer, lifetime or thread invariant is
+//! upheld by construction", and so is the reborrow. A *race* through it is
+//! different in kind. Eight `AtomicU8`s and one `AtomicU64` covering the same
+//! bytes are different memory locations that overlap; `core::sync::atomic`
+//! follows C++ in requiring non-synchronised conflicting atomic accesses to be
+//! disjoint, the same size, or both reads, so a byte store racing a wide load
+//! of the word around it is outside the model. The hardware defines mixed-size
+//! access and the models decline to. What the optimiser does with it is
+//! checkable and was checked — one machine access per atomic access, no
+//! splitting, no merging, no forwarding across them —
+//! `a_wide_load_racing_byte_stores_sees_only_stored_bytes` below and
+//! `memory_model_costs`'s mixed-size litmus find no value that was never
+//! written, and the JIT has been making the same pair against these cells from
+//! generated code all along. "What it does today" is the whole guarantee on
+//! offer for that race, and it is not the same thing as a guarantee.
 //!
-//! And the sanctioned #1 lives in `jit/`, which is `std`, x86-64-only and
-//! feature-gated. This file is `core/`: never feature-gated, compiled for every
-//! target in the matrix including both wasm profiles, and on the path of every
-//! store of every board. That is a different blast radius for the same seam,
-//! and the ceiling `CLAUDE.md` sets is a ceiling on risk rather than on grep
-//! hits.
+//! How far that reaches: it needs two host threads in the same word at the
+//! same time with different widths. `Deterministic` runs every guest core on
+//! one host thread and cannot produce it; a guest that keeps its own accesses
+//! to a location one size — which is what every atomic and every
+//! `READ_ONCE`/`WRITE_ONCE` is — cannot either. And this file is `core/`:
+//! never feature-gated, compiled for every target in the matrix including
+//! both wasm profiles, and on the path of every store of every board. On
+//! threaded wasm an atomic access must be aligned or it traps, which is one
+//! more reason the test is on the host address.
 //!
-//! ## What is not taken, and what would change the answer
+//! **What refusing cost, which is what changed the answer.** An earlier round
+//! declined this, on the ground that the tear was a specification violation
+//! no shipped configuration could observe, and that an exemption should not be
+//! spent on one. That weighed the wide shape as a *fix* and not as the thing
+//! the roadmap named it for. The byte loop was not only a conformance gap
+//! under `Parallel`; it was eleven extra host instructions on every four-byte
+//! load and twenty-seven on every eight-byte one, in every mode, on every
+//! board — an interpreter's instruction fetch is a four-byte load — and the
+//! table above is what refusing was costing. `CLAUDE.md`'s question is "what
+//! exactly is lost by refusing it?", and that is the answer.
 //!
-//! Neither shape is taken. `CLAUDE.md`'s test for an eighth subsystem is "what
-//! exactly is lost by refusing it?", and the seventh met that test because
-//! refusing it meant shipping a data-loss defect. Refusing here leaves a
-//! specification violation that **no shipped configuration can observe**:
-//! `Deterministic` is the default and structurally cannot tear, no board in
-//! `machines/` selects `Parallel`, `usermode` runs every guest thread on one
-//! host thread, and `Accel` performs the guest's accesses in silicon. Spending
-//! the project's eighth exemption on that is not the same trade the seventh
-//! was.
-//!
-//! "No shipped board selects `Parallel`" is now a decision rather than a
-//! consequence of the grammar: a machine file *can* declare a threading mode,
-//! and `machines/tests/smp-parallel.machine` does. Nothing in `machines/`
-//! proper does, because a state hash is refused outside a deterministic mode
-//! and a shipped board that declared `parallel` would take itself out of the
-//! regression suite; `docs/techniques/parallel-execution.md` records that and
-//! keeps this violation observable only on purpose.
-//!
-//! The trigger that changes it is a configuration that runs guest cores on host
-//! threads *by default* — a board that selects `Parallel`, or `usermode`'s
-//! `ThreadSet` moving off one thread. At that moment "nothing shipped can
-//! observe it" stops being true, and the table above should be read again. When
-//! it is, prefer the **wide** shape: it makes every store in the tree perform
-//! the access an inlined AArch64 or RISC-V store already performs, which is one
-//! fewer way for two engines — and two guest architectures — to disagree rather
-//! than one more.
-//!
-//! What changed here is that the boundary has a reproducer, three re-derivable
-//! rows, the denominator they should be divided by, and an argument that does
-//! not depend on anyone's recollection of a number.
+//! **What safe code could not give.** The only wide access safe Rust offers
+//! over shared memory is a wider *cell*, and the section above is why that is
+//! not the safe option it reads as: every access narrower than the cell
+//! becomes a compare-exchange, five times the price of a byte store, charged
+//! to the access that never tore. There is no safe way to see four
+//! `AtomicU8`s as an `AtomicU32`, in either direction.
 //!
 //! # Why the allocation is host-page aligned
 //!
@@ -339,33 +353,217 @@ const fn align_gap(addr: usize) -> usize {
     addr.wrapping_neg() % (HOST_PAGE as usize)
 }
 
-/// The first `N` cells, assembled least-significant byte first.
+/// The one place guest RAM is reached more than a byte at a time.
+///
+/// This is `ROADMAP.md` §0's "RAM host-pointer fast path", and the only
+/// `unsafe` under `core::space`. It hands out *references to atomics*, never a
+/// pointer and never a `&[u8]`: a group of [`AtomicU8`] cells that happens to
+/// sit at a naturally aligned host address, seen as the one wider atomic that
+/// occupies the same bytes. Everything a caller then does with it is an
+/// ordinary safe `load` or `store`, so the bounds, the lifetime and the
+/// `Sync`-ness are still the type system's, and guest RAM is still addressed
+/// by byte offset and can still live in a `SharedArrayBuffer`.
+///
+/// # What is and is not guaranteed
+///
+/// The cast is sound as far as the language can say: the layouts match, the
+/// alignment is tested rather than assumed, both types are interior-mutable,
+/// and the borrow keeps the cells alive. What the language does **not** define
+/// is a *racing* pair of atomic accesses of different sizes to overlapping
+/// bytes — `core::sync::atomic` inherits C++'s rule that non-synchronised
+/// conflicting atomic accesses must be disjoint, the same size, or both
+/// reads. One host thread cannot race itself, so nothing here is reachable in
+/// `ThreadingMode::Deterministic`. Under `Parallel` a guest that stores a byte
+/// into a word another core is loading whole performs exactly that pair, and
+/// what it gets is what the *hardware* defines — each byte of the load is the
+/// old one or the new one, which is all the byte loop ever promised — on every
+/// host this crate targets (*Intel SDM* volume 3 §9.1.1, ARM DDI 0487 B2.2.1,
+/// the WebAssembly threads proposal's memory model). `jit::x86` and
+/// `jit::arm64` have always made the same pair, from generated code, against
+/// these same cells. The module documentation's "The `unsafe` question" has
+/// the argument both ways.
+#[allow(unsafe_code)]
+mod wide {
+    use core::mem::{align_of, size_of};
+    use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64};
+
+    // The layouts the casts below rely on. An atomic integer is documented to
+    // have the size and bit validity of the integer it wraps; these make the
+    // build fail, rather than the cast lie, on a target where that is not so.
+    const _: () = assert!(size_of::<AtomicU8>() == 1 && align_of::<AtomicU8>() == 1);
+    const _: () = assert!(size_of::<AtomicU16>() == 2);
+    const _: () = assert!(size_of::<AtomicU32>() == 4);
+    const _: () = assert!(size_of::<AtomicU64>() == 8);
+
+    macro_rules! wide {
+        ($(#[$doc:meta])* $name:ident, $atomic:ty, $n:literal) => {
+            $(#[$doc])*
+            ///
+            /// `None` when the cells do not start at a host address aligned
+            /// for it, and the caller takes the byte loop.
+            #[inline(always)]
+            pub(super) fn $name(cells: &[AtomicU8; $n]) -> Option<&$atomic> {
+                let p = cells.as_ptr().cast::<$atomic>();
+                if !p.is_aligned() {
+                    return None;
+                }
+                // SAFETY: `p` comes from a live `&[AtomicU8; N]`, so it is
+                // non-null, carries provenance for all N bytes, and those
+                // bytes stay allocated for the borrow the returned reference
+                // inherits. The const assertions above make the wide atomic
+                // exactly N bytes; its alignment was tested on the line above;
+                // every bit pattern is valid for both types and neither has
+                // padding. Both are `UnsafeCell`s inside, so a shared
+                // reference to each may coexist and nothing is ever mutated
+                // except through an atomic operation. Upheld here, by this
+                // function alone — a caller cannot break any of it.
+                Some(unsafe { &*p })
+            }
+        };
+    }
+
+    wide!(
+        /// Two cells as one [`AtomicU16`].
+        u16,
+        AtomicU16,
+        2
+    );
+    wide!(
+        /// Four cells as one [`AtomicU32`].
+        u32,
+        AtomicU32,
+        4
+    );
+    wide!(
+        /// Eight cells as one [`AtomicU64`].
+        u64,
+        AtomicU64,
+        8
+    );
+}
+
+/// `N` cells, assembled least-significant byte first, one relaxed load each.
 ///
 /// `N` is a constant at every call site — one per [`Width`] — so the loop is
-/// unrolled and each shift is an immediate. `None` when the slice is shorter
-/// than `N`, which is a caller that did not bound-check; the callers here have,
-/// and the check is what makes that provable rather than asserted.
+/// unrolled and each shift is an immediate. This is the path for an access
+/// that is not naturally aligned, and the whole path at one byte.
 #[inline(always)]
-fn le_cells<const N: usize>(cells: &[AtomicU8]) -> Option<u64> {
-    let chunk: &[AtomicU8; N] = cells.first_chunk()?;
+fn le_cells<const N: usize>(chunk: &[AtomicU8; N]) -> u64 {
     let mut v = 0u64;
     for (i, cell) in chunk.iter().enumerate() {
         v |= u64::from(cell.load(Ordering::Relaxed)) << (8 * i);
     }
-    Some(v)
+    v
 }
 
-/// Store the low `N` bytes of `raw` into the first `N` cells,
-/// least-significant byte first — [`le_cells`] in the other direction, and
-/// unrolled for the same reason. `None`, with nothing stored, when the slice
-/// is shorter than `N`.
+/// The first two cells, least-significant byte first: one host load where
+/// they are naturally aligned, two byte loads where they are not.
+///
+/// `None` when the slice is shorter than the value, which is a caller that
+/// did not bound-check; the callers here have, and the check is what makes
+/// that provable rather than asserted.
 #[inline(always)]
-fn put_le_cells<const N: usize>(cells: &[AtomicU8], raw: u64) -> Option<()> {
-    let chunk: &[AtomicU8; N] = cells.first_chunk()?;
+fn load_u16(cells: &[AtomicU8]) -> Option<u64> {
+    let chunk: &[AtomicU8; 2] = cells.first_chunk()?;
+    Some(match wide::u16(chunk) {
+        // `from_le`: memory holds the bytes in address order, so the host's
+        // reading of them is the little-endian value on a little-endian host
+        // and its byte-swap on a big-endian one.
+        Some(w) => u64::from(u16::from_le(w.load(Ordering::Relaxed))),
+        None => le_cells(chunk),
+    })
+}
+
+/// The first four cells, as [`load_u16`].
+#[inline(always)]
+fn load_u32(cells: &[AtomicU8]) -> Option<u64> {
+    let chunk: &[AtomicU8; 4] = cells.first_chunk()?;
+    Some(match wide::u32(chunk) {
+        Some(w) => u64::from(u32::from_le(w.load(Ordering::Relaxed))),
+        None => le_cells(chunk),
+    })
+}
+
+/// The first eight cells, as [`load_u16`].
+///
+/// One host load only where the host has a 64-bit one. A 32-bit host's
+/// `AtomicU64` is a `cmpxchg8b` loop or a lock table, either of which is
+/// dearer than what it would replace, so there the value is two four-byte
+/// halves — each of them one load where it is aligned.
+#[inline(always)]
+fn load_u64(cells: &[AtomicU8]) -> Option<u64> {
+    let chunk: &[AtomicU8; 8] = cells.first_chunk()?;
+    #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
+    {
+        Some(match wide::u64(chunk) {
+            Some(w) => u64::from_le(w.load(Ordering::Relaxed)),
+            None => le_cells(chunk),
+        })
+    }
+    #[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
+    {
+        let (lo, hi) = chunk.split_at(4);
+        Some(load_u32(lo)? | (load_u32(hi)? << 32))
+    }
+}
+
+/// Store the low `N` bytes of `raw` into `N` cells, least-significant byte
+/// first, one relaxed store each — [`le_cells`] in the other direction,
+/// unrolled for the same reason and taken in the same cases.
+#[inline(always)]
+fn put_le_cells<const N: usize>(chunk: &[AtomicU8; N], raw: u64) {
     for (i, cell) in chunk.iter().enumerate() {
         cell.store((raw >> (8 * i)) as u8, Ordering::Relaxed);
     }
+}
+
+/// Store the low two bytes of `raw` into the first two cells,
+/// least-significant byte first: one host store where they are naturally
+/// aligned — which no observer can see half of — and two byte stores where
+/// they are not. `None`, with nothing stored, when the slice is shorter than
+/// the value.
+#[inline(always)]
+fn store_u16(cells: &[AtomicU8], raw: u64) -> Option<()> {
+    let chunk: &[AtomicU8; 2] = cells.first_chunk()?;
+    match wide::u16(chunk) {
+        Some(w) => w.store((raw as u16).to_le(), Ordering::Relaxed),
+        None => put_le_cells(chunk, raw),
+    }
     Some(())
+}
+
+/// The low four bytes of `raw` into the first four cells, as [`store_u16`].
+#[inline(always)]
+fn store_u32(cells: &[AtomicU8], raw: u64) -> Option<()> {
+    let chunk: &[AtomicU8; 4] = cells.first_chunk()?;
+    match wide::u32(chunk) {
+        Some(w) => w.store((raw as u32).to_le(), Ordering::Relaxed),
+        None => put_le_cells(chunk, raw),
+    }
+    Some(())
+}
+
+/// All of `raw` into the first eight cells, as [`store_u16`] — in two
+/// four-byte halves on a host with no 64-bit store, for the reason
+/// [`load_u64`] gives, so an eight-byte guest store can be seen in halves
+/// there and nowhere else.
+#[inline(always)]
+fn store_u64(cells: &[AtomicU8], raw: u64) -> Option<()> {
+    let chunk: &[AtomicU8; 8] = cells.first_chunk()?;
+    #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
+    {
+        match wide::u64(chunk) {
+            Some(w) => w.store(raw.to_le(), Ordering::Relaxed),
+            None => put_le_cells(chunk, raw),
+        }
+        Some(())
+    }
+    #[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
+    {
+        let (lo, hi) = chunk.split_at(4);
+        store_u32(lo, raw)?;
+        store_u32(hi, raw >> 32)
+    }
 }
 
 /// The same for a plain byte slice, which may be read in one host load.
@@ -632,6 +830,22 @@ impl RamStore {
             .cells
             .get(base..base + dst.len())
             .ok_or(BusError::BadAccess)?;
+        // A value-sized transfer is a value access that arrived as bytes — a
+        // master that reads through the span loop rather than `read_value` —
+        // and takes the same one host load where it is aligned.
+        let raw = match dst.len() {
+            2 => load_u16(cells),
+            4 => load_u32(cells),
+            8 => load_u64(cells),
+            _ => None,
+        };
+        if let Some(raw) = raw {
+            let bytes = raw.to_le_bytes();
+            for (b, v) in dst.iter_mut().zip(bytes) {
+                *b = v;
+            }
+            return Ok(());
+        }
         for (b, cell) in dst.iter_mut().zip(cells) {
             *b = cell.load(Ordering::Relaxed);
         }
@@ -647,8 +861,19 @@ impl RamStore {
             .cells
             .get(base..base + src.len())
             .ok_or(BusError::BadAccess)?;
-        for (b, cell) in src.iter().zip(cells) {
-            cell.store(*b, Ordering::Relaxed);
+        // A value-sized transfer is a guest store that arrived as bytes, and
+        // owes the same single-copy atomicity `write_value` gives one: one
+        // host store where it is aligned.
+        let stored = match src.len() {
+            2 => le_bytes::<2>(src).and_then(|raw| store_u16(cells, raw)),
+            4 => le_bytes::<4>(src).and_then(|raw| store_u32(cells, raw)),
+            8 => le_bytes::<8>(src).and_then(|raw| store_u64(cells, raw)),
+            _ => None,
+        };
+        if stored.is_none() {
+            for (b, cell) in src.iter().zip(cells) {
+                cell.store(*b, Ordering::Relaxed);
+            }
         }
         self.mark_dirty(offset, src.len() as u64);
         Ok(())
@@ -680,12 +905,12 @@ impl RamStore {
     /// amount a variable — `shl %cl` per byte, from a count computed in the
     /// loop — where a width known at this call is an immediate.
     ///
-    /// The bytes are still read one at a time. They have to be: the cells are
-    /// [`AtomicU8`] and nothing may merge two atomic loads into one wider one,
-    /// which is the same rule that keeps [`write_value`](RamStore::write_value)
-    /// a byte loop and the reason `tests/memory_model_costs.rs` exists. What
-    /// changes here is only where the bytes are assembled — in the register
-    /// that returns them, at constant offsets, rather than through memory.
+    /// A naturally aligned value is **one host load of its width**; anything
+    /// else is read a byte at a time and assembled in the register that
+    /// returns it, at constant shifts. The compiler may not make that choice —
+    /// the cells are [`AtomicU8`] and nothing merges two atomic loads into a
+    /// wider one — so it is made here, by `wide`, and the module documentation
+    /// says what it rests on.
     #[inline(always)]
     pub fn read_value(&self, offset: u64, width: Width, endian: Endian) -> MemResult<u64> {
         let base = self.range(offset, width.bytes())?;
@@ -693,10 +918,10 @@ impl RamStore {
         // One arm per width, so each is a constant trip count and every shift
         // below is an immediate.
         let raw = match width {
-            Width::U8 => le_cells::<1>(cells),
-            Width::U16 => le_cells::<2>(cells),
-            Width::U32 => le_cells::<4>(cells),
-            Width::U64 => le_cells::<8>(cells),
+            Width::U8 => cells.first_chunk::<1>().map(le_cells),
+            Width::U16 => load_u16(cells),
+            Width::U32 => load_u32(cells),
+            Width::U64 => load_u64(cells),
         }
         .ok_or(BusError::BadAccess)?;
         Ok(order(raw, width, endian))
@@ -735,9 +960,15 @@ impl RamStore {
     /// store was four trips round a loop with a branch and a variable shift
     /// in it. Putting the value into address order once (`order` is its own
     /// inverse on the low `width` bytes) and unrolling per width makes it four
-    /// stores at immediate shifts. The bytes are still stored one at a time,
-    /// lowest address first, as before: the cells are [`AtomicU8`] and nothing
-    /// may merge them.
+    /// stores at immediate shifts.
+    ///
+    /// # One store where it is aligned
+    ///
+    /// A naturally aligned value is **one host store of its width**, so no
+    /// observer on another thread can see part of it — the single-copy
+    /// atomicity every architecture in the tree promises its guests, and the
+    /// module documentation's subject. An unaligned one is still stored a
+    /// byte at a time, lowest address first.
     #[inline(always)]
     pub fn write_value(&self, offset: u64, width: Width, value: u64, endian: Endian) -> MemResult {
         let bytes = width.bytes();
@@ -745,10 +976,12 @@ impl RamStore {
         let cells = self.cells.get(base..).ok_or(BusError::BadAccess)?;
         let raw = order(value, width, endian);
         match width {
-            Width::U8 => put_le_cells::<1>(cells, raw),
-            Width::U16 => put_le_cells::<2>(cells, raw),
-            Width::U32 => put_le_cells::<4>(cells, raw),
-            Width::U64 => put_le_cells::<8>(cells, raw),
+            Width::U8 => cells
+                .first_chunk::<1>()
+                .map(|chunk| put_le_cells(chunk, raw)),
+            Width::U16 => store_u16(cells, raw),
+            Width::U32 => store_u32(cells, raw),
+            Width::U64 => store_u64(cells, raw),
         }
         .ok_or(BusError::BadAccess)?;
         self.mark_dirty(offset, bytes);
@@ -1019,8 +1252,9 @@ impl RamStore {
     ///   `Arc<RamStore>` for as long as the address is live.
     /// * Only the `len` bytes this call was asked about are in range.
     /// * The bytes are [`AtomicU8`], written by other threads with relaxed
-    ///   stores. A reader must be a plain machine load of the same kind — the
-    ///   instruction a relaxed atomic byte load compiles to — and must never
+    ///   stores — a byte at a time, or as one wider store where a value is
+    ///   naturally aligned. A reader must be a plain machine load of the same
+    ///   kind — the instruction a relaxed atomic load compiles to — and must never
     ///   form a Rust reference to them, or a concurrent guest write is a data
     ///   race rather than the relaxed traffic the type promises.
     ///
@@ -1196,5 +1430,276 @@ impl RomStore {
         }
         .ok_or(BusError::BadAccess)?;
         Ok(order(raw, width, endian))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    const WIDTHS: [Width; 4] = [Width::U8, Width::U16, Width::U32, Width::U64];
+    const ENDIANS: [Endian; 2] = [Endian::Little, Endian::Big];
+
+    /// A length that is not a multiple of anything, so the last value access
+    /// of every width ends on the store's final byte at an odd host address.
+    const LEN: u64 = 0x1000 + 67;
+
+    /// Every byte of `ram`, read one cell at a time — the path that has never
+    /// been anything but a byte load, and so the witness for the wide ones.
+    fn bytes_of(ram: &RamStore) -> Vec<u8> {
+        (0..ram.len())
+            .map(|i| ram.read_u8(i).expect("in range"))
+            .collect()
+    }
+
+    /// The bytes `value` occupies at `width` in `endian` order, lowest address
+    /// first, by the definition rather than by the code under test.
+    fn spelled(value: u64, width: Width, endian: Endian) -> Vec<u8> {
+        let n = width.bytes() as usize;
+        (0..n)
+            .map(|i| {
+                let shift = match endian {
+                    Endian::Little => 8 * i,
+                    Endian::Big => 8 * (n - 1 - i),
+                };
+                (value >> shift) as u8
+            })
+            .collect()
+    }
+
+    /// A value whose every byte differs, and differs per call site.
+    fn pattern(seed: u64) -> u64 {
+        0x0102_0408_1020_4080u64
+            .wrapping_mul(seed | 1)
+            .rotate_left(seed as u32 % 64)
+            ^ 0xa5c3_e1f0_9687_b4d2
+    }
+
+    #[test]
+    fn a_value_store_spells_the_same_bytes_at_every_alignment() {
+        // Offsets 0..40 put each width at every residue of its own alignment
+        // several times over; the tail puts it flush against the end.
+        let offsets = (0..40).chain(LEN - 24..LEN);
+        for offset in offsets {
+            for width in WIDTHS {
+                for endian in ENDIANS {
+                    if offset + width.bytes() > LEN {
+                        continue;
+                    }
+                    let ram = RamStore::new(LEN);
+                    ram.fill(0, LEN, 0x77).expect("in range");
+                    let mut model = vec![0x77u8; LEN as usize];
+                    let value = pattern(offset * 8 + width.bytes());
+                    ram.write_value(offset, width, value, endian)
+                        .expect("in range");
+                    let at = offset as usize;
+                    model[at..at + width.bytes() as usize]
+                        .copy_from_slice(&spelled(value, width, endian));
+                    assert_eq!(
+                        bytes_of(&ram),
+                        model,
+                        "{width:?} {endian:?} at {offset:#x}: the bytes, and no neighbour"
+                    );
+                    let mask = u64::MAX >> (64 - width.bits());
+                    assert_eq!(
+                        ram.read_value(offset, width, endian),
+                        Ok(value & mask),
+                        "{width:?} {endian:?} at {offset:#x} reads back"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_load_assembles_the_same_bytes_at_every_alignment() {
+        let ram = RamStore::new(LEN);
+        for i in 0..LEN {
+            ram.write_u8(i, (i as u8).wrapping_mul(29) ^ (i >> 5) as u8)
+                .expect("in range");
+        }
+        let model = bytes_of(&ram);
+        for offset in (0..40).chain(LEN - 24..LEN) {
+            for width in WIDTHS {
+                for endian in ENDIANS {
+                    let n = width.bytes();
+                    if offset + n > LEN {
+                        assert_eq!(
+                            ram.read_value(offset, width, endian),
+                            Err(BusError::BadAccess),
+                            "{width:?} at {offset:#x} runs off the end"
+                        );
+                        continue;
+                    }
+                    let at = offset as usize;
+                    let mut want = 0u64;
+                    for (i, b) in model[at..at + n as usize].iter().enumerate() {
+                        let shift = match endian {
+                            Endian::Little => 8 * i,
+                            Endian::Big => 8 * (n as usize - 1 - i),
+                        };
+                        want |= u64::from(*b) << shift;
+                    }
+                    assert_eq!(
+                        ram.read_value(offset, width, endian),
+                        Ok(want),
+                        "{width:?} {endian:?} at {offset:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_access_off_the_end_is_refused_and_stores_nothing() {
+        let ram = RamStore::new(LEN);
+        for width in WIDTHS {
+            let n = width.bytes();
+            for offset in [LEN - n + 1, LEN, LEN + 1, u64::MAX - n + 1, u64::MAX] {
+                assert_eq!(
+                    ram.read_value(offset, width, Endian::Little),
+                    Err(BusError::BadAccess),
+                    "{width:?} at {offset:#x}"
+                );
+                assert_eq!(
+                    ram.write_value(offset, width, u64::MAX, Endian::Little),
+                    Err(BusError::BadAccess),
+                    "{width:?} at {offset:#x}"
+                );
+            }
+        }
+        assert!(bytes_of(&ram).iter().all(|&b| b == 0));
+        assert_eq!(ram.dirty_page_count(), 0, "a refused store dirties nothing");
+    }
+
+    #[test]
+    fn a_transfer_moves_the_same_bytes_at_every_alignment_and_length() {
+        // Lengths through 41 cross the value-sized cases (2, 4, 8), the
+        // lengths around them, and several whole words with a ragged head and
+        // tail on both sides.
+        for offset in (0..17).chain([LEN - 41]) {
+            for len in 0..=41usize {
+                let ram = RamStore::new(LEN);
+                ram.fill(0, LEN, 0x33).expect("in range");
+                let mut model = vec![0x33u8; LEN as usize];
+                let src: Vec<u8> = (0..len)
+                    .map(|i| (i as u8).wrapping_mul(37) ^ offset as u8 ^ 0x80)
+                    .collect();
+                ram.write_at(offset, &src).expect("in range");
+                let at = offset as usize;
+                model[at..at + len].copy_from_slice(&src);
+                assert_eq!(bytes_of(&ram), model, "{len} bytes at {offset:#x}");
+                let mut back = vec![0u8; len];
+                ram.read_at(offset, &mut back).expect("in range");
+                assert_eq!(back, src, "{len} bytes at {offset:#x} read back");
+            }
+        }
+        let ram = RamStore::new(LEN);
+        let mut buf = [0u8; 8];
+        assert_eq!(ram.read_at(LEN - 7, &mut buf), Err(BusError::BadAccess));
+        assert_eq!(ram.write_at(LEN - 7, &buf), Err(BusError::BadAccess));
+        assert_eq!(ram.dirty_page_count(), 0);
+    }
+
+    #[test]
+    fn a_store_dirties_exactly_the_pages_it_touches() {
+        for width in WIDTHS {
+            let n = width.bytes();
+            // Wholly inside page 1, flush against its end, and — for anything
+            // wider than a byte — straddling into page 2.
+            for (offset, want) in [
+                (0x1000, vec![1u64]),
+                (0x2000 - n, vec![1]),
+                (0x2000 - 1, if n == 1 { vec![1] } else { vec![1, 2] }),
+            ] {
+                let ram = RamStore::new(0x4000);
+                ram.write_value(offset, width, u64::MAX, Endian::Little)
+                    .expect("in range");
+                let mut pages = Vec::new();
+                ram.for_each_dirty_page(|p| pages.push(p));
+                assert_eq!(pages, want, "{width:?} at {offset:#x}");
+            }
+        }
+    }
+
+    /// The claim the wide path exists to make: a naturally aligned store is
+    /// one host store, so a naturally aligned load racing it sees the old
+    /// value or the new one and never a mixture. Before the wide path this
+    /// tore a few hundred times in sixty thousand
+    /// (`tests/smp_single_copy_atomicity.rs` has the guest-level reproducer).
+    ///
+    /// An equality rather than a printed count, because it is not a property
+    /// of the host's scheduler: a host that never overlaps the two threads
+    /// passes for the wrong reason, and no host can fail for one.
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    #[test]
+    fn an_aligned_store_is_never_seen_in_pieces() {
+        use core::sync::atomic::AtomicBool;
+
+        const ROUNDS: u64 = 200_000;
+        // Eight bytes are one access only where the host has one.
+        let widths: &[Width] = if cfg!(target_pointer_width = "64") {
+            &[Width::U16, Width::U32, Width::U64]
+        } else {
+            &[Width::U16, Width::U32]
+        };
+        for &width in widths {
+            for endian in ENDIANS {
+                let ram = RamStore::new(0x1000);
+                let ones = u64::MAX >> (64 - width.bits());
+                let done = AtomicBool::new(false);
+                let torn = std::thread::scope(|scope| {
+                    let reader = scope.spawn(|| {
+                        let mut torn = 0u64;
+                        while !done.load(Ordering::Relaxed) {
+                            let v = ram.read_value(0x40, width, endian).expect("in range");
+                            torn += u64::from(v != 0 && v != ones);
+                        }
+                        torn
+                    });
+                    for _ in 0..ROUNDS {
+                        ram.write_value(0x40, width, ones, endian)
+                            .expect("in range");
+                        ram.write_value(0x40, width, 0, endian).expect("in range");
+                    }
+                    done.store(true, Ordering::Relaxed);
+                    reader.join().expect("the reader does not panic")
+                });
+                assert_eq!(torn, 0, "{width:?} {endian:?}: a load saw half a store");
+            }
+        }
+    }
+
+    /// The other half of the wide path's contract: a wide load racing *byte*
+    /// stores into the same word is a mixed-size race, and what it returns is
+    /// what the byte loop returned — every byte is one somebody stored.
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    #[test]
+    fn a_wide_load_racing_byte_stores_sees_only_stored_bytes() {
+        use core::sync::atomic::AtomicBool;
+
+        const ROUNDS: u64 = 100_000;
+        let ram = RamStore::new(0x1000);
+        let done = AtomicBool::new(false);
+        let strange = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut strange = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    let v = ram
+                        .read_value(0x80, Width::U64, Endian::Little)
+                        .expect("in range");
+                    strange += u64::from(v.to_le_bytes().iter().any(|&b| b != 0 && b != 0xff));
+                }
+                strange
+            });
+            for round in 0..ROUNDS {
+                let byte = if round & 1 == 0 { 0xff } else { 0 };
+                ram.write_u8(0x80 + (round % 8), byte).expect("in range");
+            }
+            done.store(true, Ordering::Relaxed);
+            reader.join().expect("the reader does not panic")
+        });
+        assert_eq!(strange, 0, "a byte nobody stored");
     }
 }
