@@ -3932,11 +3932,11 @@ impl Scheduler {
             if let Ok(at) = self.forest.ticks(domain) {
                 cursor.set_anchor(at);
             }
-            self.arm_live_cursors(index, &cursor, &shared);
+            let armed = self.arm_live_cursors(index, &cursor, &shared);
             cursor.set_view(self.read_view(index, target));
             let used = runnable.run(budget);
             cursor.set_view(None);
-            self.disarm_live_cursors(&cursor);
+            self.disarm_live_cursors(&cursor, armed);
             self.runnables[index].inner = Some(runnable);
             if used.ticks > allowed {
                 return Err(SchedError::BudgetExceeded {
@@ -4753,7 +4753,15 @@ impl Scheduler {
     /// is starting, keeping its own tick. The event that comes out is at an
     /// absolute instant ahead of every runnable, so nothing is carried past
     /// anybody and nothing fires early.
-    fn arm_live_cursors(&mut self, index: usize, cursor: &TickCursor, shared: &[OscillatorId]) {
+    ///
+    /// Returns whether any slot was armed, which is what
+    /// [`Scheduler::disarm_live_cursors`] has to undo.
+    fn arm_live_cursors(
+        &mut self,
+        index: usize,
+        cursor: &TickCursor,
+        shared: &[OscillatorId],
+    ) -> bool {
         if self.lazy_snapshot.is_none() {
             self.lazy_snapshot = Some(self.lazy.iter().cloned().collect());
         }
@@ -4761,11 +4769,11 @@ impl Scheduler {
         self.build_ratios();
         let domain = self.runnables[index].domain;
         let Ok(osc) = self.forest.root_of(domain) else {
-            return;
+            return false;
         };
         if shared.contains(&osc) {
             cursor.watch(None);
-            return;
+            return false;
         }
         // The forest's position for the runnable's own domain, **not** what the
         // cursor currently reads. A core that overran its last budget has
@@ -4776,8 +4784,9 @@ impl Scheduler {
         // quantum to quantum, behind by a different amount each time.
         let (Ok(base_cursor), Ok(here)) = (self.forest.ticks(domain), self.forest.position(domain))
         else {
-            return;
+            return false;
         };
+        let mut armed = false;
         for (slot, ratio) in self.lazy.iter().zip(self.ratios_of(index)) {
             let Ok(slot_osc) = self.forest.root_of(slot.domain) else {
                 continue;
@@ -4803,11 +4812,13 @@ impl Scheduler {
                 base_tick,
                 ratio,
             });
+            armed = true;
         }
         // Armed, so every slot can now say where its next event falls in the
         // runnable's own ticks — which is what the cursor needs in order to
         // catch them up from inside a cycle.
         cursor.watch(self.lazy_snapshot.clone());
+        armed
     }
 
     /// The read view runnable `index` carries through a `run` call that ends
@@ -4936,8 +4947,18 @@ impl Scheduler {
 
     /// Drop every live view. Between runnables the published position is the
     /// only honest one.
-    fn disarm_live_cursors(&self, cursor: &TickCursor) {
+    ///
+    /// `armed` is what [`Scheduler::arm_live_cursors`] returned for this
+    /// runnable. A live view exists only between that call and this one — the
+    /// dispatched round arms and disarms its own, inside itself — so when it
+    /// armed nothing there is nothing to drop, and a board whose runnables
+    /// share one crystal does not take every slot's lock once per runnable
+    /// per round to store the `None` already there.
+    fn disarm_live_cursors(&self, cursor: &TickCursor, armed: bool) {
         cursor.watch(None);
+        if !armed {
+            return;
+        }
         for slot in &self.lazy {
             slot.disarm();
         }
