@@ -3503,3 +3503,373 @@ fn a_quick_store_is_the_store_the_span_loop_makes() {
     assert!(kept > 1000, "{kept} left it standing");
     assert!(dirtied > 1000, "{dirtied} stores marked a page");
 }
+
+// ---------------------------------------------------------------------------
+// The per-master access cache
+// ---------------------------------------------------------------------------
+
+/// An [`AccessCache`] is the space, to the master holding it: every load and
+/// every store over the whole zoo, through a cache on one copy and through
+/// [`AddressSpace::read`] and [`AddressSpace::write`] on the other, with the
+/// same result, the same bytes, the same dirty pages and the same effect on a
+/// reservation — including for the debug accesses that must have none.
+#[test]
+fn an_access_cache_is_the_space_to_its_master() {
+    let (cached, bases, cached_window, cached_stores) = quick_zoo();
+    let (plain, _, plain_window, plain_stores) = quick_zoo();
+    let cached_slot = MonitorSlot::new(Arc::clone(&cached), 4).unwrap();
+    let plain_slot = MonitorSlot::new(Arc::clone(&plain), 4).unwrap();
+    let dirty = |stores: &[Arc<RamStore>]| -> Vec<bool> {
+        stores.iter().map(|s| s.take_page_dirty(0)).collect()
+    };
+    let mut cache = AccessCache::new();
+    let mut seq = 0u64;
+    let (mut loads, mut stores, mut refused) = (0u32, 0u32, 0u32);
+    for pass in 0..2 {
+        for &base in &bases {
+            for off in ZOO_OFFSETS {
+                for width in ZOO_WIDTHS {
+                    for attrs in zoo_attrs() {
+                        let addr = base + off;
+                        let what = alloc::format!("{addr:#x}, {width:?}, {attrs:?}, pass {pass}");
+
+                        let got = cache.read(&cached, addr, width, attrs);
+                        assert_eq!(got, plain.read(addr, width, attrs), "read({what})");
+                        match got {
+                            Ok(_) => loads += 1,
+                            Err(_) => refused += 1,
+                        }
+
+                        seq += 1;
+                        let value = seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        cached_slot.reserve(addr);
+                        plain_slot.reserve(addr);
+                        let got = cache.write(&cached, addr, width, value, attrs);
+                        assert_eq!(got, plain.write(addr, width, value, attrs), "write({what})");
+                        stores += u32::from(got.is_ok());
+                        assert_eq!(cached_slot.holds(), plain_slot.holds(), "monitor: {what}");
+                        if attrs.debug {
+                            assert!(cached_slot.holds(), "a debug store broke one: {what}");
+                        }
+                        assert_eq!(
+                            dirty(&cached_stores),
+                            dirty(&plain_stores),
+                            "dirty pages: {what}"
+                        );
+                        let (c, p) = (cached.view(), plain.view());
+                        for a in addr.saturating_sub(8)..addr + 16 {
+                            let (mut x, mut y) = ([0u8], [0u8]);
+                            let rx = c.read_bytes(a, &mut x, MemAttrs::DEBUG);
+                            let ry = p.read_bytes(a, &mut y, MemAttrs::DEBUG);
+                            assert_eq!((rx, x), (ry, y), "byte {a:#x} after write({what})");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(zoo_image(&cached), zoo_image(&plain), "pass {pass}");
+        // A rebase bumps no generation, so the cache is not told. It does not
+        // need to be: a rebasable window is not something it keeps.
+        cached.rebase(&cached_window, 0x80).unwrap();
+        plain.rebase(&plain_window, 0x80).unwrap();
+    }
+    assert!(loads > 4000 && stores > 3000 && refused > 2000);
+
+    // And it is the *cache* answering where it should be, not the fallback
+    // being right behind it: the map holds exactly the plain stores.
+    let map = cache.map.as_deref().expect("the cache was used");
+    let at = MemAttrs::DEFAULT;
+    let fetch = at.with_purpose(AccessPurpose::FETCH);
+    for a in [
+        0x000, 0x100, 0x200, 0x300, 0x400, 0x500, 0x900, 0xa00, 0x1100,
+    ] {
+        assert!(map.load(a, Width::U32, at).is_some(), "{a:#x} is a store");
+    }
+    for a in [0x600, 0x700, 0x800, 0xb00, 0xc00, 0xd00, 0xe00, 0xf00] {
+        assert!(map.load(a, Width::U32, at).is_none(), "{a:#x} is not");
+    }
+    assert!(map.load(0x400, Width::U16, fetch).is_none(), "r-- fetched");
+    assert!(map.load(0x500, Width::U16, fetch).is_some(), "r-x fetched");
+    assert!(map.load(0x03d, Width::U32, at).is_none(), "a straddle");
+    for a in [0x000, 0x100, 0x900] {
+        assert!(map.store(a, Width::U32).is_some(), "{a:#x} takes a store");
+    }
+    for a in [0x200, 0x400, 0x500, 0x600, 0xa00, 0xc00, 0xd00, 0x1100] {
+        assert!(map.store(a, Width::U32).is_none(), "{a:#x} does not");
+    }
+}
+
+/// A cache is derived state and the generation is what invalidates it: every
+/// kind of retopology — a swap, an unmap, a device mapped where RAM was, a
+/// reprotect — is seen by the very next access.
+#[test]
+fn an_access_cache_follows_every_retopology() {
+    let space = AddressSpace::new("mem", 32);
+    let at = MemAttrs::DEFAULT;
+    let filled = |byte: u8| {
+        let store = Arc::new(RamStore::new(0x100));
+        store.fill(0, 0x100, byte).unwrap();
+        store
+    };
+    let (a, b) = (filled(0xaa), filled(0xbb));
+    let mut cache = AccessCache::new();
+
+    let id = space
+        .topology()
+        .map(Region::ram("a", a.clone()), 0x1000)
+        .unwrap();
+    assert_eq!(cache.read(&space, 0x1000, Width::U16, at), Ok(0xaaaa));
+    cache.write(&space, 0x1004, Width::U8, 0x01, at).unwrap();
+    assert_eq!(a.read_u8(4), Ok(0x01));
+
+    // Swapped for another store at the same address, in one guard.
+    let id = {
+        let mut t = space.topology();
+        t.unmap(id).unwrap();
+        t.map(Region::ram("b", b.clone()), 0x1000).unwrap()
+    };
+    assert_eq!(cache.read(&space, 0x1000, Width::U16, at), Ok(0xbbbb));
+    cache.write(&space, 0x1008, Width::U8, 0x02, at).unwrap();
+    assert_eq!(b.read_u8(8), Ok(0x02));
+    assert_eq!(
+        a.read_u8(8),
+        Ok(0xaa),
+        "the store that was unmapped is left alone"
+    );
+
+    // Write-protected: the store is refused, by the space, and nothing moves.
+    space.topology().reprotect(id, Perms::READ).unwrap();
+    assert_eq!(
+        cache.write(&space, 0x1010, Width::U8, 0x03, at),
+        Err(BusError::Protected)
+    );
+    assert_eq!(b.read_u8(0x10), Ok(0xbb));
+    assert_eq!(cache.read(&space, 0x1010, Width::U8, at), Ok(0xbb));
+
+    // Unmapped.
+    space.topology().unmap(id).unwrap();
+    assert_eq!(
+        cache.read(&space, 0x1000, Width::U16, at),
+        Err(BusError::Unassigned)
+    );
+    assert_eq!(
+        cache.write(&space, 0x1000, Width::U16, 0, at),
+        Err(BusError::Unassigned)
+    );
+
+    // A device where the RAM was: a call every time, exactly once per access,
+    // and a debug read still pops nothing.
+    space
+        .topology()
+        .map(
+            Region::io("fifo", 0x100, Arc::new(Fifo::new(&[1, 2, 3, 4]))),
+            0x1000,
+        )
+        .unwrap();
+    assert_eq!(cache.read(&space, 0x1000, Width::U8, at), Ok(1));
+    assert_eq!(
+        cache.read(&space, 0x1000, Width::U8, MemAttrs::DEBUG),
+        Ok(2)
+    );
+    assert_eq!(
+        cache.read(&space, 0x1000, Width::U8, MemAttrs::DEBUG),
+        Ok(2)
+    );
+    assert_eq!(cache.read(&space, 0x1000, Width::U8, at), Ok(2));
+    assert_eq!(cache.read(&space, 0x1000, Width::U8, at), Ok(3));
+}
+
+/// What "current" means while a retopology is *open*: a cache whose
+/// generation still matches answers from the map as it stood — the access is
+/// deemed to precede the retopology — and one with nothing to go on asks the
+/// space, which says `Retry`. Once the guard closes both see the new map.
+#[test]
+fn an_access_cache_linearises_at_its_generation_check() {
+    let space = AddressSpace::new("mem", 32);
+    let at = MemAttrs::DEFAULT;
+    let (old, new) = (
+        Arc::new(RamStore::new(0x100)),
+        Arc::new(RamStore::new(0x100)),
+    );
+    old.fill(0, 0x100, 0x11).unwrap();
+    new.fill(0, 0x100, 0x22).unwrap();
+    let id = space
+        .topology()
+        .map(Region::ram("old", old), 0x1000)
+        .unwrap();
+    let mut warm = AccessCache::new();
+    assert_eq!(warm.read(&space, 0x1000, Width::U8, at), Ok(0x11));
+    let mut cold = AccessCache::new();
+    {
+        let mut t = space.topology();
+        t.unmap(id).unwrap();
+        t.map(Region::ram("new", new), 0x1000).unwrap();
+        assert_eq!(space.read(0x1000, Width::U8, at), Err(BusError::Retry));
+        assert_eq!(
+            cold.read(&space, 0x1000, Width::U8, at),
+            Err(BusError::Retry)
+        );
+        assert_eq!(warm.read(&space, 0x1000, Width::U8, at), Ok(0x11));
+    }
+    assert_eq!(warm.read(&space, 0x1000, Width::U8, at), Ok(0x22));
+    assert_eq!(cold.read(&space, 0x1000, Width::U8, at), Ok(0x22));
+}
+
+/// Two spaces at the same generation are still two spaces; a clone and a
+/// cleared cache hold nothing.
+#[test]
+fn an_access_cache_tells_two_spaces_apart_and_clones_empty() {
+    let at = MemAttrs::DEFAULT;
+    let make = |byte: u8| {
+        let space = AddressSpace::new("mem", 32);
+        let store = Arc::new(RamStore::new(0x100));
+        store.fill(0, 0x100, byte).unwrap();
+        space
+            .topology()
+            .map(Region::ram("ram", store), 0x1000)
+            .unwrap();
+        space
+    };
+    let (one, two) = (make(0x11), make(0x22));
+    assert_eq!(one.generation(), two.generation());
+    let mut cache = AccessCache::new();
+    for _ in 0..3 {
+        assert_eq!(cache.read(&one, 0x1000, Width::U8, at), Ok(0x11));
+        assert_eq!(cache.read(&two, 0x1000, Width::U8, at), Ok(0x22));
+        cache.write(&one, 0x1001, Width::U8, 0x33, at).unwrap();
+        assert_eq!(two.read(0x1001, Width::U8, at), Ok(0x22));
+        assert_eq!(one.read(0x1001, Width::U8, at), Ok(0x33));
+    }
+    assert!(cache.map.is_some());
+    let copy = cache.clone();
+    assert!(copy.map.is_none() && copy.generation == 0);
+    cache.clear();
+    assert!(cache.map.is_none() && cache.generation == 0);
+    assert_eq!(cache.read(&one, 0x1000, Width::U8, at), Ok(0x11));
+}
+
+/// The cache holds stores and never a device: a master that keeps one cannot
+/// be what keeps a device — or, through it, itself — alive.
+#[test]
+fn an_access_cache_keeps_stores_alive_and_devices_not() {
+    let space = AddressSpace::new("mem", 32);
+    let store = Arc::new(RamStore::new(0x100));
+    let device: Arc<dyn MemOps> = Arc::new(Scratch::new(0x100));
+    let weak_device = Arc::downgrade(&device);
+    let (ram_id, dev_id) = {
+        let mut t = space.topology();
+        (
+            t.map(Region::ram("ram", store.clone()), 0x1000).unwrap(),
+            t.map(Region::io("dev", 0x100, device), 0x2000).unwrap(),
+        )
+    };
+    let mut cache = AccessCache::new();
+    cache
+        .read(&space, 0x1000, Width::U8, MemAttrs::DEFAULT)
+        .unwrap();
+    cache
+        .read(&space, 0x2000, Width::U8, MemAttrs::DEFAULT)
+        .unwrap();
+    {
+        let mut t = space.topology();
+        t.unmap(ram_id).unwrap();
+        t.unmap(dev_id).unwrap();
+    }
+    // The stale map still holds the store — merely stale, never dangling —
+    // and never held the device.
+    assert!(
+        weak_device.upgrade().is_none(),
+        "the cache kept a device alive"
+    );
+    assert_eq!(Arc::strong_count(&store), 2);
+    cache.clear();
+    assert_eq!(Arc::strong_count(&store), 1);
+}
+
+/// One thread retopologises under a master that is reading and storing
+/// through its cache on another. Every load must see one whole store or the
+/// other, or an honest refusal — never a mixture, and never a store that was
+/// not mapped at that address at any time — and when the dust settles the
+/// cache and the space agree.
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[test]
+fn an_access_cache_survives_a_concurrent_retopology() {
+    use core::sync::atomic::AtomicBool;
+
+    let space = Arc::new(AddressSpace::new("mem", 32));
+    let at = MemAttrs::DEFAULT;
+    let stores: Vec<Arc<RamStore>> = [0x11u8, 0x22]
+        .into_iter()
+        .map(|byte| {
+            let store = Arc::new(RamStore::new(0x1000));
+            store.fill(0, 0x1000, byte).unwrap();
+            store
+        })
+        .collect();
+    // A third store nothing ever maps: the canary for a stale answer.
+    let reads = AtomicU64::new(0);
+    let done = AtomicBool::new(false);
+    let mut seen = [0u64; 4];
+    std::thread::scope(|scope| {
+        let master = scope.spawn(|| {
+            let mut cache = AccessCache::new();
+            let mut seen = [0u64; 4];
+            let mut k = 0u64;
+            while !done.load(Ordering::Acquire) {
+                k += 1;
+                match cache.read(&space, 0x1000 + (k % 64) * 8, Width::U64, at) {
+                    Ok(0x1111_1111_1111_1111) => seen[0] += 1,
+                    Ok(0x2222_2222_2222_2222) => seen[1] += 1,
+                    Err(BusError::Unassigned) => seen[2] += 1,
+                    Err(BusError::Retry) => seen[3] += 1,
+                    other => panic!("a load through the cache saw {other:x?}"),
+                }
+                // A store well away from the bytes being checked: it must
+                // land, or be refused, and must not disturb them.
+                match cache.write(&space, 0x1800, Width::U32, k, at) {
+                    Ok(()) | Err(BusError::Unassigned | BusError::Retry) => {}
+                    other => panic!("a store through the cache answered {other:?}"),
+                }
+                reads.fetch_add(1, Ordering::Release);
+            }
+            // Quiescent now: the cache and the space must agree.
+            for off in (0..0x800).step_by(8) {
+                assert_eq!(
+                    cache.read(&space, 0x1000 + off, Width::U64, at),
+                    space.read(0x1000 + off, Width::U64, at)
+                );
+            }
+            seen
+        });
+        let mut mapped = None;
+        for round in 0..3000u64 {
+            {
+                let mut t = space.topology();
+                if let Some(id) = mapped.take() {
+                    t.unmap(id).unwrap();
+                }
+                // Every third round leaves the address unmapped for a while.
+                if round % 3 != 2 {
+                    let store = stores[(round % 2) as usize].clone();
+                    mapped = Some(t.map(Region::ram("ram", store), 0x1000).unwrap());
+                }
+            }
+            // Early on, wait for the master to get an access in under each
+            // topology, so that the transitions are really exercised however
+            // the host schedules the two threads.
+            if round < 64 {
+                let before = reads.load(Ordering::Acquire);
+                while reads.load(Ordering::Acquire) < before + 2 {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        done.store(true, Ordering::Release);
+        seen = master.join().expect("the master thread panicked");
+    });
+    assert!(
+        seen[0] > 0 && seen[1] > 0,
+        "both stores were read: {seen:?}"
+    );
+    assert!(seen[2] > 0, "the unmapped interval was seen: {seen:?}");
+}

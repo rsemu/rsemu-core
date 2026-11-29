@@ -257,6 +257,14 @@ impl FlatLeaf {
         !self.terms.is_empty()
     }
 
+    /// The permissions under which an access to this leaf is one plain store
+    /// with nothing left to check — the set [`FlatEntry::quick_load`] and
+    /// [`FlatEntry::quick_store`] test, as its entry left it.
+    #[inline]
+    pub(super) fn quick(&self) -> Perms {
+        self.quick
+    }
+
     /// The repeat period, if this leaf is reached through a repeating window.
     #[inline]
     #[must_use]
@@ -1031,14 +1039,32 @@ pub struct FlatView {
 /// level and the store is 2.9 ns faster.
 ///
 /// [`DispatchPolicy::Dense`]: super::DispatchPolicy::Dense
+///
+/// Generic over what it indexes — anything sorted, non-overlapping and able
+/// to say where it starts and how long it is ([`Spanned`]) — because the
+/// per-master [`AccessCache`](super::AccessCache) keeps a second, smaller
+/// list of the same shape and should not have a second copy of the search.
 #[derive(Debug, Default)]
-struct Buckets {
+pub(super) struct Buckets {
     /// `addr >> shift` is the bucket.
     shift: u32,
     /// Per bucket, the half-open run `[lo, hi)` of entry indices that
     /// intersect it. Empty for a bucket nothing is mapped in, and the table
     /// stops at the last mapped byte.
     runs: Vec<[u32; 2]>,
+}
+
+/// Something a [`Buckets`] can index: a range of guest addresses.
+pub(super) trait Spanned {
+    /// First address covered, and how many bytes.
+    fn span(&self) -> (u64, u64);
+}
+
+impl Spanned for FlatEntry {
+    #[inline(always)]
+    fn span(&self) -> (u64, u64) {
+        (self.start, self.len)
+    }
 }
 
 impl Buckets {
@@ -1049,11 +1075,17 @@ impl Buckets {
     /// The most. Eight bytes each, so 32 KiB for the largest view.
     const MAX: u64 = 4096;
 
-    /// The longest run [`FlatView::find`] scans rather than searches.
+    /// The longest run [`Buckets::find`] scans rather than searches.
     const SCAN: usize = 4;
 
     /// Index `entries`, which are sorted and do not overlap.
-    fn build(entries: &[FlatEntry]) -> Buckets {
+    pub(super) fn build<T: Spanned>(entries: &[T]) -> Buckets {
+        // The last byte of an entry, inclusive, so that one reaching the top
+        // of a 64-bit space does not need the 65th bit.
+        let end = |e: &T| {
+            let (start, len) = e.span();
+            start.saturating_add(len.saturating_sub(1))
+        };
         let Some(last) = entries.last() else {
             return Buckets::default();
         };
@@ -1062,9 +1094,7 @@ impl Buckets {
         if u32::try_from(entries.len()).is_err() {
             return Buckets::default();
         }
-        // Inclusive, so that a view reaching the top of a 64-bit space does
-        // not need the 65th bit.
-        let top = last.start.saturating_add(last.len.saturating_sub(1));
+        let top = end(last);
         let want = (entries.len() as u64)
             .saturating_mul(64)
             .next_power_of_two()
@@ -1081,21 +1111,83 @@ impl Buckets {
             let first = b << shift;
             let last = first | ((1u64 << shift) - 1);
             // Entries wholly below this bucket are behind us for good...
-            while entries
-                .get(lo)
-                .is_some_and(|e| e.start.saturating_add(e.len.saturating_sub(1)) < first)
-            {
+            while entries.get(lo).is_some_and(|e| end(e) < first) {
                 lo += 1;
             }
             // ...and everything starting at or below its last byte is a
             // candidate.
             hi = hi.max(lo);
-            while entries.get(hi).is_some_and(|e| e.start <= last) {
+            while entries.get(hi).is_some_and(|e| e.span().0 <= last) {
                 hi += 1;
             }
             runs.push([lo as u32, hi as u32]);
         }
         Buckets { shift, runs }
+    }
+
+    /// The index in `entries` — the list this was built over — of the one
+    /// covering `addr`.
+    ///
+    /// One load from the table, and then the few entries that bucket can
+    /// hold.
+    ///
+    /// # A short run is scanned, not searched
+    ///
+    /// A run of up to [`Buckets::SCAN`] entries is tested one after another
+    /// with the compare that decides the answer anyway. A binary search over
+    /// two or three entries is no fewer compares and is a chain of dependent
+    /// loads ending in a conditional move, which the processor cannot guess
+    /// its way through; a scan is branches, and a guest that keeps hitting
+    /// the same RAM is predicted straight to it. An STM32's three RAMs sit
+    /// within 256 KiB of each other and share a bucket: a load from the first
+    /// under a held view was 8.5 ns searched and 4.9 scanned, where a fetch
+    /// from the flash array, alone in its bucket, was 4.2 either way.
+    ///
+    /// `inline(always)` for the reason given at `Topology::locate` in
+    /// [`space`](super), which is this function's hot caller.
+    #[inline(always)]
+    pub(super) fn find<T: Spanned>(&self, entries: &[T], addr: u64) -> Option<usize> {
+        let Some(&[lo, hi]) = usize::try_from(addr >> self.shift)
+            .ok()
+            .and_then(|i| self.runs.get(i))
+        else {
+            // Above the last mapped byte — or a list too large to index,
+            // which has no table at all.
+            return if self.runs.is_empty() {
+                Self::search(entries, addr)
+            } else {
+                None
+            };
+        };
+        let lo = lo as usize;
+        let run = entries.get(lo..hi as usize)?;
+        if run.len() <= Self::SCAN {
+            // `wrapping_sub` folds "starts at or below `addr`" and "ends above
+            // it" into one compare: an entry that starts above `addr` wraps to
+            // something no length reaches.
+            for (i, e) in run.iter().enumerate() {
+                let (start, len) = e.span();
+                if addr.wrapping_sub(start) < len {
+                    return Some(lo + i);
+                }
+            }
+            return None;
+        }
+        Self::search(run, addr).map(|i| lo + i)
+    }
+
+    /// The entry of `run` covering `addr`, by binary search: a bucket shared
+    /// by many small apertures.
+    ///
+    /// Inlined with [`find`](Buckets::find), which was tried the other way
+    /// first on the argument that an access that reaches this loop is on its
+    /// way to a device call anyway. The call cost an MMIO load 0.5 to 0.6 ns
+    /// (18.7 to 19.3) and bought a RAM access nothing measurable.
+    #[inline(always)]
+    fn search<T: Spanned>(run: &[T], addr: u64) -> Option<usize> {
+        let i = run.partition_point(|e| e.span().0 <= addr).checked_sub(1)?;
+        let (start, len) = run.get(i)?.span();
+        (addr.wrapping_sub(start) < len).then_some(i)
     }
 }
 
@@ -1176,67 +1268,15 @@ impl FlatView {
     /// The entry covering `addr`, by index.
     ///
     /// The only path for a space with no dense dispatch table, which is every
-    /// board in `machines/`: one load from the bucket index, and then the few
-    /// entries that bucket can hold.
-    ///
-    /// # A short run is scanned, not searched
-    ///
-    /// A run of up to [`Buckets::SCAN`] entries is tested one after another
-    /// with the compare that decides the answer anyway. A binary search over
-    /// two or three entries is no fewer compares and is a chain of dependent
-    /// loads ending in a conditional move, which the processor cannot guess
-    /// its way through; a scan is branches, and a guest that keeps hitting
-    /// the same RAM is predicted straight to it. An STM32's three RAMs sit
-    /// within 256 KiB of each other and share a bucket: a load from the first
-    /// under a held view was 8.5 ns searched and 5.7 scanned, where a fetch
-    /// from the flash array, alone in its bucket, was 4.2 either way.
+    /// board in `machines/`: the view's bucket index, which says what a
+    /// lookup costs and why.
     ///
     /// `inline(always)` for the reason given at `Topology::locate` in
     /// [`space`](super), which is this function's hot caller.
     #[inline(always)]
     #[must_use]
     pub fn find(&self, addr: u64) -> Option<usize> {
-        let b = &self.buckets;
-        let Some(&[lo, hi]) = usize::try_from(addr >> b.shift)
-            .ok()
-            .and_then(|i| b.runs.get(i))
-        else {
-            // Above the last mapped byte — or a view too large to index,
-            // which has no table at all.
-            return if b.runs.is_empty() {
-                Self::search(&self.entries, addr)
-            } else {
-                None
-            };
-        };
-        let lo = lo as usize;
-        let run = self.entries.get(lo..hi as usize)?;
-        if run.len() <= Buckets::SCAN {
-            // `wrapping_sub` folds "starts at or below `addr`" and "ends above
-            // it" into one compare: an entry that starts above `addr` wraps to
-            // something no length reaches.
-            for (i, e) in run.iter().enumerate() {
-                if addr.wrapping_sub(e.start) < e.len {
-                    return Some(lo + i);
-                }
-            }
-            return None;
-        }
-        Self::search(run, addr).map(|i| lo + i)
-    }
-
-    /// The entry of `run` covering `addr`, by binary search: a bucket shared
-    /// by many small apertures.
-    ///
-    /// Inlined with [`find`](FlatView::find), which was tried the other way
-    /// first on the argument that an access that reaches this loop is on its
-    /// way to a device call anyway. The call cost an MMIO load 0.5 to 0.6 ns
-    /// (18.7 to 19.3) and bought a RAM access nothing measurable.
-    #[inline(always)]
-    fn search(run: &[FlatEntry], addr: u64) -> Option<usize> {
-        let i = run.partition_point(|e| e.start <= addr).checked_sub(1)?;
-        let e = run.get(i)?;
-        (addr.wrapping_sub(e.start) < e.len).then_some(i)
+        self.buckets.find(&self.entries, addr)
     }
 
     /// The entry at `index`.

@@ -188,6 +188,27 @@ impl Slot {
 /// What a hit skips is the topology read guard, the dispatch table, the flat
 /// entry and the checks, which is most of what a load from RAM costs.
 ///
+/// # Where it stops paying
+///
+/// Two access patterns evict a slot on every access, and both are ordinary:
+///
+/// * **Two hot pages with one index.** The table is direct-mapped on the low
+///   six bits of the page number. A microcontroller's flash and RAM both
+///   start on a large power-of-two boundary, so its program counter and its
+///   stack are in pages that differ only above those bits.
+/// * **A fetch and a load of the same page.** A slot is filled for one
+///   permission and a literal pool is *loaded* from the page the code beside
+///   it is *fetched* from.
+///
+/// Each refill is a guarded probe of the space, so the cache is then several
+/// times dearer than not having one: `benches/space_access.rs` measures
+/// 21 ns an access for either pattern against 3.1 for a hit and 11.5 for a
+/// plain [`AddressSpace::read`]. [`AccessCache`](super::AccessCache) keeps
+/// whole regions rather than pages, checks the permission per access rather
+/// than per fill, and also stores; it has neither pattern, and is what a new
+/// adopter should reach for. This type stays for the holder that wants the
+/// [`DirectSpan`] itself, to index many bytes of one page in a row.
+///
 /// Per master and not shared: the holder passes the same space every time.
 /// A cache that has been used with one space and is handed another would
 /// answer from the first for as long as the two generations happened to

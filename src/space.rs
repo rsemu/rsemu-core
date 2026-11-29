@@ -441,6 +441,7 @@
 
 mod attrs;
 mod buslock;
+mod cache;
 mod direct;
 mod dispatch;
 mod flat;
@@ -478,6 +479,7 @@ pub use attrs::{
     RequesterId,
 };
 pub use buslock::{BusLock, BusLockGuard};
+pub use cache::AccessCache;
 pub use direct::{DirectSpan, ReadCache};
 pub use dispatch::{Dispatch, DispatchEntry, DispatchPolicy};
 pub use flat::{EntryKind, FlatEntry, FlatLeaf, FlatTarget, FlatView, RegionId};
@@ -494,6 +496,7 @@ use crate::core::error::{BusError, Error};
 use crate::core::sync::{LockRank, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::core::value::{Endian, Width};
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use flat::RebaseIndex;
@@ -601,6 +604,10 @@ struct Topology {
     root: Vec<(MappingId, Mapping)>,
     next_id: u64,
     flat: FlatView,
+    /// The part of `flat` a master may keep: its plain stores, and nothing
+    /// that could be a device. Shared out by [`AddressSpace::quick_map`] to
+    /// each [`AccessCache`], and replaced — never edited — on a retopology.
+    quick: Arc<cache::QuickMap>,
     dispatch: Option<Dispatch>,
     rebase_index: RebaseIndex,
     /// Set when `root` has changed and the derived state has not caught up.
@@ -716,6 +723,7 @@ impl AddressSpace {
                     root: Vec::new(),
                     next_id: 1,
                     flat: FlatView::default(),
+                    quick: Arc::default(),
                     dispatch: None,
                     rebase_index: RebaseIndex::new(),
                     dirty: false,
@@ -955,6 +963,18 @@ impl AddressSpace {
             space: self,
             topo: self.topo.try_read()?,
         })
+    }
+
+    /// The plain stores of this space as they stand, and the generation they
+    /// stand under — what an [`AccessCache`] keeps. `None` while a retopology
+    /// holds the space, when there is nothing consistent to hand out.
+    ///
+    /// The pair is read under one guard, so the generation is the map's own:
+    /// a cache that compares it with [`AddressSpace::generation`] and finds
+    /// them equal is holding the current map.
+    fn quick_map(&self) -> Option<(Arc<cache::QuickMap>, u64)> {
+        let topo = self.topo.try_read()?;
+        Some((Arc::clone(&topo.quick), self.generation()))
     }
 
     // -----------------------------------------------------------------
@@ -2182,6 +2202,7 @@ impl TopologyGuard<'_> {
             }
         };
         self.topo.dispatch = Dispatch::build(&flat, self.space.dispatch_policy);
+        self.topo.quick = Arc::new(cache::QuickMap::build(&flat));
         self.topo.flat = flat;
         self.topo.rebase_index = index;
         // The write guard excludes every reader, so this cannot race;
