@@ -1172,6 +1172,23 @@ struct CursorInner {
     /// same thing (`Scheduler::ticks_alike`); see
     /// [`TickCursor::shared_counter`].
     counter: Arc<AtomicU64>,
+    /// Which lazily-advanced devices have been accessed since this was last
+    /// cleared: one bit per [`LazyId`], shared by the scheduler, every lazy
+    /// slot and every cursor on one machine. See [`TickCursor::settle`].
+    touched: Arc<AtomicU64>,
+    /// Whether this runnable ends its `run` call at an event that comes into
+    /// existence while it executes ([`TickCursor::stop_at_new_events`]). Set
+    /// at realize and never cleared.
+    stops: AtomicBool,
+    /// How a lazily-advanced device's event tick converts into this
+    /// runnable's ticks, for the length of one `run` call. Written by the
+    /// scheduler only while the runnable is not executing, and read only from
+    /// the runnable's own execution, so the lock is never contended.
+    stop_view: Mutex<Option<Arc<StopView>>>,
+    /// The lowest tick [`TickCursor::settle`] has told the runnable to stop
+    /// at during this `run` call, or `u64::MAX` for none. Derived state: it
+    /// exists only inside a `run` call and is in no snapshot.
+    stop: AtomicU64,
 }
 
 impl TickCursor {
@@ -1187,14 +1204,23 @@ impl TickCursor {
     /// machine sees the same world stop.
     #[must_use]
     pub fn with_exit(exit: ExitFlag) -> TickCursor {
-        TickCursor::with_exit_on(exit, Arc::new(AtomicU64::new(0)))
+        TickCursor::with_exit_on(
+            exit,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        )
     }
 
     /// The same, reading the free-running counter `counter` rather than one of
     /// its own — which is what makes two runnables on one crystal share it
-    /// ([`TickCursor::shared_counter`]).
+    /// ([`TickCursor::shared_counter`]) — and looking for accesses in
+    /// `touched`, the machine's own mark ([`TickCursor::settle`]).
     #[must_use]
-    pub(crate) fn with_exit_on(exit: ExitFlag, counter: Arc<AtomicU64>) -> TickCursor {
+    pub(crate) fn with_exit_on(
+        exit: ExitFlag,
+        counter: Arc<AtomicU64>,
+        touched: Arc<AtomicU64>,
+    ) -> TickCursor {
         TickCursor {
             inner: Arc::new(CursorInner {
                 ticks: AtomicU64::new(0),
@@ -1206,6 +1232,10 @@ impl TickCursor {
                 requester: AtomicU32::new(0),
                 anchor: AtomicU64::new(0),
                 counter,
+                touched,
+                stops: AtomicBool::new(false),
+                stop_view: Mutex::new(None),
+                stop: AtomicU64::new(u64::MAX),
             }),
         }
     }
@@ -1373,6 +1403,140 @@ impl TickCursor {
             }
         }
         self.inner.deadline.store(next, AtomicOrdering::Relaxed);
+    }
+
+    /// Ask for this runnable's `run` call to end at an event a
+    /// lazily-advanced device takes on **while the call is under way**, and
+    /// promise to honour the answer: the core calls [`TickCursor::settle`]
+    /// after every access that may have reached such a device, and stops at
+    /// the tick it is given exactly as it stops at the end of a budget.
+    ///
+    /// Opt-in, like [`LazyHandle::read_at_readers`], and for the same reason:
+    /// the conversions behind it are built once per runnable per round, and a
+    /// core that never asks should not pay for them. Asked at realize, so a
+    /// machine rebuilt to take a snapshot asks for exactly what the saved one
+    /// did. A runnable that never calls this is scheduled exactly as it was
+    /// before it existed.
+    pub fn stop_at_new_events(&self) {
+        self.inner.stops.store(true, AtomicOrdering::Relaxed);
+    }
+
+    /// Whether the last access this runnable made changed where its `run`
+    /// call has to end: the tick to stop at, in the runnable's own ticks —
+    /// the same count [`TickCursor::set`] publishes — or `None` when nothing
+    /// moved in.
+    ///
+    /// # What it is for
+    ///
+    /// A round's end is decided before any runnable executes, from the events
+    /// the machine's devices had at that moment
+    /// (`Scheduler::natural_target`). A guest write that *starts* something
+    /// — a timer enabled, a comparator armed, a frame begun — gives a device
+    /// an event the round was not bounded by, and a device is delivered its
+    /// own events at a round's end. So a timer enabled five microseconds into
+    /// a one-millisecond round was first looked at 995 µs later, and the
+    /// periods that had gone by arrived as one update.
+    ///
+    /// The repair is to make that event the round's end. The core asks here
+    /// after an access; if a device it touched now has an event inside the
+    /// budget, the answer is that event's tick, the core lowers its allowance
+    /// to it and returns at the first instruction boundary at or past it,
+    /// reporting the tick as consumed and carrying the overrun as debt, and
+    /// the scheduler ends the round at the instant the core stopped on.
+    ///
+    /// # Why the budget, and not the cursor's deadline
+    ///
+    /// Because every engine of a core compares its allowance at guest
+    /// instruction boundaries, and nothing else is common to them. An
+    /// interpreter that publishes its position at each fetch and a translated
+    /// block that never fetches cross a cached deadline at different grains,
+    /// so a device caught up *from the cursor* at a re-read deadline lands on
+    /// a different instruction in each — the engines disagree, which the
+    /// first attempt at this measured. A lowered allowance stops every engine
+    /// on the same instruction, and the event is then delivered where every
+    /// round delivers one: at its close, with the runnable standing on it.
+    ///
+    /// # What it costs
+    ///
+    /// One relaxed load when no lazily-advanced device was accessed since the
+    /// last call, which is every RAM access. Otherwise each device accessed
+    /// is asked for its next event, under its slot's leaf lock.
+    ///
+    /// `now` is the runnable's own position, as it would publish it. The
+    /// answer is never below it — an event already behind the runnable ends
+    /// the call at the next boundary — and never at or past the end of the
+    /// budget, which already stops the core.
+    ///
+    /// `None`, always, outside a scheduled `run` call, for a runnable that
+    /// did not call [`TickCursor::stop_at_new_events`], and under
+    /// [`ThreadingMode::Parallel`], whose round delivers a device's events
+    /// at its end.
+    #[inline]
+    pub fn settle(&self, now: u64) -> Option<u64> {
+        if self.inner.touched.load(AtomicOrdering::Relaxed) == 0 {
+            return None;
+        }
+        self.settle_touched(now)
+    }
+
+    /// The slow half of [`TickCursor::settle`]: some device was accessed.
+    #[cold]
+    fn settle_touched(&self, now: u64) -> Option<u64> {
+        // Cleared before the devices are read: an access that lands after
+        // this is looked at by the next call.
+        let touched = self.inner.touched.swap(0, AtomicOrdering::Relaxed);
+        // Cloned out, as everywhere: the view's lock is a leaf and so is
+        // each slot's.
+        let view = self.inner.stop_view.lock().clone()?;
+        let before = self.inner.stop.load(AtomicOrdering::Relaxed);
+        let mut stop = before;
+        for (slot, line) in view.slots.iter().zip(&view.lines) {
+            if touched & touch_bit(slot.id) == 0 {
+                continue;
+            }
+            let Some(line) = line else {
+                continue;
+            };
+            let Some(event) = slot.next_event_tick() else {
+                continue;
+            };
+            let Some(elapsed) = line.reach(event) else {
+                continue;
+            };
+            let at = view.base_cursor.saturating_add(elapsed).max(now);
+            if at < view.limit {
+                stop = stop.min(at);
+            }
+        }
+        if stop < before {
+            self.inner.stop.store(stop, AtomicOrdering::Relaxed);
+            Some(stop)
+        } else {
+            None
+        }
+    }
+
+    /// Whether this runnable asked for [`TickCursor::settle`] to answer.
+    fn wants_stops(&self) -> bool {
+        self.inner.stops.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Install the stop view for one `run` call, with nothing touched and no
+    /// stop set.
+    fn open_stops(&self, view: Option<Arc<StopView>>) {
+        self.inner.touched.store(0, AtomicOrdering::Relaxed);
+        self.inner.stop.store(u64::MAX, AtomicOrdering::Relaxed);
+        *self.inner.stop_view.lock() = view;
+    }
+
+    /// Drop the stop view, and return the tick the runnable was told to stop
+    /// at during the call, if it was told one.
+    fn close_stops(&self) -> Option<u64> {
+        *self.inner.stop_view.lock() = None;
+        match self.inner.stop.swap(u64::MAX, AtomicOrdering::Relaxed) {
+            u64::MAX => None,
+            at => Some(at),
+        }
     }
 
     /// Where this runnable stands in `lazy`'s clock domain when its own tick
@@ -1647,6 +1811,56 @@ impl ReadLine {
     }
 }
 
+impl ReadLine {
+    /// How many runnable ticks along the line the slot first reads `tick` —
+    /// [`ReadLine::at`] inverted and rounded **up**: the runnable tick that
+    /// *reaches* a slot tick is the first one whose position is at or past
+    /// it, which is the rounding [`Ratio::backward`] has always applied to a
+    /// live view's deadline.
+    ///
+    /// `None` for a line that never gets there: one that does not move, or a
+    /// tick past where the slot's crystal will stand when the round closes.
+    fn reach(self, tick: u64) -> Option<u64> {
+        if self.num == 0 || tick > self.cap {
+            return None;
+        }
+        let ahead = u128::from(tick.saturating_sub(self.base));
+        let need = (ahead * u128::from(self.den)).saturating_sub(u128::from(self.rem));
+        Some(u64::try_from(need.div_ceil(u128::from(self.num))).unwrap_or(u64::MAX))
+    }
+}
+
+/// What turns a lazily-advanced device's event tick into the tick a runnable
+/// has to stop at, for the length of one `run` call: the same lines a
+/// [`ReadView`] carries — the runnable's own position expressed in each
+/// slot's ticks — built for every slot and read backwards
+/// ([`ReadLine::reach`]). See [`TickCursor::settle`].
+///
+/// Anchored at the runnable's own position rather than at a live view, so it
+/// exists on a crystal two runnables share, where the scheduler arms no live
+/// view at all.
+#[derive(Debug)]
+struct StopView {
+    /// The runnable's tick counter the lines are measured from.
+    base_cursor: u64,
+    /// The runnable's tick counter at the end of its budget. A stop at or
+    /// past it is no stop: the budget already ends the call there.
+    limit: u64,
+    /// The machine's lazy slots, in registration order.
+    slots: Arc<[Arc<LazySlot>]>,
+    /// Per slot, its line; `None` where the forest cannot place the
+    /// runnable in the slot's domain.
+    lines: Vec<Option<ReadLine>>,
+}
+
+/// The bit a lazily-advanced device has in the machine's touch mark. Every
+/// device past the sixty-third shares the last one, which costs a board with
+/// that many a few needless looks and nothing else.
+#[inline]
+fn touch_bit(id: LazyId) -> u64 {
+    1 << id.0.min(63)
+}
+
 /// Every line one runnable carries for one `run` call, indexed by [`LazyId`].
 #[derive(Debug)]
 struct ReadView {
@@ -1719,9 +1933,10 @@ pub trait Runnable: Send + Sync {
     /// Runs until the budget is exhausted and reports what was consumed.
     ///
     /// Returning less than the budget is legitimate — a halt, a wait-for-
-    /// interrupt, a natural block boundary, or a raised
-    /// [`ExitFlag`]. Returning more is a bug and the scheduler treats it as
-    /// one.
+    /// interrupt, a natural block boundary, a raised [`ExitFlag`], or a stop
+    /// [`TickCursor::settle`] handed out, which ends the round where the
+    /// runnable stopped. Returning more is a bug and the scheduler treats it
+    /// as one.
     ///
     /// # How many times this is called
     ///
@@ -2250,6 +2465,9 @@ struct LazySlot {
     read_at_readers: AtomicBool,
     /// Every runnable's cursor, for [`LazyHandle::reader_tick`].
     readers: Arc<Readers>,
+    /// The machine's touch mark: this slot sets its own bit when a guest
+    /// access reaches the device. See [`TickCursor::settle`].
+    touched: Arc<AtomicU64>,
 }
 
 /// How many spins a contended catch-up gives another thread before it decides
@@ -2277,6 +2495,21 @@ impl fmt::Debug for LazySlot {
 }
 
 impl LazySlot {
+    /// Note that the device was accessed, or that its next event moved for
+    /// some other reason: the runnable that is executing looks at it the next
+    /// time it asks ([`TickCursor::settle`]).
+    ///
+    /// A load and a store rather than one atomic `or`: under
+    /// [`ThreadingMode::Deterministic`] exactly one runnable executes at a
+    /// time, so there is nobody to race, and the dispatched round — where two
+    /// could — builds no stop view and so never acts on the mark.
+    #[inline]
+    fn touch(&self) {
+        let mark = self.touched.load(AtomicOrdering::Relaxed);
+        self.touched
+            .store(mark | touch_bit(self.id), AtomicOrdering::Relaxed);
+    }
+
     /// Records where the slot's domain has got to.
     fn publish(&self, present: u64) {
         self.state.lock().present = present;
@@ -2514,7 +2747,27 @@ impl LazyHandle {
     /// running further up the stack, or [`SchedError::NonMonotonicDevice`] if
     /// the device reports going backwards.
     pub fn sync(&self, kind: AccessKind) -> SchedResult<u64> {
+        if kind == AccessKind::Guest {
+            // The access this is for may give the device an event the round
+            // was not bounded by; see [`TickCursor::settle`].
+            self.slot.touch();
+        }
         self.slot.sync(self.id, None, kind)
+    }
+
+    /// Say that this device's next event has moved **without an access to
+    /// it**: a clock gate another device's register opened, a trigger input
+    /// that started a counter.
+    ///
+    /// An access is what ordinarily gives a device an event in the middle of
+    /// a round, and [`LazyHandle::sync`] notes one by itself. This is for the
+    /// other way one appears — the write went to a different device, which
+    /// then drove a wire — so that the runnable whose write it was still ends
+    /// its round at the new event ([`TickCursor::settle`]) rather than at the
+    /// end the round was given before the event existed. Called from the
+    /// device's own sink, after its critical section; it takes no lock.
+    pub fn event_moved(&self) {
+        self.slot.touch();
     }
 
     /// Advances the device to a specific tick of its own domain.
@@ -2803,6 +3056,10 @@ impl LiveCounter {
 pub struct SchedulerSnapshot {
     /// The virtual instant the scheduler was at.
     pub now: GlobalTime,
+    /// The instant the last executed round ran to ([`Scheduler::reached`]):
+    /// `now`, unless that round ended early behind an instant a caller had
+    /// already stopped at. Never after `now`.
+    pub reached: GlobalTime,
     /// The sequence number the next posted event will carry.
     pub next_seq: u64,
     /// Where the round-robin resumes, as an index into the runnables.
@@ -2897,7 +3154,9 @@ impl Ended {
     /// A queued event came due before the grid point.
     pub const EVENT: Ended = Ended(1);
 
-    /// A lazily advanced device's own deadline came first.
+    /// A lazily advanced device's own deadline came first — one the round
+    /// was planned with, or one the device took on while a runnable executed
+    /// and that runnable stopped at ([`TickCursor::settle`]).
     pub const LAZY: Ended = Ended(2);
 
     /// [`Scheduler::run_quantum_until`] declined a boundary the caller's
@@ -2946,7 +3205,8 @@ impl fmt::Display for Ended {
 pub struct QuantumReport {
     /// Where virtual time started.
     pub from: GlobalTime,
-    /// Where it ended.
+    /// Where it ended. Virtual time, so the same instant as `from` for a
+    /// round that ran behind it ([`Scheduler::reached`]).
     pub to: GlobalTime,
     /// Ticks consumed, per runnable, in registration order.
     pub consumed: Vec<(RunnableId, u64)>,
@@ -2965,6 +3225,9 @@ pub struct Scheduler {
     forest: ClockForest,
     queue: EventQueue,
     now: GlobalTime,
+    /// The instant the last executed round ran to. See
+    /// [`Scheduler::reached`].
+    reached: GlobalTime,
     config: SchedulerConfig,
     runnables: Vec<RunnableSlot>,
     lazy: Vec<Arc<LazySlot>>,
@@ -3040,6 +3303,11 @@ pub struct Scheduler {
     /// Every runnable's cursor, shared with every lazy slot so a device can
     /// find the runnable an access came from ([`LazyHandle::reader_tick`]).
     readers: Arc<Readers>,
+    /// The touch mark: which lazily-advanced devices a guest access has
+    /// reached, shared with every lazy slot (which sets it) and every
+    /// runnable's cursor (which reads it in [`TickCursor::settle`]). Derived
+    /// state: meaningful only inside a `run` call, and in no snapshot.
+    touched: Arc<AtomicU64>,
 }
 
 /// Break the reference cycle every lazily-advanced device is part of.
@@ -3097,6 +3365,7 @@ impl Scheduler {
             forest,
             queue,
             now: GlobalTime::ZERO,
+            reached: GlobalTime::ZERO,
             config,
             runnables: Vec::new(),
             lazy: Vec::new(),
@@ -3114,6 +3383,7 @@ impl Scheduler {
             accel_anchor: None,
             clocks: Arc::new(ClockControl::new()),
             readers: Arc::new(Readers::default()),
+            touched: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -3333,6 +3603,34 @@ impl Scheduler {
         self.now
     }
 
+    /// The instant the last executed round ran to.
+    ///
+    /// Equal to [`Scheduler::now`] except in one situation, and that one is
+    /// why it exists. A caller's deadline that falls inside a round declines
+    /// it (`Scheduler::decline_round`): virtual time moves to the deadline
+    /// and nothing executes. When that round is then run and a runnable ends
+    /// it early, at an event that came into existence while it executed
+    /// ([`TickCursor::settle`]), the round closes **before** the instant
+    /// virtual time was already moved to. Virtual time does not go backwards
+    /// for that — a caller was told it had reached the deadline — but the
+    /// machine's own clocks stand at the round's end, and that is where the
+    /// next round has to be planned from: a device's event between the two is
+    /// still ahead of every runnable. So what is *due* is measured against
+    /// this instant — [`Scheduler::lazy_deadline`] and the delivery
+    /// [`Scheduler::sync_lazy_devices`] makes — and it is what keeps a run
+    /// taken in pieces identical to the same run taken whole when a round is
+    /// shortened to an instant before one a caller had stopped at.
+    ///
+    /// A declined round brings it up to [`Scheduler::now`] with virtual time:
+    /// nothing was due in the interval it skips, or the round would have
+    /// ended there instead. It is therefore not monotonic — it moves *back*
+    /// when the declined round is finally run and ends early — and a run
+    /// loop that tests for progress compares it for change, not for order.
+    #[inline]
+    pub const fn reached(&self) -> GlobalTime {
+        self.reached
+    }
+
     /// The configuration in force.
     #[inline]
     pub fn config(&self) -> &SchedulerConfig {
@@ -3353,7 +3651,7 @@ impl Scheduler {
             .iter()
             .find(|slot| self.ticks_alike(slot.domain, domain))
             .map_or_else(|| Arc::new(AtomicU64::new(0)), |slot| slot.cursor.counter());
-        let cursor = TickCursor::with_exit_on(self.safe.flag(), counter);
+        let cursor = TickCursor::with_exit_on(self.safe.flag(), counter, Arc::clone(&self.touched));
         self.readers.cursors.lock().push(cursor.clone());
         self.runnables.push(RunnableSlot {
             domain,
@@ -3384,6 +3682,7 @@ impl Scheduler {
             contended: AtomicBool::new(contended),
             read_at_readers: AtomicBool::new(false),
             readers: Arc::clone(&self.readers),
+            touched: Arc::clone(&self.touched),
         }));
         self.lazy_snapshot = None;
         self.tree_slots = None;
@@ -3645,7 +3944,9 @@ impl Scheduler {
     }
 
     /// Advance one device through every event of its own whose instant is not
-    /// after [`Scheduler::now`]. See [`Scheduler::sync_lazy_devices`].
+    /// after [`Scheduler::reached`] — the instant the round ran to, which is
+    /// [`Scheduler::now`] unless the round ended early behind an instant a
+    /// caller had already stopped at. See [`Scheduler::sync_lazy_devices`].
     ///
     /// Bounded by the instant, not by a count: past the tree's position there
     /// is less than one tick of the domain that drives it, so this is one event
@@ -3654,7 +3955,7 @@ impl Scheduler {
     fn deliver_due_events(&self, id: LazyId, slot: &LazySlot) -> SchedResult<()> {
         while let Some(tick) = slot.next_event_tick() {
             let from = slot.current_tick(id)?;
-            if tick <= from || self.forest.global_time_of_tick(slot.domain, tick)? > self.now {
+            if tick <= from || self.forest.global_time_of_tick(slot.domain, tick)? > self.reached {
                 break;
             }
             if slot.sync_to_tick(id, tick)? <= from {
@@ -3675,6 +3976,10 @@ impl Scheduler {
     /// A device whose next event has already gone by is not reported: the
     /// caller cannot un-run the cycles that passed it, and clamping a quantum
     /// to an instant that is not in the future would stall the machine instead.
+    ///
+    /// *Gone by* is measured against [`Scheduler::reached`], the instant the
+    /// machine has actually been run to, not against [`Scheduler::now`]: an
+    /// event between the two is one no runnable has reached yet.
     pub fn lazy_deadline(&self) -> Option<GlobalTime> {
         let mut best: Option<GlobalTime> = None;
         for slot in &self.lazy {
@@ -3684,7 +3989,7 @@ impl Scheduler {
             let Ok(at) = self.forest.global_time_of_tick(slot.domain, tick) else {
                 continue;
             };
-            if at <= self.now {
+            if at <= self.reached {
                 continue;
             }
             if best.is_none_or(|b| at < b) {
@@ -3792,9 +4097,11 @@ impl Scheduler {
     /// As [`Scheduler::run_quantum`].
     pub fn run_until(&mut self, deadline: GlobalTime) -> SchedResult<()> {
         while self.now < deadline {
-            let before = self.now;
+            let before = (self.now, self.reached);
             let report = self.run_quantum_until(deadline)?;
-            if self.now <= before && report.fired.is_empty() {
+            // A round that ended early behind `now` moves `reached` and not
+            // virtual time, and is progress all the same.
+            if self.now <= before.0 && self.reached == before.1 && report.fired.is_empty() {
                 // Nothing moved and nothing fired: jump to the deadline rather
                 // than spin on a machine with no runnables and no events. A
                 // quantum that stood still *because* an event was due at this
@@ -3822,6 +4129,17 @@ impl Scheduler {
     /// Being a pure function of virtual time and machine state — never of how
     /// the caller sliced the run — is the whole point. See
     /// [`Scheduler::run_quantum_until`] for what it buys.
+    ///
+    /// # The end a round is planned with, not always the end it has
+    ///
+    /// The third candidate is computed from the events devices have *now*,
+    /// before any runnable executes. A guest write can give a device an
+    /// event inside the round — a timer enabled, a comparator armed — and
+    /// that event then ends the round too, through the runnable that caused
+    /// it: [`TickCursor::settle`] tells the core where to stop, and the
+    /// deterministic round moves its target in to where the core stopped.
+    /// The target only ever moves in, and what moves it is machine state at
+    /// a guest instruction boundary, so the property above survives.
     fn natural_target(&mut self) -> (GlobalTime, Ended) {
         let mut target = self.next_grid_point();
         let mut why = Ended::ALLOWANCE;
@@ -3837,11 +4155,17 @@ impl Scheduler {
             target = at;
             why = Ended::LAZY;
         }
-        // An event already in the past pulls the target below `now`; running
-        // backwards is worse than firing it late, so the round stands still and
-        // the tail of `run_quantum_deterministic` pops it. The reason survives
-        // the clamp: what ended the round is still the thing that was due.
-        (target.max(self.now), why)
+        // An event already in the past pulls the target below where the
+        // machine has been run to; running backwards is worse than firing it
+        // late, so the round stands still and the tail of
+        // `run_quantum_deterministic` pops it. The reason survives the clamp:
+        // what ended the round is still the thing that was due.
+        //
+        // The floor is `reached`, which is `now` except after a round that
+        // ended early behind an instant a caller had stopped at
+        // ([`Scheduler::reached`]): a device's event between the two is ahead
+        // of every runnable, and is exactly where the next round has to end.
+        (target.max(self.reached), why)
     }
 
     /// The first multiple of the quantum strictly after `now`.
@@ -3893,7 +4217,10 @@ impl Scheduler {
     ) -> SchedResult<QuantumReport> {
         let from = self.now;
         let (natural, mut why) = self.natural_target();
-        let target = match cut {
+        // `mut`: a runnable that ends its call at an event which came into
+        // existence while it executed pulls the round's end in to where it
+        // stopped. The target only ever moves in.
+        let mut target = match cut {
             // A debugger's fragment. See [`Scheduler::step_quantum_until`] for
             // why this exists and why nothing else may use it.
             Cut::Yes => natural.min(limit),
@@ -3929,12 +4256,18 @@ impl Scheduler {
             // Everything sampled while this runnable executes must see where it
             // has got to, not where the quantum began (see [`TickCursor`]).
             let cursor = self.runnables[index].cursor.clone();
-            if let Ok(at) = self.forest.ticks(domain) {
+            let anchor = self.forest.ticks(domain).ok();
+            if let Some(at) = anchor {
                 cursor.set_anchor(at);
             }
             let armed = self.arm_live_cursors(index, &cursor, &shared);
             cursor.set_view(self.read_view(index, target));
+            let stops = cursor.wants_stops();
+            if stops {
+                cursor.open_stops(self.stop_view(index, target, allowed));
+            }
             let used = runnable.run(budget);
+            let stop = if stops { cursor.close_stops() } else { None };
             cursor.set_view(None);
             self.disarm_live_cursors(&cursor, armed);
             self.runnables[index].inner = Some(runnable);
@@ -3949,6 +4282,26 @@ impl Scheduler {
                 self.advance_runnable(domain, used.ticks)?;
             }
             consumed.push((id, used.ticks));
+            // The runnable was told to stop at a device's new event and did:
+            // it reports the stop as consumed, short of its budget. The
+            // round now ends at the instant it stands on — never below it,
+            // which is what keeps the event from being delivered ahead of
+            // the runnable that caused it. A runnable that returned short
+            // for another reason (an exit, a core with nowhere to run) has
+            // not reached its stop and moves nothing, as it never did.
+            if let (Some(stop), Some(anchor)) = (stop, anchor)
+                && used.ticks < allowed
+                && anchor.saturating_add(used.ticks) >= stop
+            {
+                let osc = self.forest.root_of(domain)?;
+                let here = self
+                    .forest
+                    .global_time_of_units(osc, self.forest.position(domain)?)?;
+                if here < target {
+                    target = here;
+                    why = Ended::LAZY;
+                }
+            }
         }
         if count > 0 {
             self.cursor = (self.cursor + 1) % count;
@@ -4029,6 +4382,13 @@ impl Scheduler {
             self.advance_idle_to(limit)?;
         } else if limit > self.now {
             self.now = limit;
+            // Nothing is due in the interval skipped — a queued event or a
+            // device's own at or before `limit` would have been the round's
+            // target, and the round would not have been declined — so
+            // measuring what is due from `limit` loses nothing, and it is
+            // what every snapshot taken here has always recorded as the one
+            // instant it carries. See [`Scheduler::reached`].
+            self.reached = limit;
             // The positions are republished although no tree moved: a lazy
             // slot's `present` is derived from its tree, so this is a no-op
             // that keeps the "virtual time changed, so republish" rule in one
@@ -4063,7 +4423,12 @@ impl Scheduler {
         // legitimate cross-tree conversion: there is no intra-tree alternative.
         self.advance_undriven_trees(target)?;
 
-        self.now = target;
+        // Where the machine has been run to, and virtual time — which is the
+        // same instant unless this round ended early, behind an instant a
+        // caller's deadline had already moved virtual time to
+        // ([`Scheduler::reached`]). Virtual time never goes back.
+        self.reached = target;
+        self.now = self.now.max(target);
         // After every tree has been carried to `target` at the rate it ran the
         // round at, and before anything reads a position: this is the boundary
         // a guest write made inside the round takes effect at.
@@ -4137,6 +4502,17 @@ impl Scheduler {
     /// halves that overhead. It is still a real cost, and
     /// [`ThreadingMode::Parallel`]'s own documentation says where the crossover
     /// lies rather than claiming there is not one.
+    ///
+    /// # An event that appears mid-round waits for the round's end
+    ///
+    /// The deterministic round lets a runnable end the round at an event a
+    /// device took on while it executed ([`TickCursor::settle`]). This one
+    /// does not: every runnable is already in flight towards the target the
+    /// round was planned with, and there is no instant to pull the others in
+    /// to that they have not, some of them, already passed. So no stop view
+    /// is built here, `settle` answers `None`, and such an event is delivered
+    /// at the round's close, up to one quantum late — what both modes did
+    /// before the deterministic one learned better.
     ///
     /// # The round-robin cursor
     ///
@@ -4459,6 +4835,7 @@ impl Scheduler {
             self.forest.advance_to_global(osc, target)?;
         }
         self.now = target;
+        self.reached = target;
         // The same boundary [`Scheduler::close_round`] applies requests at.
         self.apply_clock_requests()?;
         self.publish_lazy_positions();
@@ -4739,6 +5116,15 @@ impl Scheduler {
     /// the rule [`Scheduler::arm_parallel_cursors`] has always applied to a
     /// tree driven by more than one runnable, so the two modes agree on it.
     ///
+    /// An event such a device takes on *during* the round is the case that
+    /// rule cannot reach by itself — nothing bounded the round by it, and
+    /// nothing catches the device up before the round's end — and it is what
+    /// [`Scheduler::stop_view`] is for: the runnable whose access created
+    /// the event ends the round on it ([`TickCursor::settle`]). A runnable
+    /// that already had its turn this round ran to the end the round was
+    /// planned with and keeps that lead, so it sees the event late; that is
+    /// what taking turns costs, and it is bounded by one round.
+    ///
     /// What that rule costs is *resolution*, and for a register that is a pure
     /// function of time it need not cost even that: a **read** at the reader's
     /// own position advances nothing and can show it nothing from the other
@@ -4892,6 +5278,58 @@ impl Scheduler {
         Some(Arc::new(ReadView { base_cursor, lines }))
     }
 
+    /// The stop view runnable `index` carries through a `run` call that was
+    /// handed `allowed` ticks towards `target` — what
+    /// [`TickCursor::settle`] converts a device's new event with.
+    ///
+    /// The lines are [`Scheduler::read_view`]'s, built the same way from the
+    /// same forest, for **every** lazily-advanced device rather than only
+    /// those that asked to be read at their readers' positions: the
+    /// runnable's own position expressed in the device's ticks, which read
+    /// backwards says which of the runnable's ticks reaches a given tick of
+    /// the device. The three cases are the same three, and so is the reason
+    /// for the last: a device on a crystal *another* runnable drives has no
+    /// line, because where that crystal stands depends on a runnable that may
+    /// not have run yet, and such a device's event ends a round the way it
+    /// always did — at the instant the round was planned with.
+    ///
+    /// Built in both regimes of [`Scheduler::arm_live_cursors`]. A crystal
+    /// two runnables share has no live view, and it needs this the most: its
+    /// devices are caught up only at a round's end, so the round's end is the
+    /// only place an event can be delivered on time.
+    fn stop_view(
+        &mut self,
+        index: usize,
+        target: GlobalTime,
+        allowed: u64,
+    ) -> Option<Arc<StopView>> {
+        // `arm_live_cursors` has run for this runnable, so the slice exists
+        // whenever the machine has a lazily-advanced device at all.
+        let slots = self.lazy_snapshot.clone()?;
+        self.build_ratios();
+        let domain = self.runnables[index].domain;
+        let osc = self.forest.root_of(domain).ok()?;
+        let base_cursor = self.forest.ticks(domain).ok()?;
+        let here = self.forest.position(domain).ok()?;
+        let mul = self.forest.domain(domain).ok()?.units_per_tick();
+        let ratios = self.ratios_of(index);
+        let lines = self
+            .lazy
+            .iter()
+            .enumerate()
+            .map(|(j, slot)| {
+                let ratio = ratios.get(j).copied().flatten();
+                self.read_line(slot.domain, osc, here, mul, ratio, target)
+            })
+            .collect();
+        Some(Arc::new(StopView {
+            base_cursor,
+            limit: base_cursor.saturating_add(allowed),
+            slots,
+            lines,
+        }))
+    }
+
     /// One device's line in a runnable's read view. See
     /// [`Scheduler::read_view`] for the three cases.
     ///
@@ -4971,6 +5409,7 @@ impl Scheduler {
         }
         self.advance_undriven_trees(to)?;
         self.now = to;
+        self.reached = to;
         self.publish_lazy_positions();
         Ok(())
     }
@@ -5190,6 +5629,7 @@ impl Scheduler {
     pub fn snapshot(&self) -> SchedulerSnapshot {
         SchedulerSnapshot {
             now: self.now,
+            reached: self.reached,
             next_seq: self.queue.next_seq(),
             cursor: self.cursor,
             events: self.queue.events(),
@@ -5220,9 +5660,15 @@ impl Scheduler {
                 "the round-robin cursor does not name a registered runnable",
             ));
         }
+        if snapshot.reached > snapshot.now {
+            return Err(SchedError::InvalidSnapshot(
+                "the machine cannot have been run past the instant virtual time is at",
+            ));
+        }
         self.queue
             .restore(snapshot.now, snapshot.next_seq, &snapshot.events)?;
         self.now = snapshot.now;
+        self.reached = snapshot.reached;
         self.cursor = snapshot.cursor;
         self.publish_lazy_positions();
         // A restored machine is at whatever instant its snapshot says. Keeping
@@ -7317,6 +7763,392 @@ mod tests {
         // the quantum (0) and not at its end (thousands of dots later). This is
         // the whole point of `TickCursor`.
         assert_eq!(saw.load(AtomicOrdering::Relaxed), 120);
+    }
+
+    /// A timer the guest starts with a register write: it has no event until
+    /// `armed` is given one, and at each event it records the cycle the
+    /// processor that started it stood on.
+    #[derive(Debug)]
+    struct Timer {
+        tick: u64,
+        /// The next event, as the "write" left it; `u64::MAX` for none.
+        armed: Arc<AtomicU64>,
+        period: u64,
+        /// Where the starting processor stands, in its own cycles.
+        starter: Arc<AtomicU64>,
+        /// The starter's cycle at each event delivered.
+        fired_at: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl LazyDevice for Timer {
+        fn current_tick(&self) -> u64 {
+            self.tick
+        }
+        fn advance_to(&mut self, tick: u64) {
+            self.tick = tick;
+            let at = self.armed.load(AtomicOrdering::Relaxed);
+            if at <= tick {
+                self.fired_at
+                    .lock()
+                    .push(self.starter.load(AtomicOrdering::Relaxed));
+                self.armed.store(at + self.period, AtomicOrdering::Relaxed);
+            }
+        }
+        fn next_event_tick(&self) -> Option<u64> {
+            match self.armed.load(AtomicOrdering::Relaxed) {
+                u64::MAX => None,
+                at => Some(at),
+            }
+        }
+    }
+
+    /// A core of one-cycle instructions that honours [`TickCursor::settle`]:
+    /// after every access it asks, lowers its allowance to the answer, and
+    /// returns at the first instruction boundary at or past it. On cycle
+    /// `start` — never, when that is zero — it starts the timer, one period
+    /// after the dot its own cycle is on, which is what a device does with
+    /// [`LazyHandle::writer_tick`].
+    #[derive(Debug)]
+    struct Honouring {
+        cursor: Arc<Mutex<Option<TickCursor>>>,
+        handle: LazyHandle,
+        armed: Arc<AtomicU64>,
+        start: u64,
+        period: u64,
+        /// This core's cycle counter, where the timer can read it.
+        position: Arc<AtomicU64>,
+        ticks: u64,
+    }
+
+    impl Runnable for Honouring {
+        fn run(&mut self, budget: Budget) -> Consumed {
+            let cursor = self.cursor.lock().clone().expect("wired");
+            let anchor = cursor.anchor();
+            let mut allowance = budget.ticks;
+            let mut used = 0;
+            while used < allowance {
+                used += 1;
+                self.ticks += 1;
+                self.position.store(self.ticks, AtomicOrdering::Relaxed);
+                cursor.set(anchor + used);
+                if self.ticks == self.start {
+                    // The register write: an access, and then the start.
+                    self.handle
+                        .sync(AccessKind::Guest)
+                        .expect("the device is registered");
+                    self.armed
+                        .store(self.ticks * 3 + self.period, AtomicOrdering::Relaxed);
+                }
+                if let Some(stop) = cursor.settle(anchor + used) {
+                    allowance = allowance.min(stop - anchor);
+                }
+            }
+            Consumed::new(used)
+        }
+    }
+
+    /// What a mid-round test watches: the timer's record, and each core's
+    /// cycle counter in registration order.
+    struct MidRound {
+        sched: Scheduler,
+        fired_at: Arc<Mutex<Vec<u64>>>,
+        positions: Vec<Arc<AtomicU64>>,
+    }
+
+    /// The NES clocks, a timer of 300 dots' period on the PPU's domain, and
+    /// one honouring core per entry of `starts` — each on a domain of its
+    /// own at the 6502's rate, so two of them share the crystal. The entry
+    /// is the cycle that core starts the timer on, or zero for a core that
+    /// only runs.
+    fn mid_round(starts: &[u64]) -> MidRound {
+        let mut forest = ClockForest::new();
+        let master = forest
+            .add_oscillator("master", Rational::new(236_250_000, 11).unwrap())
+            .unwrap();
+        let ppu = forest.add_domain("ppu", master, 1, 4).unwrap();
+        let domains: Vec<DomainId> = starts
+            .iter()
+            .map(|_| forest.add_domain("cpu", master, 1, 12).unwrap())
+            .collect();
+        let mut sched = Scheduler::new(forest, SchedulerConfig::default());
+        let armed = Arc::new(AtomicU64::new(u64::MAX));
+        let fired_at = Arc::new(Mutex::new(Vec::new()));
+        let starter = Arc::new(AtomicU64::new(0));
+        let dev = sched.add_lazy_device(
+            ppu,
+            Box::new(Timer {
+                tick: 0,
+                armed: Arc::clone(&armed),
+                period: 300,
+                starter: Arc::clone(&starter),
+                fired_at: Arc::clone(&fired_at),
+            }),
+        );
+        let handle = sched.lazy_handle(dev).expect("just registered");
+        let mut positions = Vec::new();
+        for (domain, start) in domains.iter().zip(starts) {
+            let position = if *start == 0 {
+                Arc::new(AtomicU64::new(0))
+            } else {
+                Arc::clone(&starter)
+            };
+            let cursor = Arc::new(Mutex::new(None));
+            let id = sched.add_runnable(
+                *domain,
+                Box::new(Honouring {
+                    cursor: Arc::clone(&cursor),
+                    handle: handle.clone(),
+                    armed: Arc::clone(&armed),
+                    start: *start,
+                    period: 300,
+                    position: Arc::clone(&position),
+                    ticks: 0,
+                }),
+            );
+            let live = sched.runnable_cursor(id).expect("just registered");
+            live.stop_at_new_events();
+            *cursor.lock() = Some(live);
+            positions.push(position);
+        }
+        MidRound {
+            sched,
+            fired_at,
+            positions,
+        }
+    }
+
+    /// What `Machine::advance_to` does with a scheduler, for a test that has
+    /// no machine: rounds until virtual time reaches `deadline`, each
+    /// followed by the catch-up that delivers a device its due events.
+    fn drive(sched: &mut Scheduler, deadline: GlobalTime) {
+        while sched.now() < deadline {
+            let before = (sched.now(), sched.reached());
+            let report = sched.run_quantum_until(deadline).unwrap();
+            sched.sync_lazy_devices().unwrap();
+            assert!(
+                sched.now() > before.0
+                    || sched.reached() != before.1
+                    || report.consumed.iter().any(|(_, ticks)| *ticks != 0),
+                "a round that made no progress at {:?}",
+                sched.now()
+            );
+        }
+    }
+
+    /// A timer started in the middle of a round fires where it is due, not
+    /// where the round ends.
+    ///
+    /// The round's end is fixed before the core runs, and at that moment this
+    /// timer has no event at all. The write that gives it one is an access,
+    /// after which the core asks and is told to stop on the event's cycle; the
+    /// round ends there and the event is delivered at its close. Without that
+    /// the first event waited for the end of the round — some 1 790 cycles on
+    /// — and the periods that had gone by arrived together.
+    #[test]
+    fn a_timer_started_mid_round_fires_on_time_and_not_at_the_rounds_end() {
+        let mut m = mid_round(&[40]);
+        let cpu = m.sched.runnable_domain(RunnableId(0)).unwrap();
+
+        let report = m.sched.run_quantum().unwrap();
+        m.sched.sync_lazy_devices().unwrap();
+        // Three dots a cycle: started on cycle 40, which is dot 120, the
+        // first event is due on dot 420 — cycle 140.
+        assert_eq!(report.consumed[0].1, 140, "the round ended at the event");
+        assert_eq!(report.ended, Ended::LAZY);
+        assert_eq!(*m.fired_at.lock(), [140]);
+        assert_eq!(m.sched.forest().ticks(cpu).unwrap(), 140);
+        // Virtual time is where the core stopped, exactly.
+        assert_eq!(
+            m.sched.now(),
+            m.sched.forest().global_time_of_tick(cpu, 140).unwrap()
+        );
+        assert_eq!(m.sched.reached(), m.sched.now());
+
+        // Every later event bounds its own round, as a device's event always
+        // has, and the core is on its cycle each time.
+        drive(&mut m.sched, GlobalTime::from_nanos(1_000_000));
+        let fired = m.fired_at.lock().clone();
+        assert!(fired.len() >= 4, "{fired:?}");
+        assert_eq!(fired[..4], [140, 240, 340, 440]);
+    }
+
+    /// A core that never asks is scheduled exactly as it always was: the
+    /// event waits for the round's end.
+    #[test]
+    fn a_core_that_does_not_ask_for_stops_runs_its_whole_round() {
+        let (mut sched, cpu, ppu) = nes_scheduler();
+        let armed = Arc::new(AtomicU64::new(u64::MAX));
+        let fired_at = Arc::new(Mutex::new(Vec::new()));
+        let position = Arc::new(AtomicU64::new(0));
+        let dev = sched.add_lazy_device(
+            ppu,
+            Box::new(Timer {
+                tick: 0,
+                armed: Arc::clone(&armed),
+                period: 300,
+                starter: Arc::clone(&position),
+                fired_at: Arc::clone(&fired_at),
+            }),
+        );
+        let cursor = Arc::new(Mutex::new(None));
+        let id = sched.add_runnable(
+            cpu,
+            Box::new(Honouring {
+                cursor: Arc::clone(&cursor),
+                handle: sched.lazy_handle(dev).unwrap(),
+                armed,
+                start: 40,
+                period: 300,
+                position,
+                ticks: 0,
+            }),
+        );
+        // The same core, asking after every access — but its cursor was never
+        // told to answer, which is every core that predates the question.
+        *cursor.lock() = Some(sched.runnable_cursor(id).unwrap());
+
+        let report = sched.run_quantum().unwrap();
+        assert!(report.consumed[0].1 > 1_700, "{report:?}");
+        assert_eq!(report.ended, Ended::ALLOWANCE);
+    }
+
+    /// Two processors on one crystal, where no device has a live view: the
+    /// one that starts the timer still ends the round on the event, and the
+    /// event is delivered with that processor standing on it — whichever of
+    /// the two the round-robin runs first.
+    #[test]
+    fn a_timer_started_on_a_shared_crystal_ends_the_round_in_either_order() {
+        for starter in [0usize, 1] {
+            let mut starts = [0u64; 2];
+            starts[starter] = 40;
+            let mut m = mid_round(&starts);
+            let other = 1 - starter;
+
+            let report = m.sched.run_quantum().unwrap();
+            m.sched.sync_lazy_devices().unwrap();
+            assert_eq!(report.consumed[starter].1, 140, "starter {starter}");
+            assert_eq!(*m.fired_at.lock(), [140], "starter {starter}");
+            let stood = m.positions[other].load(AtomicOrdering::Relaxed);
+            if starter == 0 {
+                // It ran first, so the round's end had moved in before the
+                // other processor's turn: both stand on the event.
+                assert_eq!(stood, 140);
+            } else {
+                // The other processor had its turn first and ran to the end
+                // the round was planned with. It keeps that lead — it is
+                // offered nothing until the machine reaches it — and sees
+                // the event late, which is what taking turns costs.
+                assert!(stood > 1_700, "{stood}");
+            }
+
+            // From here on each event bounds its own round, and the starter
+            // is on its cycle for every one of them.
+            drive(&mut m.sched, GlobalTime::from_nanos(1_000_000));
+            let fired = m.fired_at.lock().clone();
+            assert!(fired.len() >= 4, "starter {starter}: {fired:?}");
+            assert_eq!(fired[..4], [140, 240, 340, 440], "starter {starter}");
+            // And by the end of the millisecond the two processors have
+            // executed the same span, whoever led.
+            let a = m.positions[0].load(AtomicOrdering::Relaxed);
+            let b = m.positions[1].load(AtomicOrdering::Relaxed);
+            assert!(a.abs_diff(b) <= 1, "starter {starter}: {a} against {b}");
+        }
+    }
+
+    /// A run taken in pieces is the run taken whole, when a round ends early
+    /// at an instant **before** one a caller had stopped at.
+    ///
+    /// The first call's deadline falls inside the first round and declines
+    /// it, so virtual time stands at half a millisecond with nothing
+    /// executed. The round then runs and ends on the timer's event, some
+    /// 78 µs in. Virtual time may not go back there, and the machine's clocks
+    /// may not be anywhere else: the next event is 56 µs further on, still
+    /// short of where virtual time stands, and it has to end a round of its
+    /// own exactly as it does in the unsliced run.
+    #[test]
+    fn a_round_shortened_before_a_declined_instant_keeps_a_sliced_run_identical() {
+        let end = GlobalTime::from_nanos(3_000_000);
+        let state = |m: &MidRound| {
+            let ticks: Vec<u64> = m
+                .sched
+                .forest()
+                .domains()
+                .map(|d| m.sched.forest().ticks(d).unwrap())
+                .collect();
+            (m.sched.snapshot(), ticks, m.fired_at.lock().clone())
+        };
+
+        let mut whole = mid_round(&[40]);
+        drive(&mut whole.sched, end);
+
+        let mut sliced = mid_round(&[40]);
+        drive(&mut sliced.sched, GlobalTime::from_nanos(500_000));
+        assert_eq!(
+            sliced.positions[0].load(AtomicOrdering::Relaxed),
+            0,
+            "the round was declined"
+        );
+        // One round by hand, to see the state the claim is about.
+        sliced.sched.run_quantum().unwrap();
+        sliced.sched.sync_lazy_devices().unwrap();
+        assert_eq!(sliced.sched.now(), GlobalTime::from_nanos(500_000));
+        assert!(sliced.sched.reached() < sliced.sched.now());
+        assert_eq!(*sliced.fired_at.lock(), [140]);
+        // The next event is before `now` and ends its own round regardless.
+        sliced.sched.run_quantum().unwrap();
+        sliced.sched.sync_lazy_devices().unwrap();
+        assert_eq!(*sliced.fired_at.lock(), [140, 240]);
+        assert!(sliced.sched.reached() < sliced.sched.now());
+        drive(&mut sliced.sched, GlobalTime::from_nanos(1_300_000));
+        drive(&mut sliced.sched, end);
+
+        assert_eq!(state(&whole), state(&sliced));
+        assert_eq!(whole.sched.reached(), whole.sched.now());
+    }
+
+    /// A snapshot taken while the machine stands behind virtual time carries
+    /// both instants, and a scheduler restored from it plans the same rounds.
+    #[test]
+    fn a_snapshot_taken_behind_virtual_time_round_trips() {
+        let build = || {
+            let mut m = mid_round(&[40]);
+            drive(&mut m.sched, GlobalTime::from_nanos(500_000));
+            m.sched.run_quantum().unwrap();
+            m.sched.sync_lazy_devices().unwrap();
+            m
+        };
+        let mut original = build();
+        let snapshot = original.sched.snapshot();
+        assert!(snapshot.reached < snapshot.now);
+
+        // The same machine at the same point, with the scheduler's own state
+        // scrambled and then put back from the snapshot.
+        let mut restored = build();
+        restored.sched.now = GlobalTime::from_nanos(123);
+        restored.sched.reached = GlobalTime::from_nanos(45);
+        restored.sched.restore(&snapshot).unwrap();
+        assert_eq!(restored.sched.snapshot(), snapshot);
+
+        let end = GlobalTime::from_nanos(2_000_000);
+        drive(&mut original.sched, end);
+        drive(&mut restored.sched, end);
+        assert_eq!(original.sched.snapshot(), restored.sched.snapshot());
+        // One at a time: two leaf locks held together is the order violation
+        // `core::sync` exists to catch.
+        let fired = original.fired_at.lock().clone();
+        assert_eq!(fired, *restored.fired_at.lock());
+        // The first round after the restore ended on the event that lies
+        // between the two instants, not on the quantum grid past them.
+        assert_eq!(fired[..3], [140, 240, 340]);
+
+        // And a snapshot that claims the machine ran past virtual time is
+        // refused rather than obeyed.
+        let mut bad = snapshot.clone();
+        bad.reached = GlobalTime::from_nanos(900_000);
+        assert!(matches!(
+            restored.sched.restore(&bad),
+            Err(SchedError::InvalidSnapshot(_))
+        ));
     }
 
     #[test]

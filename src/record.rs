@@ -1143,10 +1143,37 @@ impl Recorder {
     /// by fresh input creates a new future, and keeping the old one would make
     /// the recording describe a run that never happened.
     pub fn rewind_to(&self, at: GlobalTime) {
+        self.rewind(at, false);
+    }
+
+    /// [`Recorder::rewind_to`] for a machine restored to a state in which
+    /// the input stamped `at` **has already been delivered**: the cursor
+    /// moves to the first event *after* `at`, and a recording keeps the
+    /// events stamped `at`.
+    ///
+    /// The ordinary rewind assumes the machine stands at `at` with the round
+    /// top that drains the recorder there still to come, which is what a
+    /// snapshot taken between two rounds is. One taken after a round that
+    /// ended early behind `at` is the other case
+    /// ([`Scheduler::reached`](crate::core::sched::Scheduler::reached)): that
+    /// round's top drained the recorder at `at` and then executed, so the
+    /// events stamped `at` are in the state the snapshot holds, and delivering
+    /// them again — or, recording, dropping them from the log — would make
+    /// the log describe a different run.
+    pub fn rewind_past(&self, at: GlobalTime) {
+        self.rewind(at, true);
+    }
+
+    /// The two rewinds: `past` says the events stamped `at` are kept.
+    fn rewind(&self, at: GlobalTime, past: bool) {
         let sinks: Vec<Arc<dyn InputSink>> = {
             let mut state = self.state.lock();
             state.pending.clear();
-            let index = state.log.index_at(at);
+            let index = if past {
+                state.log.events.partition_point(|e| e.at <= at)
+            } else {
+                state.log.index_at(at)
+            };
             state.cursor = index;
             if self.mode == Mode::Record {
                 state.log.events.truncate(index);

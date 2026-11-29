@@ -356,6 +356,11 @@ pub struct Machine {
     /// threading mode, and attaching one has to be able to fail — see
     /// [`Machine::set_recorder`].
     recorder: Option<Arc<Recorder>>,
+    /// The virtual instant the recorder was last drained at, if it has been
+    /// since it was attached or the machine was last loaded. See
+    /// [`Machine::pump_inputs`] for the one case it exists for. A property of
+    /// the run, like the recorder: not machine state and never snapshotted.
+    pumped_at: Option<GlobalTime>,
     /// Whether a debugger currently has the machine stopped (§4.3).
     ///
     /// Not machine state and never snapshotted: it belongs to whatever is
@@ -422,6 +427,7 @@ impl Machine {
             requested_resets: 0,
             last_requested_reset: None,
             recorder: None,
+            pumped_at: None,
             debug_halted: false,
             spin: None,
             spin_reported: 0,
@@ -728,7 +734,7 @@ impl Machine {
 
     fn advance_to(&mut self, deadline: GlobalTime, stepping: Stepping) -> Result<()> {
         while self.sched.now() < deadline {
-            let before = self.sched.now();
+            let before = (self.sched.now(), self.sched.reached());
             self.pump_inputs()?;
             let report = match stepping {
                 Stepping::Whole => self.sched.run_quantum_until(deadline)?,
@@ -756,7 +762,13 @@ impl Machine {
             if let Some(stuck) = self.spin_stop() {
                 return Err(stuck);
             }
-            if self.sched.now() <= before {
+            // A round that ended early behind an instant an earlier call
+            // stopped at moves where the machine has been run to and not
+            // virtual time (`Scheduler::reached`); it executed, so it is
+            // progress, and the rounds after it bring the two level again.
+            let ran = self.sched.reached() != before.1
+                || report.consumed.iter().any(|(_, ticks)| *ticks != 0);
+            if self.sched.now() <= before.0 && !ran {
                 // A quantum ends either at its natural boundary or, when the
                 // deadline falls before that, at the deadline itself — and the
                 // deadline is above `now` or this loop would not have run. So
@@ -1060,7 +1072,20 @@ impl Machine {
         // inside [`Timeline::rewind_to`](crate::machine::Timeline::rewind_to):
         // a debugger restoring a snapshot gets the same treatment.
         if let Some(recorder) = &self.recorder {
-            recorder.rewind_to(self.sched.now());
+            let now = self.sched.now();
+            if self.sched.reached() < now {
+                // The snapshot was taken after a round that ended early
+                // behind `now` (`Scheduler::reached`), so the round top
+                // standing on `now` has already been and gone: the input
+                // stamped with it was delivered before that round ran and is
+                // part of the state just loaded. Delivering it again would
+                // be delivering it twice.
+                recorder.rewind_past(now);
+                self.pumped_at = Some(now);
+            } else {
+                recorder.rewind_to(now);
+                self.pumped_at = None;
+            }
         }
         Ok(())
     }
@@ -1203,6 +1228,7 @@ impl Machine {
         }
         recorder.set_shape(self.shape.clone());
         self.recorder = Some(recorder);
+        self.pumped_at = None;
         Ok(())
     }
 
@@ -1223,9 +1249,31 @@ impl Machine {
     /// non-deterministic input may enter a machine. Standing exactly on a round
     /// boundary is what makes the instant a function of the guest's timeline
     /// rather than of the host thread that posted.
+    ///
+    /// # Once per instant
+    ///
+    /// An input is stamped with virtual time, and a replay delivers it at the
+    /// first round top whose virtual time has reached the stamp. That is the
+    /// same round only while no two round tops stand on one instant, and a
+    /// round that ends early behind an instant a caller had already stopped
+    /// at makes several of them do exactly that: virtual time stays where the
+    /// caller left it while the rounds underneath catch up to it
+    /// (`Scheduler::reached`). Draining at each of those tops would stamp
+    /// input taken at the second with the instant of the first, and the
+    /// replay would deliver it a round early — before guest code that, in the
+    /// recorded run, had already executed.
+    ///
+    /// So the recorder is drained once per instant: a top standing where the
+    /// last one stood takes nothing, in either mode, and what the host posts
+    /// meanwhile waits for the first top at which virtual time has moved —
+    /// less than one quantum later, at an instant no other top shares.
     fn pump_inputs(&mut self) -> Result<()> {
         if let Some(recorder) = &self.recorder {
-            recorder.deliver(self.sched.now())?;
+            let now = self.sched.now();
+            if self.pumped_at != Some(now) {
+                recorder.deliver(now)?;
+                self.pumped_at = Some(now);
+            }
         }
         Ok(())
     }
@@ -1411,6 +1459,16 @@ fn save_sched(sched: &Scheduler, sink: &mut impl Sink) -> Result<()> {
         sink.write_u32(event.target.0)?;
         sink.write_u64(event.token)?;
     }
+    // Where the machine has been run to, only when that is not `now`. The
+    // two differ in one situation — a round that ended early, at a device's
+    // new event, behind an instant a caller's deadline had already moved
+    // virtual time to (`Scheduler::reached`) — and absent means *the same
+    // instant*, which is every snapshot a build before this one wrote and
+    // every one taken anywhere else, so neither their bytes nor their hashes
+    // change. The precedent is `save_clocks`'s lead section.
+    if snapshot.reached != snapshot.now {
+        sink.write_u128(snapshot.reached.raw())?;
+    }
     Ok(())
 }
 
@@ -1433,8 +1491,15 @@ fn load_sched<'a>(sched: &mut Scheduler, src: &mut impl Source<'a>) -> Result<()
             token: src.read_u64()?,
         });
     }
+    // The optional trailing instant `save_sched` writes only when it differs.
+    let reached = if src.remaining() > 0 {
+        GlobalTime::from_raw(src.read_u128()?)
+    } else {
+        now
+    };
     sched.restore(&SchedulerSnapshot {
         now,
+        reached,
         next_seq,
         cursor,
         events,
@@ -1509,6 +1574,47 @@ mod tests {
         // with one.
         assert!(CLOCK_PATH.starts_with('/'));
         assert!(WIRE_PATH.starts_with('/'));
+    }
+
+    /// The scheduler chunk grows by one instant only when the machine stands
+    /// behind virtual time, so a snapshot taken anywhere else keeps the bytes
+    /// — and the state hash — it has always had.
+    #[test]
+    fn the_scheduler_chunk_carries_where_the_machine_ran_to_only_when_it_differs() {
+        use crate::core::sched::SchedulerConfig;
+        use crate::core::state::SliceSource;
+
+        let scheduler = || Scheduler::new(ClockForest::new(), SchedulerConfig::default());
+        let at = |now: u64, reached: u64| SchedulerSnapshot {
+            now: GlobalTime::from_nanos(now),
+            reached: GlobalTime::from_nanos(reached),
+            next_seq: 7,
+            cursor: 0,
+            events: Vec::new(),
+        };
+        let bytes = |snapshot: &SchedulerSnapshot| {
+            let mut sched = scheduler();
+            sched.restore(snapshot).unwrap();
+            let mut out: Vec<u8> = Vec::new();
+            save_sched(&sched, &mut out).unwrap();
+            out
+        };
+
+        let level = bytes(&at(500_000, 500_000));
+        let behind = bytes(&at(500_000, 78_000));
+        // Sixteen bytes of instant, eight of sequence, eight of cursor, and an
+        // empty event list: what this chunk was before the instant existed.
+        assert_eq!(behind.len(), level.len() + 16);
+        assert_eq!(behind[..level.len()], level[..]);
+
+        for (saved, snapshot) in [
+            (&level, at(500_000, 500_000)),
+            (&behind, at(500_000, 78_000)),
+        ] {
+            let mut sched = scheduler();
+            load_sched(&mut sched, &mut SliceSource::new(saved)).unwrap();
+            assert_eq!(sched.snapshot(), snapshot);
+        }
     }
 
     #[test]

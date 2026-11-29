@@ -258,6 +258,50 @@ fn a_rewind_while_recording_truncates_the_future() {
     assert_eq!(log.events()[0].payload, b"early".to_vec());
 }
 
+/// A machine restored to a state taken *after* the round top at an instant
+/// has that instant's input in it already: the rewind keeps those events
+/// delivered, and a recording keeps them logged.
+#[test]
+fn a_rewind_past_an_instant_does_not_deliver_its_input_again() {
+    let mut log = InputLog::new();
+    for at in [1_000u64, 2_000, 3_000] {
+        log.push(InputEvent {
+            at: t(at),
+            channel: console(),
+            payload: vec![(at / 1_000) as u8],
+        })
+        .unwrap();
+    }
+    let sink = Recording::new();
+    let replay = Recorder::replaying(log);
+    replay
+        .register(console(), Arc::clone(&sink) as Arc<dyn InputSink>)
+        .unwrap();
+    replay.deliver(t(3_000)).unwrap();
+
+    replay.rewind_past(t(2_000));
+    assert_eq!(replay.cursor(), 2, "the event stamped 2µs stays delivered");
+    replay.deliver(t(3_000)).unwrap();
+    assert_eq!(
+        sink.payloads(),
+        vec![vec![1], vec![2], vec![3], vec![3]],
+        "only what came after the instant was delivered a second time"
+    );
+
+    let recorder = Recorder::recording();
+    recorder
+        .register(console(), Recording::new() as Arc<dyn InputSink>)
+        .unwrap();
+    for (at, text) in [(1_000u64, &b"one"[..]), (2_000, b"two"), (3_000, b"three")] {
+        recorder.post(&console(), text).unwrap();
+        recorder.deliver(t(at)).unwrap();
+    }
+    recorder.rewind_past(t(2_000));
+    let log = recorder.log();
+    assert_eq!(log.len(), 2, "the event stamped 2µs is still history");
+    assert_eq!(log.events()[1].payload, b"two".to_vec());
+}
+
 #[test]
 fn pending_input_is_dropped_by_a_rewind() {
     let sink = Recording::new();
