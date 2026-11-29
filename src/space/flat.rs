@@ -179,9 +179,50 @@ pub struct FlatLeaf {
     /// The terms the mapping path imposed: every [`Mapping::perms`] the
     /// flattening passed through, intersected.
     perms: Perms,
+    /// The subset of `perms` under which a width-typed access to this leaf has
+    /// **nothing left to decide**: it is a store, and every check between the
+    /// entry and that store is known at flatten time to pass. See
+    /// [`FlatEntry::quick_load`].
+    ///
+    /// One byte, in padding `perms` left, so a leaf and an entry are exactly
+    /// the size they were.
+    quick: Perms,
 }
 
 impl FlatLeaf {
+    /// What [`FlatLeaf::quick`] should be for this leaf standing alone as its
+    /// entry's read *and* write side.
+    ///
+    /// A leaf is quick when [`read_value`](FlatLeaf::read_value) and
+    /// [`write_value`](FlatLeaf::write_value) reduce to their last line:
+    ///
+    /// * its window does not repeat, so `offset_of` is a plain add;
+    /// * its constraints accept every width at any alignment from any master,
+    ///   so [`AccessConstraints::check`] cannot fail;
+    /// * it is RAM — or ROM, for a read: a write to ROM is a policy, not a
+    ///   store.
+    ///
+    /// A *rebasable* leaf qualifies. That is the difference from
+    /// [`SpaceView::direct_span`](super::SpaceView::direct_span), which hands
+    /// out an offset to keep: here the offset is read at the access, under the
+    /// view, exactly where the general path reads it.
+    fn quick_perms(&self) -> Perms {
+        let c = &self.constraints;
+        let permissive = c.min == Width::U8
+            && c.max == Width::U64
+            && !c.natural_alignment
+            && !c.secure_only
+            && !c.privileged_only;
+        if self.period != 0 || !permissive {
+            return Perms::NONE;
+        }
+        match &self.target {
+            FlatTarget::Ram(_) => self.perms,
+            FlatTarget::Rom { .. } => self.perms.without(Perms::WRITE),
+            FlatTarget::Io(..) => Perms::NONE,
+        }
+    }
+
     /// The backing store this leaf resolves to.
     #[must_use]
     pub fn target(&self) -> &FlatTarget {
@@ -636,6 +677,85 @@ impl FlatEntry {
         self.write_to.as_deref()
     }
 
+    /// [`read_value`](FlatEntry::read_value) for the access that has nothing
+    /// to decide: `width` bytes, `rel` bytes into an entry that is one plain
+    /// store. `None` for everything else, which then takes
+    /// [`read_value`](FlatEntry::read_value) or the span loop exactly as
+    /// before — including an access the mapping does not permit, so that the
+    /// refusal is still raised in one place.
+    ///
+    /// # Why it exists
+    ///
+    /// A load from RAM went `SpaceView::read` → `FlatEntry::read_value` →
+    /// `FlatLeaf::read_value` → the store, and compiled as written: two real
+    /// calls, the attributes passed by reference and re-read from memory for
+    /// each of five checks, the result returned through a pointer, and the
+    /// width — a constant at every fetch — dispatched through a jump table
+    /// because by then it was a variable. Every one of those checks is a
+    /// property of the *leaf*, fixed when the view is flattened;
+    /// [`FlatLeaf::quick`] is their conjunction, computed once. What is left
+    /// per access is one test of that byte, the run length, and the store's
+    /// own read, small enough to inline into the caller with the width still a
+    /// constant.
+    ///
+    /// # Why it is the same read
+    ///
+    /// For a leaf whose `quick` contains the permission asked for,
+    /// [`FlatLeaf::read_value`] is: the permission test (passes — `quick` is a
+    /// subset of `perms`), `offset_of` (a plain add — the window does not
+    /// repeat), [`AccessConstraints::check`] (cannot fail — see
+    /// `FlatLeaf::quick_perms`), and the store's `read_value` at that offset
+    /// in the leaf's byte order. This makes that last call with the same three
+    /// arguments, so the value and every error the store can raise are
+    /// identical. A device is never quick, so no side effect is skipped and
+    /// [`MemAttrs::debug`] has nothing to change here.
+    #[inline(always)]
+    pub(super) fn quick_load(
+        &self,
+        rel: u64,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> Option<MemResult<u64>> {
+        let EntryKind::Single(l) = &self.kind else {
+            return None;
+        };
+        if !l.quick.contains(attrs.read_perm()) || self.len.saturating_sub(rel) < width.bytes() {
+            return None;
+        }
+        let off = l.offset().wrapping_add(rel);
+        match &l.target {
+            FlatTarget::Ram(s) => Some(s.read_value(off, width, l.constraints.endian)),
+            FlatTarget::Rom { store, .. } => {
+                Some(store.read_value(off, width, l.constraints.endian))
+            }
+            FlatTarget::Io(..) => None,
+        }
+    }
+
+    /// The store a `width`-byte write `rel` bytes into this entry lands in,
+    /// with the offset and byte order to hand it — when the entry is plain
+    /// RAM with no separate write side and nothing to check. The write
+    /// counterpart of [`quick_load`](FlatEntry::quick_load), and `None` under
+    /// the same rule: everything else takes
+    /// [`write_value`](FlatEntry::write_value) as before.
+    ///
+    /// It resolves the target instead of performing the store because the
+    /// caller has to bracket the store with the exclusive monitor, and must
+    /// know there is a store to bracket before it does.
+    #[inline(always)]
+    pub(super) fn quick_store(&self, rel: u64, width: Width) -> Option<(&RamStore, u64, Endian)> {
+        let EntryKind::Single(l) = &self.kind else {
+            return None;
+        };
+        if !l.quick.contains(Perms::WRITE) || self.len.saturating_sub(rel) < width.bytes() {
+            return None;
+        }
+        let FlatTarget::Ram(s) = &l.target else {
+            return None;
+        };
+        Some((s, l.offset().wrapping_add(rel), l.constraints.endian))
+    }
+
     /// How many times a [`CombinePolicy::Conflict`] range saw more than one
     /// responder.
     #[must_use]
@@ -836,8 +956,12 @@ impl FlatEntry {
         let mut leaves = p.leaves.into_iter();
         let (kind, write_to) = match (p.directed, leaves.len()) {
             (true, 2) => {
-                let read = leaves.next().expect("len 2").into_leaf(ids);
+                let mut read = leaves.next().expect("len 2").into_leaf(ids);
                 let write = leaves.next().expect("len 2").into_leaf(ids);
+                // The quick path looks at `kind` and nowhere else, so the read
+                // side of a directed entry must not offer to take a write that
+                // belongs to the other chip.
+                read.quick = read.quick.without(Perms::WRITE);
                 (EntryKind::Single(read), Some(alloc::boxed::Box::new(write)))
             }
             (_, 1) => (
@@ -1052,7 +1176,7 @@ impl FlatView {
     /// board in `machines/`: one load from the bucket index, and then either
     /// the single entry that bucket can hold or a binary search over the few
     /// that share it.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn find(&self, addr: u64) -> Option<usize> {
         let b = &self.buckets;
@@ -1072,7 +1196,7 @@ impl FlatView {
     }
 
     /// [`find`](FlatView::find) among the entries `[lo, hi)`.
-    #[inline]
+    #[inline(always)]
     fn find_in(&self, lo: usize, hi: usize, addr: u64) -> Option<usize> {
         let run = self.entries.get(lo..hi)?;
         // A run of one is the common case and needs no search; the test below
@@ -1222,7 +1346,7 @@ impl LeafSpec {
             }
             other => other,
         };
-        FlatLeaf {
+        let mut leaf = FlatLeaf {
             target,
             offset,
             fixed: self.fixed,
@@ -1230,7 +1354,10 @@ impl LeafSpec {
             period: self.period,
             constraints: self.constraints,
             perms: self.perms,
-        }
+            quick: Perms::NONE,
+        };
+        leaf.quick = leaf.quick_perms();
+        leaf
     }
 
     /// Whether two specs are the same store at continuing offsets, so the

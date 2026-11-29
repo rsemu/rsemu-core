@@ -612,6 +612,34 @@ struct Topology {
     dirty: bool,
 }
 
+impl Topology {
+    /// [`SpaceView::locate`], on the topology itself, so that the access path
+    /// can ask it of a bare `&Topology` — see [`Access`] for why it runs on
+    /// one.
+    ///
+    /// `inline(always)`, and [`FlatView::find`] under it: `CLAUDE.md` allows
+    /// `#[inline]` on a hot-path accessor and nothing stronger, so the
+    /// stronger form owes a reason, and it is the one [`RamStore::read_value`]
+    /// gives. This is the first half of every access; with a plain `#[inline]`
+    /// LLVM made it a call or not according to how many callers the *binary*
+    /// had, and the same source measured 11.3 ns a fetch in one benchmark
+    /// build and 14.2 in the next, which had three more cases in it.
+    #[inline(always)]
+    fn locate(&self, addr: u64) -> Option<usize> {
+        if let Some(d) = &self.dispatch {
+            match d.lookup(addr) {
+                Some(DispatchEntry::Unassigned) => return None,
+                Some(DispatchEntry::Mapped(i) | DispatchEntry::Direct(i)) => {
+                    return Some(i as usize);
+                }
+                // Sub-page, or above the table's reach: fall through.
+                Some(DispatchEntry::SubPage) | None => {}
+            }
+        }
+        self.flat.find(addr)
+    }
+}
+
 /// One address space: the view of memory that one bus master has.
 ///
 /// Per-master, deliberately. The CPU's view is not the DMA engine's view is not
@@ -1046,9 +1074,14 @@ impl AddressSpace {
     /// reissued.
     #[inline]
     pub fn read(&self, addr: u64, width: Width, attrs: MemAttrs) -> MemResult<u64> {
-        self.try_view()
-            .ok_or(BusError::Retry)?
-            .read(addr, width, attrs)
+        // [`SpaceView::read`] without the view: the guard, and the access path
+        // run on what it guards. [`Access`] says what that is worth.
+        let topo = self.topo.try_read().ok_or(BusError::Retry)?;
+        Access {
+            space: self,
+            topo: &topo,
+        }
+        .read(addr, width, attrs)
     }
 
     /// Read, and say whether anything on the far side of the master's pins
@@ -1077,9 +1110,14 @@ impl AddressSpace {
     /// As [`AddressSpace::read`].
     #[inline]
     pub fn write(&self, addr: u64, width: Width, value: u64, attrs: MemAttrs) -> MemResult {
-        self.try_view()
-            .ok_or(BusError::Retry)?
-            .write(addr, width, value, attrs)
+        // [`SpaceView::write`] without the view, for [`AddressSpace::read`]'s
+        // reason.
+        let topo = self.topo.try_read().ok_or(BusError::Retry)?;
+        Access {
+            space: self,
+            topo: &topo,
+        }
+        .write(addr, width, value, attrs)
     }
 
     /// Read raw bytes in ascending address order — a DMA burst, a debugger
@@ -1263,17 +1301,7 @@ impl SpaceView<'_> {
     #[inline]
     #[must_use]
     pub fn locate(&self, addr: u64) -> Option<usize> {
-        if let Some(d) = &self.topo.dispatch {
-            match d.lookup(addr) {
-                Some(DispatchEntry::Unassigned) => return None,
-                Some(DispatchEntry::Mapped(i) | DispatchEntry::Direct(i)) => {
-                    return Some(i as usize);
-                }
-                // Sub-page, or above the table's reach: fall through.
-                Some(DispatchEntry::SubPage) | None => {}
-            }
-        }
-        self.topo.flat.find(addr)
+        self.topo.locate(addr)
     }
 
     /// The byte order a value-typed access at `addr` would use.
@@ -1427,40 +1455,7 @@ impl SpaceView<'_> {
     /// As [`AddressSpace::read`], less the retopology `Retry` case.
     #[inline]
     pub fn read(&self, addr: u64, width: Width, attrs: MemAttrs) -> MemResult<u64> {
-        // The same fast path [`SpaceView::write`] takes, and it was missing
-        // here for exactly as long as it took someone to profile the other
-        // direction. The general path below locates the target, fills a stack
-        // buffer a byte at a time inside `read_span_driven`'s run loop, and
-        // then reads that buffer straight back through `Endian::load` — which
-        // takes a **runtime** length, so its shift amount is a variable rather
-        // than an immediate and each byte costs a `shl %cl`.
-        //
-        // Carrying the width down to the leaf instead lets the store assemble
-        // the value in the register it returns. Under callgrind, against a
-        // `Region::ram`, `AddressSpace::read` of 1/2/4/8 bytes: 313/334/356/408
-        // host instructions to **178/181/190/206**, and in wall clock,
-        // interleaved and pinned, best of nine, 14.28/14.69/15.13/16.33 ns to
-        // 12.59/12.58/12.95/13.35. The four-byte read was 100 instructions
-        // dearer than the four-byte store it mirrors and is now 49 cheaper,
-        // which is about what the monitor pair and the dirty bit cost a store.
-        //
-        // The fast path is the whole access landing in one entry — every
-        // ordinary load, since a value-typed access crosses a region boundary
-        // only on a bus that permits one. `read_driven` keeps the general path
-        // whatever it is given: the bit it reports is per *run*, and it is the
-        // 6502's, which has no MMU and does not come through here hot.
-        if let Some(i) = self.locate(addr) {
-            let e = self.topo.flat.entry(i).expect("index came from locate");
-            let rel = addr - e.start();
-            if e.read_run_len(rel) >= width.bytes() {
-                return e.read_value(rel, width, attrs);
-            }
-        }
-        // Nothing mapped here, or the access straddles two entries.
-        let n = width.bytes() as usize;
-        let mut buf = [0u8; 8];
-        let endian = self.read_span(addr, &mut buf[..n], attrs, Some(width))?;
-        endian.load(&buf[..n], width)
+        self.access().read(addr, width, attrs)
     }
 
     /// Read, and say whether anything actually drove the master's data bus.
@@ -1484,9 +1479,167 @@ impl SpaceView<'_> {
     /// As [`SpaceView::read`].
     #[inline]
     pub fn write(&self, addr: u64, width: Width, value: u64, attrs: MemAttrs) -> MemResult {
-        let total = width.bytes();
-        let n = usize_of(total);
+        self.access().write(addr, width, value, attrs)
+    }
+
+    /// Read raw bytes in ascending address order.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpaceView::read`].
+    pub fn read_bytes(&self, addr: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        self.read_span(addr, dst, attrs, None).map(|_| ())
+    }
+
+    /// Write raw bytes in ascending address order.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpaceView::read`].
+    pub fn write_bytes(&self, addr: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        self.write_span(addr, src, attrs, None)
+    }
+
+    /// [`Access::read_span`] under this view.
+    fn read_span(
+        &self,
+        addr: u64,
+        dst: &mut [u8],
+        attrs: MemAttrs,
+        width: Option<Width>,
+    ) -> MemResult<Endian> {
+        self.access().read_span(addr, dst, attrs, width)
+    }
+
+    /// [`Access::read_span_driven`] under this view.
+    fn read_span_driven(
+        &self,
+        addr: u64,
+        dst: &mut [u8],
+        attrs: MemAttrs,
+        width: Option<Width>,
+        driven: &mut bool,
+    ) -> MemResult<Endian> {
+        self.access()
+            .read_span_driven(addr, dst, attrs, width, driven)
+    }
+
+    /// The span store every write in the machine funnels through:
+    /// [`Access::write_span`] under this view, which is where the monitor is
+    /// told and why it is told twice.
+    fn write_span(
+        &self,
+        addr: u64,
+        src: &[u8],
+        attrs: MemAttrs,
+        width: Option<Width>,
+    ) -> MemResult {
+        self.access().write_span(addr, src, attrs, width)
+    }
+
+    /// This view as the pair of plain references the access path runs on.
+    #[inline]
+    fn access(&self) -> Access<'_> {
+        Access {
+            space: self.space,
+            topo: &self.topo,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The access path
+// ---------------------------------------------------------------------------
+
+/// The access path proper: a space, and the topology it is being read under,
+/// as two plain references.
+///
+/// Every access a [`SpaceView`] or an [`AddressSpace`] makes runs here, and
+/// both delegate to it. It is a separate type for one reason, and the reason
+/// is measured: [`AddressSpace::read`] holds a read *guard*, not a view, and
+/// when the access path was written against `SpaceView` it had to build one
+/// around the guard for every call. The standard library's guard is assembled
+/// in memory a byte at a time and the callee reads it back whole, which is a
+/// store-forwarding stall — the first cut of the quick path below was written
+/// that way and took a two-byte fetch from 11.9 ns to 19.0. Two plain
+/// references travel in registers.
+#[derive(Debug, Clone, Copy)]
+struct Access<'a> {
+    space: &'a AddressSpace,
+    topo: &'a Topology,
+}
+
+impl Access<'_> {
+    /// [`SpaceView::locate`].
+    #[inline]
+    fn locate(&self, addr: u64) -> Option<usize> {
+        self.topo.locate(addr)
+    }
+
+    /// [`SpaceView::read`] and [`AddressSpace::read`], both.
+    ///
+    /// Three outcomes, in the order a guest produces them: a load that lands
+    /// whole in one plain store and is answered here
+    /// ([`FlatEntry::quick_load`]); one that lands whole in one entry of any
+    /// other kind, which is one call into it; and the hole or the straddle,
+    /// out of line.
+    ///
+    /// `inline(always)` for [`Topology::locate`]'s reason — there are exactly
+    /// two callers, and each is itself the function a core calls.
+    #[inline(always)]
+    fn read(self, addr: u64, width: Width, attrs: MemAttrs) -> MemResult<u64> {
+        // The same fast path [`SpaceView::write`] takes, and it was missing
+        // here for exactly as long as it took someone to profile the other
+        // direction. The general path below locates the target, fills a stack
+        // buffer a byte at a time inside `read_span_driven`'s run loop, and
+        // then reads that buffer straight back through `Endian::load` — which
+        // takes a **runtime** length, so its shift amount is a variable rather
+        // than an immediate and each byte costs a `shl %cl`.
+        //
+        // Carrying the width down to the leaf instead lets the store assemble
+        // the value in the register it returns. Under callgrind, against a
+        // `Region::ram`, `AddressSpace::read` of 1/2/4/8 bytes: 313/334/356/408
+        // host instructions to **178/181/190/206**, and in wall clock,
+        // interleaved and pinned, best of nine, 14.28/14.69/15.13/16.33 ns to
+        // 12.59/12.58/12.95/13.35. The four-byte read was 100 instructions
+        // dearer than the four-byte store it mirrors and is now 49 cheaper,
+        // which is about what the monitor pair and the dirty bit cost a store.
+        //
+        // The fast path is the whole access landing in one entry — every
+        // ordinary load, since a value-typed access crosses a region boundary
+        // only on a bus that permits one. `read_driven` keeps the general path
+        // whatever it is given: the bit it reports is per *run*, and it is the
+        // 6502's, which has no MMU and does not come through here hot.
+        if let Some(i) = self.topo.locate(addr)
+            && let Some(e) = self.topo.flat.entry(i)
+        {
+            let rel = addr.wrapping_sub(e.start());
+            if let Some(res) = e.quick_load(rel, width, attrs) {
+                return res;
+            }
+            if e.read_run_len(rel) >= width.bytes() {
+                return e.read_value(rel, width, attrs);
+            }
+        }
+        self.read_straddling(addr, width, attrs)
+    }
+
+    /// The rest of [`read`](Access::read): nothing is mapped at `addr`, or
+    /// the access straddles two entries. Out of line because it is the span
+    /// loop, which is most of the code and none of the traffic.
+    #[inline(never)]
+    fn read_straddling(self, addr: u64, width: Width, attrs: MemAttrs) -> MemResult<u64> {
+        let n = width.bytes() as usize;
         let mut buf = [0u8; 8];
+        let endian = self.read_span(addr, &mut buf[..n], attrs, Some(width))?;
+        endian.load(&buf[..n], width)
+    }
+
+    /// [`SpaceView::write`] and [`AddressSpace::write`], both, in
+    /// [`read`](Access::read)'s three outcomes and inlined for its reason.
+    #[inline(always)]
+    fn write(self, addr: u64, width: Width, value: u64, attrs: MemAttrs) -> MemResult {
+        let total = width.bytes();
         // Byte order has to be known before the bytes exist, and the target has
         // to be known to put them anywhere; both answers come from one entry,
         // so it is found **once**. The general path below finds it twice —
@@ -1521,24 +1674,51 @@ impl SpaceView<'_> {
         // The fast path is the whole access landing in one entry, which is
         // every ordinary store: a value-typed access crosses a region boundary
         // only on a bus that permits one, and then it takes the loop below.
-        if let Some(i) = self.locate(addr) {
-            let e = self.topo.flat.entry(i).expect("index came from locate");
-            let rel = addr - e.start();
-            if e.write_run_len(rel) >= total {
+        let at = self.topo.locate(addr);
+        if let Some(i) = at
+            && let Some(e) = self.topo.flat.entry(i)
+        {
+            let rel = addr.wrapping_sub(e.start());
+            // Plain RAM is resolved first — the same store `write_value` would
+            // reach, minus everything in between (`FlatEntry::quick_store`) —
+            // and then both kinds share one monitor bracket, so that there is
+            // one of it to get right and one copy of each store in the code.
+            let quick = e.quick_store(rel, width);
+            if quick.is_some() || e.write_run_len(rel) >= total {
                 // Both sides of the transfer, and never for a debug access,
                 // for the reasons `write_span` states at length.
-                if attrs.debug {
-                    return e.write_value(rel, width, value, attrs);
+                if !attrs.debug {
+                    self.space.monitor.note_store(addr, total);
                 }
-                self.space.monitor.note_store(addr, total);
-                let res = e.write_value(rel, width, value, attrs);
-                self.space.monitor.note_store(addr, total);
+                let res = match quick {
+                    Some((store, off, endian)) => store.write_value(off, width, value, endian),
+                    None => e.write_value(rel, width, value, attrs),
+                };
+                if !attrs.debug {
+                    self.space.monitor.note_store(addr, total);
+                }
                 return res;
             }
         }
-        // Nothing mapped here, or the access straddles two entries: the
-        // general path, which has to locate per run in any case.
-        //
+        self.write_straddling(at, addr, width, value, attrs)
+    }
+
+    /// The rest of [`write`](Access::write): nothing is mapped at `addr`, or
+    /// the access straddles two entries — the general path, which has to
+    /// locate per run in any case. `at` is what
+    /// [`locate`](Access::locate) answered for `addr`. Out of line for
+    /// [`read_straddling`](Access::read_straddling)'s reason.
+    #[inline(never)]
+    fn write_straddling(
+        self,
+        at: Option<usize>,
+        addr: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        let n = usize_of(width.bytes());
+        let mut buf = [0u8; 8];
         // The byte order is the **write** side's, which is not what
         // `endian_at` answers. A directed entry decodes reads and writes
         // separately and nothing says the two chips agree: `FlatEntry::endian`
@@ -1546,30 +1726,11 @@ impl SpaceView<'_> {
         // little-endian whenever the pair disagreed. `endian_at` itself stays
         // read-side — it is public API, `cpu::arm::aprofile::exec` and
         // `cpu::arm::v7m::exec` ask it about loads, and it is right for those.
-        let endian = self
-            .locate(addr)
+        let endian = at
             .and_then(|i| self.topo.flat.entry(i))
             .map_or(self.space.endian, |e| e.write_endian());
         endian.store(&mut buf[..n], width, value)?;
         self.write_span(addr, &buf[..n], attrs, Some(width))
-    }
-
-    /// Read raw bytes in ascending address order.
-    ///
-    /// # Errors
-    ///
-    /// As [`SpaceView::read`].
-    pub fn read_bytes(&self, addr: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
-        self.read_span(addr, dst, attrs, None).map(|_| ())
-    }
-
-    /// Write raw bytes in ascending address order.
-    ///
-    /// # Errors
-    ///
-    /// As [`SpaceView::read`].
-    pub fn write_bytes(&self, addr: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
-        self.write_span(addr, src, attrs, None)
     }
 
     /// The distance from `addr` to the next mapped byte, capped at `max`.

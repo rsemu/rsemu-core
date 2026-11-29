@@ -3155,3 +3155,351 @@ fn the_bucket_index_finds_what_a_plain_search_finds() {
     assert_index_agrees(&mcu);
     assert_eq!(mcu.view().flat_view().find(0x3000_0000), None);
 }
+
+// ---------------------------------------------------------------------------
+// The quick path against the general one
+// ---------------------------------------------------------------------------
+
+/// A map with one of every shape the quick path has to take or to decline,
+/// each `0x40` bytes at a `0x100` stride, and the bases worth probing.
+///
+/// Built twice by the tests below, identically, so that one copy can be
+/// driven through the public accessors and the other through the span loop.
+fn quick_zoo() -> (Arc<AddressSpace>, Vec<u64>, RegionRef, Vec<Arc<RamStore>>) {
+    // Every RAM in the zoo, in construction order, so that a test can ask
+    // each one what it thinks was written.
+    let stores = core::cell::RefCell::new(Vec::new());
+    let filled = |len: u64, salt: u8| -> Arc<RamStore> {
+        let store = Arc::new(RamStore::new(len));
+        for off in 0..len {
+            store
+                .write_u8(off, (off as u8).wrapping_mul(13).wrapping_add(salt))
+                .unwrap();
+        }
+        store.clear_dirty();
+        stores.borrow_mut().push(Arc::clone(&store));
+        store
+    };
+    let plain = |name: &str, salt: u8| Region::ram(name, filled(0x40, salt));
+    let ruled = |name: &str, salt: u8, c: AccessConstraints| {
+        Region::ram(name, filled(0x40, salt)).with_constraints(c)
+    };
+    let rom = |salt: u8| {
+        Arc::new(RomStore::from_slice(
+            &(0..0x40u8).map(|b| b ^ salt).collect::<Vec<_>>(),
+        ))
+    };
+    let any = AccessConstraints::ANY;
+
+    let space = Arc::new(AddressSpace::new("zoo", 32));
+    let window: RegionRef = Arc::new(
+        Region::alias(
+            "window",
+            Region::ram("banked", filled(0x100, 9)),
+            0x20,
+            0x40,
+        )
+        .unwrap(),
+    );
+    {
+        let mut t = space.topology();
+        // Quick in both directions.
+        t.map(plain("le", 1), 0x000).unwrap();
+        t.map(ruled("be", 2, any.with_endian(Endian::Big)), 0x100)
+            .unwrap();
+        // Quick to read; a write is a policy.
+        t.map(
+            Region::rom("rom-ignore", rom(0x5a), RomWrite::Ignore),
+            0x200,
+        )
+        .unwrap();
+        t.map(Region::rom("rom-fault", rom(0xa5), RomWrite::Fault), 0x300)
+            .unwrap();
+        // Quick for some permissions and refused for the rest.
+        t.map_with_perms(plain("r--", 3), 0x400, Perms::READ)
+            .unwrap();
+        t.map_with_perms(plain("r-x", 4), 0x500, Perms::RX).unwrap();
+        // RAM with a rule the access has to be checked against: never quick.
+        t.map(ruled("secure", 5, any.with_secure_only(true)), 0x600)
+            .unwrap();
+        t.map(
+            ruled("privileged", 6, any.with_privileged_only(true)),
+            0x700,
+        )
+        .unwrap();
+        t.map(
+            ruled(
+                "words",
+                7,
+                any.with_widths(Width::U16, Width::U32)
+                    .with_natural_alignment(true),
+            ),
+            0x800,
+        )
+        .unwrap();
+        // An aperture decoded larger than its store: quick, and the store
+        // itself refuses the far half.
+        t.map(Region::ram("short", filled(0x20, 8)).with_len(0x40), 0x900)
+            .unwrap();
+        // A flash array: reads on a store, writes on a device.
+        t.map(
+            Region::container(
+                "directed",
+                0x40,
+                vec![
+                    Mapping::new(plain("array", 10), 0).with_perms(Perms::RX),
+                    Mapping::new(Region::io("program", 0x40, Arc::new(Scratch::new(0x40))), 0)
+                        .with_perms(Perms::WRITE),
+                ],
+            ),
+            0xa00,
+        )
+        .unwrap();
+        // A repeating window, a rebasable one, a device, and a wired-or.
+        t.map(
+            Region::mirror("mirror", Region::ram("unit", filled(0x10, 11)), 0x40).unwrap(),
+            0xb00,
+        )
+        .unwrap();
+        t.map(Arc::clone(&window), 0xc00).unwrap();
+        t.map(
+            Region::io("device", 0x40, Arc::new(Scratch::new(0x40))),
+            0xd00,
+        )
+        .unwrap();
+        t.map(
+            Region::container_with(
+                "wired-or",
+                0x40,
+                vec![
+                    Mapping::new(plain("or-a", 12), 0),
+                    Mapping::new(plain("or-b", 13), 0),
+                ],
+                CombinePolicy::WiredOr,
+            ),
+            0xe00,
+        )
+        .unwrap();
+        // 0xf00 is a hole. Then two quick entries of opposite byte order,
+        // touching, for the access that straddles them.
+        t.map(Region::ram("left", filled(0x10, 14)), 0x1000)
+            .unwrap();
+        t.map(
+            Region::ram("right", filled(0x30, 15)).with_constraints(any.with_endian(Endian::Big)),
+            0x1010,
+        )
+        .unwrap();
+        // A PAM-style shadow: a write-only device decoded *over* ordinary RAM.
+        // The read side is a leaf that would take a write if asked, and the
+        // write belongs to the device.
+        t.map(
+            Region::container(
+                "shadowed",
+                0x40,
+                vec![
+                    Mapping::new(plain("under", 16), 0),
+                    Mapping::new(Region::io("shadow", 0x40, Arc::new(Scratch::new(0x40))), 0)
+                        .with_perms(Perms::WRITE)
+                        .with_priority(1),
+                ],
+            ),
+            0x1100,
+        )
+        .unwrap();
+    }
+    let bases = (0..=0x11u64).map(|i| i * 0x100).collect();
+    (space, bases, window, stores.into_inner())
+}
+
+/// The offsets worth probing inside one `0x40`-byte region: the start, the
+/// unaligned, the middle (where `short` runs out of store and `left` meets
+/// `right`), and every way of running off the end.
+const ZOO_OFFSETS: [u64; 17] = [
+    0, 1, 2, 3, 4, 8, 0x0c, 0x0e, 0x0f, 0x10, 0x1c, 0x1e, 0x20, 0x38, 0x3c, 0x3e, 0x3f,
+];
+
+fn zoo_attrs() -> [MemAttrs; 7] {
+    [
+        MemAttrs::DEFAULT,
+        MemAttrs::DEFAULT.with_purpose(AccessPurpose::FETCH),
+        MemAttrs::DEBUG,
+        MemAttrs::DEBUG.with_purpose(AccessPurpose::FETCH),
+        MemAttrs::DEFAULT.with_privileged(true),
+        MemAttrs::DEFAULT.with_secure(true).with_exclusive(true),
+        MemAttrs::DEFAULT
+            .with_secure(true)
+            .with_privileged(true)
+            .with_requester(RequesterId(7)),
+    ]
+}
+
+const ZOO_WIDTHS: [Width; 4] = [Width::U8, Width::U16, Width::U32, Width::U64];
+
+/// Every byte of the zoo, read without side effect, errors included.
+fn zoo_image(space: &AddressSpace) -> Vec<MemResult<u8>> {
+    let view = space.view();
+    (0..0x1200u64)
+        .map(|a| {
+            let mut b = [0u8];
+            view.read_bytes(a, &mut b, MemAttrs::DEBUG).map(|()| b[0])
+        })
+        .collect()
+}
+
+/// `read` is the quick path, then one call into the entry, then the span
+/// loop; the span loop alone is fully general, so it is the oracle for the
+/// other two. The same value **and** the same error, from the space and from
+/// a view, for every shape, offset, width and attribute — before and after a
+/// rebase, which moves a quick leaf's offset without telling anyone.
+#[test]
+fn a_quick_load_is_the_load_the_span_loop_makes() {
+    let (space, bases, window, _) = quick_zoo();
+    let mut answered = 0u32;
+    let mut refused = 0u32;
+    for pass in 0..2 {
+        for &base in &bases {
+            for off in ZOO_OFFSETS {
+                for width in ZOO_WIDTHS {
+                    for attrs in zoo_attrs() {
+                        let addr = base + off;
+                        let view = space.view();
+                        let want = view.access().read_straddling(addr, width, attrs);
+                        assert_eq!(
+                            view.read(addr, width, attrs),
+                            want,
+                            "view.read({addr:#x}, {width:?}, {attrs:?}), pass {pass}"
+                        );
+                        drop(view);
+                        assert_eq!(
+                            space.read(addr, width, attrs),
+                            want,
+                            "space.read({addr:#x}, {width:?}, {attrs:?}), pass {pass}"
+                        );
+                        match want {
+                            Ok(_) => answered += 1,
+                            Err(_) => refused += 1,
+                        }
+                    }
+                }
+            }
+        }
+        space.rebase(&window, 0x80).unwrap();
+    }
+    // Not a tautology: the zoo answers and refuses in quantity.
+    assert!(answered > 4000, "{answered} answered");
+    assert!(refused > 2000, "{refused} refused");
+    // And the quick path is really being taken where it should be.
+    let view = space.view();
+    let entry = |a: u64| view.flat_view().entry(view.locate(a).unwrap()).unwrap();
+    let quick = |a: u64| entry(a).quick_load(0, Width::U32, MemAttrs::DEFAULT);
+    for a in [
+        0x000, 0x100, 0x200, 0x300, 0x400, 0x500, 0x900, 0xa00, 0xc00, 0x1100,
+    ] {
+        assert!(quick(a).is_some(), "{a:#x} should be a quick load");
+    }
+    for a in [0x600, 0x700, 0x800, 0xb00, 0xd00, 0xe00] {
+        assert!(quick(a).is_none(), "{a:#x} must not be a quick load");
+    }
+    let fetch = MemAttrs::DEFAULT.with_purpose(AccessPurpose::FETCH);
+    assert!(entry(0x400).quick_load(0, Width::U16, fetch).is_none());
+    assert!(entry(0x500).quick_load(0, Width::U16, fetch).is_some());
+    for a in [0x000, 0x100, 0x900, 0xc00] {
+        assert!(entry(a).quick_store(0, Width::U32).is_some(), "{a:#x}");
+    }
+    for a in [
+        0x200, 0x300, 0x400, 0x500, 0x600, 0xa00, 0xb00, 0xd00, 0xe00, 0x1100,
+    ] {
+        assert!(entry(a).quick_store(0, Width::U32).is_none(), "{a:#x}");
+    }
+}
+
+/// The write half. Two identical zoos: one is written through
+/// [`AddressSpace::write`] and [`SpaceView::write`], the other through the
+/// span loop, and after every store the two must have returned the same
+/// thing, hold the same bytes, have marked the same pages dirty — and have
+/// done the same thing to a reservation standing on the address, which is
+/// how a quick store that forgot the monitor, or told it for a debug access,
+/// would show.
+#[test]
+fn a_quick_store_is_the_store_the_span_loop_makes() {
+    let (fast, bases, fast_window, fast_stores) = quick_zoo();
+    let (slow, _, slow_window, slow_stores) = quick_zoo();
+    let dirty = |stores: &[Arc<RamStore>]| -> Vec<bool> {
+        stores.iter().map(|s| s.take_page_dirty(0)).collect()
+    };
+    let fast_slot = MonitorSlot::new(Arc::clone(&fast), 4).unwrap();
+    let slow_slot = MonitorSlot::new(Arc::clone(&slow), 4).unwrap();
+    let mut seq = 0u64;
+    let mut broke = 0u32;
+    let mut kept = 0u32;
+    let mut dirtied = 0u32;
+    for pass in 0..2 {
+        for &base in &bases {
+            for off in ZOO_OFFSETS {
+                for width in ZOO_WIDTHS {
+                    for attrs in zoo_attrs() {
+                        let addr = base + off;
+                        seq += 1;
+                        let value = seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        fast_slot.reserve(addr);
+                        slow_slot.reserve(addr);
+                        // Alternate the two public entry points.
+                        let got = if seq.is_multiple_of(2) {
+                            fast.write(addr, width, value, attrs)
+                        } else {
+                            fast.view().write(addr, width, value, attrs)
+                        };
+                        let want = {
+                            let view = slow.view();
+                            view.access().write_straddling(
+                                view.locate(addr),
+                                addr,
+                                width,
+                                value,
+                                attrs,
+                            )
+                        };
+                        let what = format!(
+                            "write({addr:#x}, {width:?}, {value:#x}, {attrs:?}), pass {pass}"
+                        );
+                        assert_eq!(got, want, "{what}");
+                        assert_eq!(fast_slot.holds(), slow_slot.holds(), "{what}");
+                        // Every store is one page, so this is the whole dirty
+                        // log, taken (and so reset) after each write.
+                        let marked = dirty(&fast_stores);
+                        assert_eq!(marked, dirty(&slow_stores), "dirty pages after {what}");
+                        if got.is_ok() {
+                            dirtied += u32::from(marked.contains(&true));
+                        }
+                        if attrs.debug {
+                            assert!(
+                                fast_slot.holds(),
+                                "a debug store broke a reservation: {what}"
+                            );
+                        }
+                        if fast_slot.holds() {
+                            kept += 1;
+                        } else {
+                            broke += 1;
+                        }
+                        // The bytes around the store, every time; the whole
+                        // image at the end of each pass.
+                        let (f, s) = (fast.view(), slow.view());
+                        for a in addr.saturating_sub(8)..addr + 16 {
+                            let (mut x, mut y) = ([0u8], [0u8]);
+                            let rx = f.read_bytes(a, &mut x, MemAttrs::DEBUG);
+                            let ry = s.read_bytes(a, &mut y, MemAttrs::DEBUG);
+                            assert_eq!((rx, x), (ry, y), "byte {a:#x} after {what}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(zoo_image(&fast), zoo_image(&slow), "pass {pass}");
+        fast.rebase(&fast_window, 0x80).unwrap();
+        slow.rebase(&slow_window, 0x80).unwrap();
+    }
+    assert!(broke > 3000, "{broke} stores broke the reservation");
+    assert!(kept > 1000, "{kept} left it standing");
+    assert!(dirtied > 1000, "{dirtied} stores marked a page");
+}
