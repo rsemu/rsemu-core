@@ -355,6 +355,19 @@ fn le_cells<const N: usize>(cells: &[AtomicU8]) -> Option<u64> {
     Some(v)
 }
 
+/// Store the low `N` bytes of `raw` into the first `N` cells,
+/// least-significant byte first — [`le_cells`] in the other direction, and
+/// unrolled for the same reason. `None`, with nothing stored, when the slice
+/// is shorter than `N`.
+#[inline(always)]
+fn put_le_cells<const N: usize>(cells: &[AtomicU8], raw: u64) -> Option<()> {
+    let chunk: &[AtomicU8; N] = cells.first_chunk()?;
+    for (i, cell) in chunk.iter().enumerate() {
+        cell.store((raw >> (8 * i)) as u8, Ordering::Relaxed);
+    }
+    Some(())
+}
+
 /// The same for a plain byte slice, which may be read in one host load.
 #[inline(always)]
 fn le_bytes<const N: usize>(bytes: &[u8]) -> Option<u64> {
@@ -712,20 +725,32 @@ impl RamStore {
     /// 256 host instructions with one call site, **277** when the TLB became a
     /// second, and 255 with this attribute and both. The read is the same
     /// shape, 190 against 198.
+    ///
+    /// # One arm per width
+    ///
+    /// The mirror of [`read_value`](RamStore::read_value)'s `match`, and it
+    /// was missing here for exactly as long as it took someone to measure the
+    /// store alone. The loop this replaces ran a *runtime* trip count and
+    /// chose its byte per iteration by comparing `endian`, so a four-byte
+    /// store was four trips round a loop with a branch and a variable shift
+    /// in it. Putting the value into address order once (`order` is its own
+    /// inverse on the low `width` bytes) and unrolling per width makes it four
+    /// stores at immediate shifts. The bytes are still stored one at a time,
+    /// lowest address first, as before: the cells are [`AtomicU8`] and nothing
+    /// may merge them.
     #[inline(always)]
     pub fn write_value(&self, offset: u64, width: Width, value: u64, endian: Endian) -> MemResult {
         let bytes = width.bytes();
         let base = self.range(offset, bytes)?;
-        // At most eight, by `Width`.
-        let n = bytes as usize;
-        for (i, cell) in self.cells[base..base + n].iter().enumerate() {
-            let byte = if endian == Endian::Little {
-                i
-            } else {
-                n - 1 - i
-            };
-            cell.store((value >> (8 * byte)) as u8, Ordering::Relaxed);
+        let cells = self.cells.get(base..).ok_or(BusError::BadAccess)?;
+        let raw = order(value, width, endian);
+        match width {
+            Width::U8 => put_le_cells::<1>(cells, raw),
+            Width::U16 => put_le_cells::<2>(cells, raw),
+            Width::U32 => put_le_cells::<4>(cells, raw),
+            Width::U64 => put_le_cells::<8>(cells, raw),
         }
+        .ok_or(BusError::BadAccess)?;
         self.mark_dirty(offset, bytes);
         Ok(())
     }
