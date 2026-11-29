@@ -497,6 +497,70 @@ fn words_hold(words: &[AtomicUsize], word: usize) -> bool {
     }
 }
 
+/// Copy cells out to plain bytes of the same length, one relaxed load each.
+#[inline]
+fn copy_out_cells(cells: &[AtomicU8], dst: &mut [u8]) {
+    for (b, cell) in dst.iter_mut().zip(cells) {
+        *b = cell.load(Ordering::Relaxed);
+    }
+}
+
+/// Copy plain bytes into cells of the same length, one relaxed store each.
+#[inline]
+fn copy_in_cells(cells: &[AtomicU8], src: &[u8]) {
+    for (b, cell) in src.iter().zip(cells) {
+        cell.store(*b, Ordering::Relaxed);
+    }
+}
+
+/// Copy cells out to plain bytes of the same length, a machine word at a
+/// time where the cells are whole words.
+///
+/// Memory holds the bytes in address order and so does `dst`, so a word goes
+/// across in the host's own byte order and nothing is swapped on any host.
+/// A transfer too short to hold a whole word, and the ragged ends of a longer
+/// one, are the byte loop.
+fn copy_out(cells: &[AtomicU8], dst: &mut [u8]) {
+    if cells.len() < 2 * WORD {
+        return copy_out_cells(cells, dst);
+    }
+    let (head, body, tail) = wide::words(cells);
+    // The three parts of `cells` partition it, so the same lengths partition
+    // `dst`; a `dst` of some other length is a caller's bug and gets the
+    // byte loop's answer rather than a panic.
+    let Some((dst_head, rest)) = dst.split_at_mut_checked(head.len()) else {
+        return copy_out_cells(cells, dst);
+    };
+    let Some((dst_body, dst_tail)) = rest.split_at_mut_checked(body.len() * WORD) else {
+        return copy_out_cells(cells, dst);
+    };
+    copy_out_cells(head, dst_head);
+    for (w, out) in body.iter().zip(dst_body.as_chunks_mut::<WORD>().0) {
+        *out = w.load(Ordering::Relaxed).to_ne_bytes();
+    }
+    copy_out_cells(tail, dst_tail);
+}
+
+/// Copy plain bytes into cells of the same length, a machine word at a time
+/// where the cells are whole words — [`copy_out`] in the other direction.
+fn copy_in(cells: &[AtomicU8], src: &[u8]) {
+    if cells.len() < 2 * WORD {
+        return copy_in_cells(cells, src);
+    }
+    let (head, body, tail) = wide::words(cells);
+    let Some((src_head, rest)) = src.split_at_checked(head.len()) else {
+        return copy_in_cells(cells, src);
+    };
+    let Some((src_body, src_tail)) = rest.split_at_checked(body.len() * WORD) else {
+        return copy_in_cells(cells, src);
+    };
+    copy_in_cells(head, src_head);
+    for (w, bytes) in body.iter().zip(src_body.as_chunks::<WORD>().0) {
+        w.store(usize::from_ne_bytes(*bytes), Ordering::Relaxed);
+    }
+    copy_in_cells(tail, src_tail);
+}
+
 /// Set every cell to `value` a host page at a time, leaving a page that
 /// already holds it unwritten — [`RamStore::fill`]'s contract, a byte at a
 /// time, for the ends of a fill that are not whole words.
@@ -906,12 +970,13 @@ impl RamStore {
     #[inline]
     pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> MemResult {
         let base = self.range(offset, dst.len() as u64)?;
-        // Sliced once and then zipped, rather than indexed per byte: the
-        // indexed form re-checked the bound on every iteration, though `range`
-        // has already proved the whole span is inside the allocation. It is
-        // the bulk path that pays for that — a 16 KiB DMA transfer through
-        // `AddressSpace::write_bytes` was 32 872 host instructions and is now
-        // 11 363 — and every value access goes through `read_value` below.
+        // Sliced once, rather than indexed per byte: the indexed form
+        // re-checked the bound on every iteration, though `range` has already
+        // proved the whole span is inside the allocation. It is the bulk path
+        // that pays for that — a 16 KiB DMA transfer through
+        // `AddressSpace::write_bytes` was 32 872 host instructions and 11 363
+        // once sliced — and every value access goes through `read_value`
+        // below. `copy_out` then moves the whole words of it as words.
         let cells = self
             .cells
             .get(base..base + dst.len())
@@ -932,9 +997,7 @@ impl RamStore {
             }
             return Ok(());
         }
-        for (b, cell) in dst.iter_mut().zip(cells) {
-            *b = cell.load(Ordering::Relaxed);
-        }
+        copy_out(cells, dst);
         Ok(())
     }
 
@@ -957,9 +1020,7 @@ impl RamStore {
             _ => None,
         };
         if stored.is_none() {
-            for (b, cell) in src.iter().zip(cells) {
-                cell.store(*b, Ordering::Relaxed);
-            }
+            copy_in(cells, src);
         }
         self.mark_dirty(offset, src.len() as u64);
         Ok(())
