@@ -3738,8 +3738,9 @@ impl Scheduler {
     /// machine's own clocks stand at the round's end, and that is where the
     /// next round has to be planned from: a device's event between the two is
     /// still ahead of every runnable. So what is *due* is measured against
-    /// this instant — [`Scheduler::lazy_deadline`] and the delivery
-    /// [`Scheduler::sync_lazy_devices`] makes — and it is what keeps a run
+    /// this instant — [`Scheduler::lazy_deadline`], the delivery
+    /// [`Scheduler::sync_lazy_devices`] makes, and the queued events a
+    /// round's close pops — and it is what keeps a run
     /// taken in pieces identical to the same run taken whole when a round is
     /// shortened to an instant before one a caller had stopped at.
     ///
@@ -4569,8 +4570,14 @@ impl Scheduler {
         // Before the events are popped, so a handler reached through a handle
         // sees the position the event fired at rather than the previous one.
         self.publish_lazy_positions();
+        // Due at the instant the machine was run to, not at virtual time. The
+        // two are one instant unless this round ended behind an instant a
+        // caller had stopped at ([`Scheduler::reached`]), and then a queued
+        // event between them belongs to a round that has not run yet: popped
+        // here it would fire with every runnable short of it, which is the
+        // thing a queued event bounds a round to prevent.
         let mut fired = Vec::new();
-        while let Some(e) = self.queue.pop_due(self.now) {
+        while let Some(e) = self.queue.pop_due(self.reached) {
             fired.push(e);
         }
         Ok(QuantumReport {
@@ -8337,6 +8344,41 @@ mod tests {
 
         assert_eq!(state(&whole), state(&sliced));
         assert_eq!(whole.sched.reached(), whole.sched.now());
+    }
+
+    /// A queued event posted while the machine stands behind virtual time
+    /// fires when the machine reaches it, not at the next round's close.
+    ///
+    /// Virtual time is at half a millisecond and the machine at 78 µs. An
+    /// event posted for 300 µs is in virtual time's past and the machine's
+    /// future; the rounds between end on the timer's events at 134, 190 and
+    /// 246 µs, and none of them may deliver it.
+    #[test]
+    fn a_queued_event_behind_virtual_time_waits_for_the_machine_to_reach_it() {
+        let mut m = mid_round(&[40]);
+        drive(&mut m.sched, GlobalTime::from_nanos(500_000));
+        m.sched.run_quantum().unwrap();
+        m.sched.sync_lazy_devices().unwrap();
+        assert!(m.sched.reached() < GlobalTime::from_nanos(100_000));
+        assert_eq!(m.sched.now(), GlobalTime::from_nanos(500_000));
+
+        let at = GlobalTime::from_nanos(300_000);
+        m.sched.schedule_at(at, EventTarget(0), 7);
+        let mut rounds = 0;
+        let report = loop {
+            let report = m.sched.run_quantum().unwrap();
+            m.sched.sync_lazy_devices().unwrap();
+            rounds += 1;
+            assert!(rounds < 16, "the event never fired");
+            if !report.fired.is_empty() {
+                break report;
+            }
+            assert!(m.sched.reached() < at, "passed over without firing");
+        };
+        assert_eq!(report.fired[0].token, 7);
+        assert_eq!(m.sched.reached(), at, "it bounded the round it fired in");
+        assert_eq!(report.ended, Ended::EVENT);
+        assert_eq!(rounds, 4, "after the three rounds the timer ended");
     }
 
     /// A snapshot taken while the machine stands behind virtual time carries
