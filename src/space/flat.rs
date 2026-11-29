@@ -459,11 +459,24 @@ impl FlatLeaf {
             FlatTarget::Io(ops, id) => {
                 crate::core::trace::mmio(id.0, true);
                 let n = width.bytes() as usize;
-                let mut buf = [0u8; 8];
-                self.constraints.endian.store(&mut buf[..n], width, value)?;
+                let buf = bytes_of(value, width, self.constraints.endian);
                 ops.write(off, &buf[..n], attrs)
             }
         }
+    }
+}
+
+/// The low `width` bytes of `value` in `endian` order, at the front of the
+/// array — what [`Endian::store`] writes into a `width`-byte slice.
+///
+/// Only the first `width.bytes()` are handed to the device; what follows them
+/// here is the rest of the value (little-endian) or zero (big-endian) and is
+/// never looked at.
+#[inline(always)]
+fn bytes_of(value: u64, width: Width, endian: Endian) -> [u8; 8] {
+    match endian {
+        Endian::Little => value.to_le_bytes(),
+        Endian::Big => (value << (64 - 8 * width.bytes())).to_be_bytes(),
     }
 }
 
@@ -1861,4 +1874,26 @@ fn resolve_overlaps(cands: Vec<Cand>, combine: CombinePolicy, out: &mut Vec<Piec
         }
     }
     out.append(&mut pieces);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_write_is_laid_out_as_endian_store_lays_it_out() {
+        // `bytes_of` replaces `Endian::store` on the device arm; the bytes a
+        // device is handed have to be the same for every width and both
+        // orders.
+        let value = 0x0123_4567_89ab_cdefu64;
+        for endian in [Endian::Little, Endian::Big] {
+            for width in [Width::U8, Width::U16, Width::U32, Width::U64] {
+                let n = width.bytes() as usize;
+                let mut want = [0u8; 8];
+                endian.store(&mut want[..n], width, value).unwrap();
+                let got = bytes_of(value, width, endian);
+                assert_eq!(got[..n], want[..n], "{endian:?} {width:?}");
+            }
+        }
+    }
 }
