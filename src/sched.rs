@@ -1853,6 +1853,13 @@ struct StopView {
     lines: Vec<Option<ReadLine>>,
 }
 
+/// The bit a runnable has in a round's idle set, or none past the
+/// sixty-fourth (`Scheduler::idle_runnables`).
+#[inline]
+fn runnable_bit(index: usize) -> u64 {
+    if index < 64 { 1 << index } else { 0 }
+}
+
 /// The bit a lazily-advanced device has in the machine's touch mark. Every
 /// device past the sixty-third shares the last one, which costs a board with
 /// that many a few needless looks and nothing else.
@@ -1953,6 +1960,37 @@ pub trait Runnable: Send + Sync {
     /// [`Device::run`](crate::core::device::Device::run) for what that means
     /// for a device that is a runnable.
     fn run(&mut self, budget: Budget) -> Consumed;
+
+    /// Whether this runnable has nothing to do, and will go on having
+    /// nothing to do **until a guest write to it says otherwise**.
+    ///
+    /// A DMA controller with no channel enabled is the case: it is a bus
+    /// master, so it is a runnable, and for nearly the whole life of most
+    /// firmware it moves nothing. Being a runnable still put it on its
+    /// processor's crystal as a second runnable, and a crystal two runnables
+    /// share gives out no live view (`Scheduler::arm_live_cursors`, *Not on a
+    /// shared crystal*) — so every lazily advanced device on the board was
+    /// caught up only at round boundaries, to protect a second runnable that
+    /// was not going to look at any of them.
+    ///
+    /// The deterministic round samples this once, before any runnable
+    /// executes. A runnable that answers `true` is not run in that round —
+    /// its domain moves on by its whole budget, which is what it would have
+    /// reported — and is not counted as sharing its crystal. Sampled once
+    /// and held for the round: a processor that enables it part-way through
+    /// finds it at work from the next round on, in whichever order the two
+    /// take their turns.
+    ///
+    /// The answer must be a pure function of the runnable's own registers
+    /// that nothing but a bus write to it can turn from `true` to `false`.
+    /// Anything else that could wake it — a wire, a timer of its own, a host
+    /// port — would be an event this round has just agreed not to look for.
+    /// It must also be what [`Runnable::run`] would have done anyway: a
+    /// runnable that answers `true` and would have consumed less than its
+    /// budget, or touched anything, changes the machine by being asked.
+    fn idle(&self) -> bool {
+        false
+    }
 }
 
 /// A device that is advanced only when somebody looks at it.
@@ -4232,9 +4270,12 @@ impl Scheduler {
 
         let mut consumed = Vec::with_capacity(self.runnables.len());
         let count = self.runnables.len();
+        // Which runnables have nothing to do this round, asked once and
+        // before any of them executes ([`Runnable::idle`]).
+        let idle = self.idle_runnables();
         // Crystals two runnables share this round. Nothing on one is given a
         // live view — see [`Scheduler::shared_crystals`].
-        let shared = self.shared_crystals();
+        let shared = self.shared_crystals(idle);
         for i in 0..count {
             let index = (self.cursor + i) % count;
             let id = RunnableId(index as u32);
@@ -4243,6 +4284,14 @@ impl Scheduler {
             let allowed = self.cap(span);
             if allowed == 0 {
                 consumed.push((id, 0));
+                continue;
+            }
+            if idle & runnable_bit(index) != 0 {
+                // Not run, and moved on by the whole of what it was owed:
+                // exactly what its `run` would have reported, without the
+                // call and without a second runnable on the crystal.
+                self.advance_runnable(domain, allowed)?;
+                consumed.push((id, allowed));
                 continue;
             }
             let budget = Budget {
@@ -5443,17 +5492,26 @@ impl Scheduler {
     /// The crystals two or more runnables drive this round.
     ///
     /// Gated domains are not counted — a stopped processor shares nothing —
-    /// and the answer is recomputed every round, because what is gated is
-    /// runtime state a guest changes through a PLL. Empty, without
-    /// allocating, on a board with fewer than two runnables, which is what
-    /// keeps this off the bill of a uniprocessor board's round.
-    fn shared_crystals(&self) -> Vec<OscillatorId> {
+    /// and neither is a runnable in `idle`, which this round does not run
+    /// ([`Runnable::idle`]): a runnable that executes nothing reads no device,
+    /// so there is nothing for the other one to carry a device past. The
+    /// answer is recomputed every round, because what is gated is runtime
+    /// state a guest changes through a PLL and what is idle is a register.
+    /// Empty, without allocating, on a board with fewer than two runnables,
+    /// which is what keeps this off the bill of a uniprocessor board's round.
+    fn shared_crystals(&self, idle: u64) -> Vec<OscillatorId> {
         let mut shared: Vec<OscillatorId> = Vec::new();
         if self.runnables.len() < 2 {
             return shared;
         }
+        let root = |index: usize, slot: &RunnableSlot| {
+            if idle & runnable_bit(index) != 0 {
+                return None;
+            }
+            self.active_root(slot.domain)
+        };
         for (i, a) in self.runnables.iter().enumerate() {
-            let Some(osc) = self.active_root(a.domain) else {
+            let Some(osc) = root(i, a) else {
                 continue;
             };
             if shared.contains(&osc) {
@@ -5461,12 +5519,34 @@ impl Scheduler {
             }
             if self.runnables[i + 1..]
                 .iter()
-                .any(|b| self.active_root(b.domain) == Some(osc))
+                .enumerate()
+                .any(|(j, b)| root(i + 1 + j, b) == Some(osc))
             {
                 shared.push(osc);
             }
         }
         shared
+    }
+
+    /// Which runnables say they have nothing to do ([`Runnable::idle`]), one
+    /// bit each in registration order. Asked once per round, before anything
+    /// executes, and only on a board with more than one runnable: a runnable
+    /// alone on its board shares nothing whether it is idle or not, and is
+    /// run as it always was.
+    ///
+    /// A runnable past the sixty-fourth is never reported idle, which costs
+    /// such a board the skip and nothing else.
+    fn idle_runnables(&self) -> u64 {
+        if self.runnables.len() < 2 {
+            return 0;
+        }
+        let mut idle = 0;
+        for (index, slot) in self.runnables.iter().enumerate().take(64) {
+            if slot.inner.as_ref().is_some_and(|r| r.idle()) {
+                idle |= runnable_bit(index);
+            }
+        }
+        idle
     }
 
     /// Whether two domains count the same thing: the same oscillator at the
@@ -7763,6 +7843,72 @@ mod tests {
         // the quantum (0) and not at its end (thousands of dots later). This is
         // the whole point of `TickCursor`.
         assert_eq!(saw.load(AtomicOrdering::Relaxed), 120);
+    }
+
+    /// A bus master that is switched off or on from outside, and counts how
+    /// often it was run: `st.dma` with no channel enabled, and with one.
+    #[derive(Debug)]
+    struct Master {
+        off: Arc<AtomicBool>,
+        runs: Arc<AtomicU64>,
+    }
+
+    impl Runnable for Master {
+        fn run(&mut self, budget: Budget) -> Consumed {
+            self.runs.fetch_add(1, AtomicOrdering::Relaxed);
+            Consumed::new(budget.ticks)
+        }
+        fn idle(&self) -> bool {
+            self.off.load(AtomicOrdering::Relaxed)
+        }
+    }
+
+    /// A runnable with nothing to do is not a second processor: the one
+    /// beside it on the crystal keeps its live view, and the idle one is
+    /// moved on by its budget without being called. Switched on, it shares
+    /// the crystal again and the devices on it are caught up only at round
+    /// boundaries — the rule that protects a second runnable that *is*
+    /// looking.
+    #[test]
+    fn an_idle_runnable_does_not_share_its_crystal() {
+        for off in [true, false] {
+            let mut forest = ClockForest::new();
+            let master = forest
+                .add_oscillator("master", Rational::new(236_250_000, 11).unwrap())
+                .unwrap();
+            let cpu = forest.add_domain("cpu", master, 1, 12).unwrap();
+            let dma = forest.add_domain("dma", master, 1, 12).unwrap();
+            let ppu = forest.add_domain("ppu", master, 1, 4).unwrap();
+            let mut sched = Scheduler::new(forest, SchedulerConfig::default());
+            let dev = sched.add_lazy_device(ppu, Box::new(Ppu::default()));
+            let saw = sampling_cpu(&mut sched, cpu, dev, 40);
+            let runs = Arc::new(AtomicU64::new(0));
+            sched.add_runnable(
+                dma,
+                Box::new(Master {
+                    off: Arc::new(AtomicBool::new(off)),
+                    runs: Arc::clone(&runs),
+                }),
+            );
+
+            let report = sched.run_quantum().unwrap();
+            // Either way both domains moved by the whole round: an idle
+            // runnable is charged exactly what its `run` would have reported.
+            assert_eq!(report.consumed[0].1, report.consumed[1].1, "off: {off}");
+            assert_eq!(
+                sched.forest().ticks(dma).unwrap(),
+                sched.forest().ticks(cpu).unwrap()
+            );
+            if off {
+                assert_eq!(runs.load(AtomicOrdering::Relaxed), 0, "not called");
+                // Three dots a cycle, sampled on cycle 40: the access caught
+                // the device up to the cycle it happened on.
+                assert_eq!(saw.load(AtomicOrdering::Relaxed), 120);
+            } else {
+                assert_eq!(runs.load(AtomicOrdering::Relaxed), 1);
+                assert_eq!(saw.load(AtomicOrdering::Relaxed), 0, "the round's start");
+            }
+        }
     }
 
     /// A timer the guest starts with a register write: it has no event until

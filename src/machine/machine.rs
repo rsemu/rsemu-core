@@ -278,6 +278,10 @@ impl Runnable for RunAdapter {
     fn run(&mut self, budget: Budget) -> Consumed {
         self.inner.run(budget)
     }
+
+    fn idle(&self) -> bool {
+        self.inner.run_idle()
+    }
 }
 
 /// The [`LazyDevice`] the scheduler sees, wrapping the device the machine owns.

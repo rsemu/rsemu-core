@@ -972,6 +972,19 @@ pub trait Device: Send + Sync + fmt::Debug {
         Consumed::default()
     }
 
+    /// Whether this runnable device has nothing to do until a guest write to
+    /// it says otherwise — see
+    /// [`Runnable::idle`](crate::core::sched::Runnable::idle), which is where
+    /// the contract is and what this answers for.
+    ///
+    /// A device that says `true` is not run in the round it was asked in and
+    /// does not count as a second runnable on its crystal, so the processor
+    /// beside it keeps its live view of the board's lazily advanced devices.
+    /// `false` is always a correct answer.
+    fn run_idle(&self) -> bool {
+        false
+    }
+
     /// Told where to publish its own tick counter as it runs.
     ///
     /// A core that is sampled mid-budget — every CPU on a machine with a
