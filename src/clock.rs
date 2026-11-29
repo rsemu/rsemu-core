@@ -916,10 +916,18 @@ impl ClockForest {
     /// # Errors
     ///
     /// [`ClockError::UnknownDomain`] if the handle is not from this forest.
+    #[inline]
     pub fn domain(&self, id: DomainId) -> ClockResult<&ClockDomain> {
-        self.domains
-            .get(id.index())
-            .ok_or(ClockError::UnknownDomain(id))
+        // A `match`, not `ok_or`: `ClockError` owns strings in other
+        // variants, so an error built up front is dropped through an
+        // out-of-line call on every lookup that succeeds — and a scheduler
+        // round makes over a hundred of them on a board with a handful of
+        // runnables. (`ok_or_else` says the same thing and clippy rewrites it
+        // back to `ok_or`, the variant's payload being `Copy`.)
+        match self.domains.get(id.index()) {
+            Some(domain) => Ok(domain),
+            None => Err(ClockError::UnknownDomain(id)),
+        }
     }
 
     /// The number of domains in the forest.
@@ -1684,9 +1692,11 @@ impl ClockForest {
     // -- internals ----------------------------------------------------------
 
     fn osc(&self, osc: OscillatorId) -> ClockResult<&Oscillator> {
-        self.oscillators
-            .get(osc.index())
-            .ok_or(ClockError::UnknownOscillator(osc))
+        // A `match`, for the reason [`ClockForest::domain`] gives.
+        match self.oscillators.get(osc.index()) {
+            Some(oscillator) => Ok(oscillator),
+            None => Err(ClockError::UnknownOscillator(osc)),
+        }
     }
 
     fn check_domain(&self, id: DomainId) -> ClockResult<()> {
