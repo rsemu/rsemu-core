@@ -115,6 +115,9 @@ const MIN_BACKOFF: u32 = 16;
 /// The longest back-off, in steps.
 const MAX_BACKOFF: u32 = 1 << 16;
 
+/// A diagnostic tally: `(address, how many times)` pairs, in address order.
+pub type Counts = Vec<(u64, u64)>;
+
 /// A confirmed idle loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdleLoop {
@@ -695,7 +698,7 @@ impl<S: Clone + PartialEq> Tracker<S> {
     /// Diagnostics: the unsteady load addresses that disqualified candidates
     /// and the heads of candidates that failed, with their counts.
     #[must_use]
-    pub fn rejections(&self) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    pub fn rejections(&self) -> (Counts, Counts) {
         (
             self.why.iter().map(|(a, n)| (*a, *n)).collect(),
             self.heads.iter().map(|(a, n)| (*a, *n)).collect(),
@@ -951,10 +954,8 @@ mod tests {
         let m = mem();
         let mut t: Tracker<u32> = Tracker::new();
         t.set_enabled(true);
-        let mut r = 0;
         let mut hits = 0;
-        for _ in 0..10_000 {
-            r += 1;
+        for r in 1..=10_000 {
             if t.step(12, 10, 3, || r, &m) {
                 hits += 1;
             }

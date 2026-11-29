@@ -811,6 +811,7 @@ pub(crate) static TEST_SERIAL: crate::core::sync::Global<()> =
 /// Held by a test that asserts what a core's [`Exceptions`] counted: `exc` is
 /// on, and nothing else in the process can switch it off, until it drops.
 #[cfg(test)]
+#[allow(dead_code)] // the cores' tests are its callers; a build with no core has none
 pub(crate) struct CountingExceptions {
     _serial: crate::core::sync::GlobalGuard<'static, ()>,
 }
@@ -821,6 +822,7 @@ pub(crate) struct CountingExceptions {
 /// it makes no difference, because the counters are the core's and only the
 /// switch is shared.
 #[cfg(test)]
+#[allow(dead_code)] // as `CountingExceptions`
 pub(crate) fn counting_exceptions() -> CountingExceptions {
     let serial = TEST_SERIAL.lock();
     reset();

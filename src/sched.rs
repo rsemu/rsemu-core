@@ -6462,9 +6462,11 @@ mod tests {
     impl Runnable for Asker {
         fn run(&mut self, budget: Budget) -> Consumed {
             let cursor = self.cursor.lock().clone().expect("wired");
-            self.answers
-                .lock()
-                .push(cursor.next_device_event(self.total));
+            // Asked before `answers` is taken: the cursor takes a lock of its
+            // own, and a method call's receiver is evaluated — and here would
+            // be held — ahead of its arguments.
+            let at = cursor.next_device_event(self.total);
+            self.answers.lock().push(at);
             self.total += budget.ticks;
             Consumed::new(budget.ticks)
         }
@@ -6487,12 +6489,12 @@ mod tests {
             );
             let answers = Arc::new(Mutex::new(Vec::new()));
             let domains = if shared {
-                vec![
+                alloc::vec![
                     cpu,
                     sched.forest_mut().add_domain("cpu1", cpu, 1, 1).unwrap(),
                 ]
             } else {
-                vec![cpu]
+                alloc::vec![cpu]
             };
             let mut wiring = Vec::new();
             for domain in domains {
