@@ -3459,7 +3459,7 @@ fn a_quick_store_is_the_store_the_span_loop_makes() {
                                 attrs,
                             )
                         };
-                        let what = format!(
+                        let what = alloc::format!(
                             "write({addr:#x}, {width:?}, {value:#x}, {attrs:?}), pass {pass}"
                         );
                         assert_eq!(got, want, "{what}");
