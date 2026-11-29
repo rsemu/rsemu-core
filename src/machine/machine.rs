@@ -342,6 +342,12 @@ pub struct Machine {
     deferred: Deferred,
     /// See [`MachineParts::reset_request`].
     reset_request: Option<Arc<crate::core::device::MachineReset>>,
+    /// How many resets this machine has carried out because a device asked
+    /// ([`Machine::requested_resets`]), and the kind of the last one. An
+    /// embedder's bookkeeping, not machine state: in no snapshot, and not in
+    /// the state hash.
+    requested_resets: u64,
+    last_requested_reset: Option<ResetKind>,
     /// The record/replay seam, if one is attached (§4.5).
     ///
     /// `None` is the ordinary case and costs one `Option` test per scheduling
@@ -413,6 +419,8 @@ impl Machine {
             shape: parts.shape,
             deferred: parts.deferred,
             reset_request: parts.reset_request,
+            requested_resets: 0,
+            last_requested_reset: None,
             recorder: None,
             debug_halted: false,
             spin: None,
@@ -684,7 +692,38 @@ impl Machine {
     fn take_reset_request(&mut self) {
         if let Some(kind) = self.reset_request.as_ref().and_then(|r| r.take()) {
             self.reset(kind);
+            self.requested_resets += 1;
+            self.last_requested_reset = Some(kind);
         }
+    }
+
+    /// How many whole-machine resets a device has asked for and this machine
+    /// has carried out — an SoC's reset controller latching a cause, a
+    /// supervisor's watchdog, a power controller bringing the supply back
+    /// ([`MachineReset`](crate::core::device::MachineReset)).
+    ///
+    /// The request is taken at a quantum boundary *inside*
+    /// [`run_for`](Machine::run_for), so a caller whose one call spans many
+    /// rounds cannot see it happen: by the time the call returns the request
+    /// is gone and the core has already run its reset sequence. Read this
+    /// before and after instead. A board that has work of its own to do when
+    /// the chip resets — power-cycle a companion part, drop a pull-up — does
+    /// it when the count has moved, without owning the reset.
+    ///
+    /// Resets a caller performs itself through [`reset`](Machine::reset) are
+    /// not counted: the caller already knows about those.
+    #[must_use]
+    pub fn requested_resets(&self) -> u64 {
+        self.requested_resets
+    }
+
+    /// The kind of the last reset counted by
+    /// [`requested_resets`](Machine::requested_resets): `Warm` for a reset
+    /// cause, `Wake` for a return from a powered-down state. `None` until
+    /// there has been one.
+    #[must_use]
+    pub fn last_requested_reset(&self) -> Option<ResetKind> {
+        self.last_requested_reset
     }
 
     fn advance_to(&mut self, deadline: GlobalTime, stepping: Stepping) -> Result<()> {

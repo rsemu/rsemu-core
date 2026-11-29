@@ -743,4 +743,30 @@ fn run_for_honours_a_requested_board_reset() {
         None,
         "the run took the request and reset the board"
     );
+    // The run consumed the request, so the caller reads the count instead.
+    assert_eq!(machine.requested_resets(), 1);
+    assert_eq!(
+        machine.last_requested_reset(),
+        Some(crate::core::device::ResetKind::Warm)
+    );
+    // A wake outranks a warm request made in the same quantum, and it is one
+    // reset, not two.
+    request.request();
+    request.request_wake();
+    machine
+        .run_for(crate::core::clock::GlobalTime::from_nanos(5_000_000))
+        .expect("runs");
+    assert_eq!(machine.requested_resets(), 2);
+    assert_eq!(
+        machine.last_requested_reset(),
+        Some(crate::core::device::ResetKind::Wake)
+    );
+    // A reset the caller performs itself is not a requested one.
+    machine.reset(crate::core::device::ResetKind::Warm);
+    assert_eq!(machine.requested_resets(), 2);
+    // Nor does a run in which nothing asked.
+    machine
+        .run_for(crate::core::clock::GlobalTime::from_nanos(5_000_000))
+        .expect("runs");
+    assert_eq!(machine.requested_resets(), 2);
 }
