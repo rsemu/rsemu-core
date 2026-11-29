@@ -1185,10 +1185,6 @@ struct CursorInner {
     /// scheduler only while the runnable is not executing, and read only from
     /// the runnable's own execution, so the lock is never contended.
     stop_view: Mutex<Option<Arc<StopView>>>,
-    /// The lowest tick [`TickCursor::settle`] has told the runnable to stop
-    /// at during this `run` call, or `u64::MAX` for none. Derived state: it
-    /// exists only inside a `run` call and is in no snapshot.
-    stop: AtomicU64,
 }
 
 impl TickCursor {
@@ -1235,7 +1231,6 @@ impl TickCursor {
                 touched,
                 stops: AtomicBool::new(false),
                 stop_view: Mutex::new(None),
-                stop: AtomicU64::new(u64::MAX),
             }),
         }
     }
@@ -1460,7 +1455,12 @@ impl TickCursor {
     ///
     /// One relaxed load when no lazily-advanced device was accessed since the
     /// last call, which is every RAM access. Otherwise each device accessed
-    /// is asked for its next event, under its slot's leaf lock.
+    /// is asked for its next event, under its slot's leaf lock, and the
+    /// arithmetic is done only when that event is not the one last seen.
+    ///
+    /// This method also takes the view's own lock on that second path. A
+    /// core that asks after every access should take the view once per `run`
+    /// call instead ([`TickCursor::stops`]) and ask that.
     ///
     /// `now` is the runnable's own position, as it would publish it. The
     /// answer is never below it — an event already behind the runnable ends
@@ -1476,44 +1476,28 @@ impl TickCursor {
         if self.inner.touched.load(AtomicOrdering::Relaxed) == 0 {
             return None;
         }
-        self.settle_touched(now)
+        self.stops()?.settle(now)
     }
 
-    /// The slow half of [`TickCursor::settle`]: some device was accessed.
-    #[cold]
-    fn settle_touched(&self, now: u64) -> Option<u64> {
-        // Cleared before the devices are read: an access that lands after
-        // this is looked at by the next call.
-        let touched = self.inner.touched.swap(0, AtomicOrdering::Relaxed);
+    /// What [`TickCursor::settle`] answers from, for the `run` call under
+    /// way: a core takes it once at the top of the call and asks it after
+    /// each access, which saves the lock and the reference count
+    /// [`TickCursor::settle`] pays to find it every time.
+    ///
+    /// `None` exactly where `settle` answers `None` always: outside a
+    /// scheduled `run` call, for a runnable that did not call
+    /// [`TickCursor::stop_at_new_events`], and under
+    /// [`ThreadingMode::Parallel`]. It belongs to the one call it was taken
+    /// in; kept past it, it answers for a round that is over.
+    #[must_use]
+    pub fn stops(&self) -> Option<Stops> {
         // Cloned out, as everywhere: the view's lock is a leaf and so is
         // each slot's.
         let view = self.inner.stop_view.lock().clone()?;
-        let before = self.inner.stop.load(AtomicOrdering::Relaxed);
-        let mut stop = before;
-        for (slot, line) in view.slots.iter().zip(&view.lines) {
-            if touched & touch_bit(slot.id) == 0 {
-                continue;
-            }
-            let Some(line) = line else {
-                continue;
-            };
-            let Some(event) = slot.next_event_tick() else {
-                continue;
-            };
-            let Some(elapsed) = line.reach(event) else {
-                continue;
-            };
-            let at = view.base_cursor.saturating_add(elapsed).max(now);
-            if at < view.limit {
-                stop = stop.min(at);
-            }
-        }
-        if stop < before {
-            self.inner.stop.store(stop, AtomicOrdering::Relaxed);
-            Some(stop)
-        } else {
-            None
-        }
+        Some(Stops {
+            touched: Arc::clone(&self.inner.touched),
+            view,
+        })
     }
 
     /// Whether this runnable asked for [`TickCursor::settle`] to answer.
@@ -1525,15 +1509,14 @@ impl TickCursor {
     /// stop set.
     fn open_stops(&self, view: Option<Arc<StopView>>) {
         self.inner.touched.store(0, AtomicOrdering::Relaxed);
-        self.inner.stop.store(u64::MAX, AtomicOrdering::Relaxed);
         *self.inner.stop_view.lock() = view;
     }
 
     /// Drop the stop view, and return the tick the runnable was told to stop
     /// at during the call, if it was told one.
     fn close_stops(&self) -> Option<u64> {
-        *self.inner.stop_view.lock() = None;
-        match self.inner.stop.swap(u64::MAX, AtomicOrdering::Relaxed) {
+        let view = self.inner.stop_view.lock().take()?;
+        match view.stop.load(AtomicOrdering::Relaxed) {
             u64::MAX => None,
             at => Some(at),
         }
@@ -1851,6 +1834,107 @@ struct StopView {
     /// Per slot, its line; `None` where the forest cannot place the
     /// runnable in the slot's domain.
     lines: Vec<Option<ReadLine>>,
+    /// Per slot, the event tick last converted, or `u64::MAX` for none yet.
+    /// A device polled in a loop is touched thousands of times a round and
+    /// its next event moves in almost none of them; an event that has not
+    /// moved has already had its say.
+    seen: Vec<AtomicU64>,
+    /// The lowest tick the runnable has been told to stop at during this
+    /// `run` call, or `u64::MAX` for none.
+    stop: AtomicU64,
+}
+
+impl StopView {
+    /// Look at one touched slot: lower `stop` to where its next event falls
+    /// in the runnable's ticks, if that is inside the budget.
+    fn look(&self, index: usize, now: u64, stop: &mut u64) {
+        let (Some(slot), Some(Some(line)), Some(seen)) = (
+            self.slots.get(index),
+            self.lines.get(index),
+            self.seen.get(index),
+        ) else {
+            return;
+        };
+        let event = slot.next_event_tick().unwrap_or(u64::MAX);
+        if event == seen.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        seen.store(event, AtomicOrdering::Relaxed);
+        let Some(elapsed) = line.reach(event) else {
+            return;
+        };
+        let at = self.base_cursor.saturating_add(elapsed).max(now);
+        if at < self.limit {
+            *stop = (*stop).min(at);
+        }
+    }
+}
+
+/// One `run` call's answer to *did that access move where I have to stop?* —
+/// [`TickCursor::settle`] for a core that asks after every access, taken once
+/// per call with [`TickCursor::stops`].
+#[derive(Debug, Clone)]
+pub struct Stops {
+    /// The machine's touch mark, beside the view so that the common answer
+    /// is two loads away.
+    touched: Arc<AtomicU64>,
+    view: Arc<StopView>,
+}
+
+impl Stops {
+    /// As [`TickCursor::settle`]: the tick to stop at, in the runnable's own
+    /// ticks, if a device accessed since the last call now has an event
+    /// inside the budget that is earlier than any stop already given.
+    #[inline]
+    pub fn settle(&self, now: u64) -> Option<u64> {
+        if !self.touched() {
+            return None;
+        }
+        self.settle_touched(now)
+    }
+
+    /// Whether any lazily-advanced device has been accessed since the last
+    /// [`Stops::settle_touched`] — the whole of [`Stops::settle`]'s common
+    /// path, for a core that would rather not work out its position until it
+    /// knows the answer is wanted.
+    #[inline]
+    #[must_use]
+    pub fn touched(&self) -> bool {
+        self.touched.load(AtomicOrdering::Relaxed) != 0
+    }
+
+    /// The slow half of [`Stops::settle`]: some device was accessed. `now`
+    /// and the answer are as there.
+    #[cold]
+    pub fn settle_touched(&self, now: u64) -> Option<u64> {
+        // Cleared before the devices are read: an access that lands after
+        // this is looked at by the next call. A load and a store, as in
+        // `LazySlot::touch` and for its reason — only the deterministic
+        // round builds a view, and it runs one runnable at a time.
+        let mut touched = self.touched.load(AtomicOrdering::Relaxed);
+        self.touched.store(0, AtomicOrdering::Relaxed);
+        let view = &*self.view;
+        let before = view.stop.load(AtomicOrdering::Relaxed);
+        let mut stop = before;
+        while touched != 0 {
+            let bit = touched.trailing_zeros() as usize;
+            touched &= touched - 1;
+            if bit < 63 {
+                view.look(bit, now, &mut stop);
+            } else {
+                // The bit every device past the sixty-third shares.
+                for index in 63..view.slots.len() {
+                    view.look(index, now, &mut stop);
+                }
+            }
+        }
+        if stop < before {
+            view.stop.store(stop, AtomicOrdering::Relaxed);
+            Some(stop)
+        } else {
+            None
+        }
+    }
 }
 
 /// The bit a runnable has in a round's idle set, or none past the
@@ -5371,11 +5455,14 @@ impl Scheduler {
                 self.read_line(slot.domain, osc, here, mul, ratio, target)
             })
             .collect();
+        let seen = slots.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
         Some(Arc::new(StopView {
             base_cursor,
             limit: base_cursor.saturating_add(allowed),
             slots,
             lines,
+            seen,
+            stop: AtomicU64::new(u64::MAX),
         }))
     }
 
