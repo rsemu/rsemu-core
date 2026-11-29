@@ -148,7 +148,16 @@
 //! first of them is an actual access:
 //!
 //! * **The interpreter's fetch.** A read carrying [`AccessPurpose::FETCH`],
-//!   straight through `FlatLeaf::read`. It is the oracle.
+//!   answered from the leaf it lands on. It is the oracle. (Since the access
+//!   path was shortened the leaf is consulted in one of three places — its
+//!   precomputed quick set for a plain store, `FlatLeaf::read_value` for
+//!   everything else, or a copy of that quick set in a master's
+//!   [`AccessCache`] — and all three ask [`MemAttrs::read_perm`] of
+//!   permissions that come from the one `FlatLeaf::perms`, so this is still
+//!   one path for the purpose of this list.
+//!   `a_quick_load_is_the_load_the_span_loop_makes` and
+//!   `an_access_cache_is_the_space_to_its_master` hold them to each other,
+//!   refused fetches included.)
 //! * **The JIT's software TLB.** `jit::Tlb::fill` caches a page's resolution
 //!   and the slow path then never sees it again, so its fetch set is filled
 //!   only for a leaf that carries [`Perms::EXEC`]. (Nothing fills that set
@@ -260,6 +269,40 @@
 //! two sequential guards rather than one atomic step. That is a real
 //! limitation and it is deliberate — the alternative is a rank per space, which
 //! is no ladder at all.
+//!
+//! # What one access costs, and which master should not pay it
+//!
+//! `benches/space_access.rs` times this module alone, in the shapes the
+//! interpreters call it. An [`AddressSpace::read`] of plain memory is four
+//! things in a row, and on the host that benchmark was written on they cost:
+//!
+//! | | ns |
+//! | --- | --- |
+//! | the topology read guard, taken and dropped | 7.7 |
+//! | finding the entry ([`FlatView::find`]'s bucket index) | under 1 |
+//! | deciding there is nothing to decide (the leaf's quick set) | about 1 |
+//! | the store's own bounds check and byte loads | about 2 |
+//!
+//! The guard is two thirds of it and is not negotiable for a *shared* path:
+//! it is what a retopology excludes accesses with (see "Why a guard", above),
+//! it is a locked instruction pair on one word whatever is done between them,
+//! and a last-hit cache kept in the space to avoid it would be one word
+//! written by every master at once. So the rest of the path was shortened
+//! until the guard was what remained — 14 ns a fetch to 11.7 — and the
+//! guard is avoided where it legally can be, which is in state a master owns:
+//!
+//! * [`AccessCache`] — the space's plain stores, as of one generation, held by
+//!   one master. `cache.read(space, ..)` and `cache.write(space, ..)` are
+//!   [`AddressSpace::read`] and [`AddressSpace::write`], result for result and
+//!   effect for effect, at 3.9 ns a fetch and 5.6 a store; anything that is
+//!   not a plain store is handed to the space unchanged. **A CPU core should
+//!   hold one.** `cache`'s module docs have the argument for why it is the
+//!   same access and what "current" means for it.
+//! * [`ReadCache`] — the older, page-granular, read-only form, for a holder
+//!   that wants a [`DirectSpan`] to index. Its docs say where it stops
+//!   paying.
+//! * [`SpaceView`] — one guard held across a burst (a DMA transfer, a dump):
+//!   4.1 ns a fetch with the guard amortised away.
 //!
 //! # Where this module's time actually goes
 //!

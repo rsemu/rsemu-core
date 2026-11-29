@@ -202,8 +202,9 @@ impl QuickMap {
 ///
 /// [`AccessCache::read`] is [`AddressSpace::read`] and [`AccessCache::write`]
 /// is [`AddressSpace::write`] — the same result and the same effects, as the
-/// [module docs](self) argue — for a master that issues many of them: a CPU
-/// core's fetches, loads and stores. What a hit skips is the topology guard.
+/// header of `core/space/cache.rs` argues — for a master that issues many of
+/// them: a CPU core's fetches, loads and stores. What a hit skips is the
+/// topology guard.
 /// What a miss costs is the generation compare and one failed lookup before
 /// the space is asked exactly as it would have been.
 ///
