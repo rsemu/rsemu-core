@@ -65,22 +65,54 @@
 //! down a register, a CRC — cost a recorded iteration now and then and
 //! nothing more.
 //!
-//! # Across a restart
+//! # Once confirmed: back at the head
 //!
-//! The owner restarts the tracker whenever the world outside the processor
-//! may have moved — every scheduler budget, every slice of a hand-stepped
-//! core. A confirmation is not thrown away there: it is **resumed**. The
-//! tracker kept, with it, the value of every location the confirmed
-//! iteration read before writing it. When the processor next reaches the
-//! head — having stored only to RAM and plain registers on the way, taken
-//! nothing but system calls, within an iteration's length — and its
-//! snapshot, every such location's value (and steadiness), and every written
-//! location's old value are what they were, the next iteration *is* the
-//! confirmed one: the same inputs into the same code. So it is confirmed
-//! again without being recorded again.
+//! A confirmation is recorded once and then **kept**. The tracker holds,
+//! with it, the value of every location the confirmed iteration read before
+//! writing it, and what every location it wrote held. Whenever the processor
+//! next reaches the head — having stored only to RAM and plain registers
+//! outside the loop's own code on the way, taken nothing but system calls,
+//! within an iteration's length — and its snapshot, every such location's
+//! value (and steadiness), and every written location's old value are what
+//! they were, the next iteration *is* the confirmed one: the same inputs
+//! into the same code. So it is confirmed again without being recorded
+//! again. The argument is about the state at the head and nothing else, so
+//! it does not matter how the processor came there:
 //!
-//! The recording is per-step bookkeeping only while a candidate is being
-//! recorded or resumed; otherwise a step pays one branch.
+//! * **stepping on from the head.** A skip stops short of its bound and the
+//!   iterations up to the bound are run; an owner with no room to skip runs
+//!   them all. Each ends at the head, and is checked there.
+//! * **across a restart.** The owner restarts the tracker whenever the world
+//!   outside the processor may have moved — every scheduler budget, every
+//!   slice of a hand-stepped core. The confirmation is not thrown away
+//!   there; the processor finishes the iteration the budget cut and the
+//!   head decides.
+//!
+//! A head that finds something changed records the next iteration afresh,
+//! from there. An exception on the way, or a store with an effect of its
+//! own, drops the confirmation, and the loop is found again as a candidate.
+//!
+//! # What it costs when it buys nothing
+//!
+//! Recording is the expensive part — a hook on every load, every store and
+//! every step, about the price of the instruction again — so the tracker is
+//! built not to do it where it cannot pay:
+//!
+//! * the way back to a kept head costs the store hook and a counter, and the
+//!   head a check of what the iteration read and wrote, RAM by the run;
+//! * a candidate a restart cuts short is a failed candidate, and backs off
+//!   like one. A loop longer than its owner's budgets is never recorded
+//!   whole, and trying again at each budget would record everything the
+//!   processor runs. A restart does not end a back-off either: real work is
+//!   real work on both sides of a budget;
+//! * a confirmation found at its head again and again with no skip made of
+//!   it — the owner's budgets hold fewer than two iterations, or an event is
+//!   always about to fire — is **shelved**: dropped, and not looked for
+//!   until a wait has passed that doubles each time and starts over at the
+//!   first skip.
+//!
+//! Otherwise a step pays one branch and a countdown. None of this touches
+//! what a skip is allowed to do, only how often the tracker looks.
 //!
 //! # Determinism
 //!
@@ -114,6 +146,14 @@ const MIN_BACKOFF: u32 = 16;
 
 /// The longest back-off, in steps.
 const MAX_BACKOFF: u32 = 1 << 16;
+
+/// How many times in a row a confirmation may be found again at its head
+/// with no skip made of it before it is shelved: the owner has no room to
+/// skip (its budgets are shorter than two iterations, an event is always
+/// about to fire), and keeping the confirmation costs a check an iteration.
+/// A loop being skipped is found unused once or twice between skips — the
+/// last iteration before a bound always runs.
+const UNUSED: u32 = 8;
 
 /// A diagnostic tally: `(address, how many times)` pairs, in address order.
 pub type Counts = Vec<(u64, u64)>;
@@ -184,6 +224,18 @@ pub trait Memory {
     fn steady(&self, addr: u64, width: u8) -> bool;
     /// What a store of `width` bytes at `addr` would hit now.
     fn kind(&self, addr: u64, width: u8) -> StoreKind;
+    /// Whether the bytes from `addr` up are plain RAM ([`StoreKind::Ram`])
+    /// holding `bytes`, in address order: what [`kind`](Memory::kind) and
+    /// [`value`](Memory::value) say byte by byte. An implementation may
+    /// answer for the run at once, and may then answer `false` for a run it
+    /// would have to take apart (one crossing from one mapping into the
+    /// next) though every byte of it would pass alone — never `true` for
+    /// one that would not.
+    fn ram_holds(&self, addr: u64, bytes: &[u8]) -> bool {
+        bytes.iter().zip(addr..).all(|(b, at)| {
+            self.kind(at, 1) == StoreKind::Ram && self.value(at, 1) == Some(u64::from(*b))
+        })
+    }
 }
 
 /// Why a candidate idle loop was not confirmed (diagnostics).
@@ -199,6 +251,12 @@ pub enum Failure {
     Long,
     /// The registers at the head differed after the iteration.
     Moved,
+    /// The owner restarted the tracker ([`Tracker::restart`]) before the
+    /// iteration came back to its head: the budget is shorter than the loop.
+    Cut,
+    /// Not a failed candidate but a confirmed loop shelved: found at its
+    /// head again and again with no skip made of it.
+    Unused,
 }
 
 /// Diagnostics: how many skips covered loops of each kind — what the
@@ -213,9 +271,40 @@ pub struct Kinds {
     pub register: u64,
     /// Made a system call ([`Tracker::call`]).
     pub call: u64,
-    /// Skips whose confirmation was resumed across a restart rather than
-    /// recorded again.
+    /// Skips whose confirmation was found again at its head — once round
+    /// from it, or across a restart — rather than recorded.
     pub resumed: u64,
+}
+
+/// Diagnostics: the work a tracker has done — what idle skipping costs the
+/// host, as against what [`Tracker::stats`] says it saved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Work {
+    /// [`Tracker::restart`] calls.
+    pub restarts: u64,
+    /// Iterations begun being recorded (a candidate, a retry, or the
+    /// iteration stepped past a confirmed head).
+    pub begun: u64,
+    /// Steps taken while recording: each pays the load and store hooks.
+    pub recorded: u64,
+    /// Steps taken on the way back to a kept head: each pays the store
+    /// hook.
+    pub resuming: u64,
+    /// Iterations confirmed by recording them.
+    pub confirmed: u64,
+    /// Confirmations found again at the head — once round from it, or
+    /// across a restart — and not recorded.
+    pub resumed: u64,
+    /// Arrivals at a kept head that found its inputs changed.
+    pub missed: u64,
+    /// Kept confirmations dropped on the way back to the head (an
+    /// interrupt, a store with an effect, too many steps).
+    pub dropped: u64,
+    /// Candidates abandoned.
+    pub failed: u64,
+    /// Confirmations shelved because no skip was made of them
+    /// ([`Failure::Unused`]).
+    pub shelved: u64,
 }
 
 const KIND_RAM: u8 = 1;
@@ -230,20 +319,34 @@ enum Phase {
     Recording,
     /// The last iteration was a fixed point and the processor is at its head.
     Confirmed,
-    /// After a restart, on the way back to the head of the kept confirmation
-    /// (`Tracker::kept`), `resume` steps so far.
+    /// On the way back to the head of the kept confirmation
+    /// (`Tracker::kept`) — from the head itself, or from wherever a restart
+    /// found the processor — `resume` steps so far.
     Resuming,
 }
 
-/// One iteration's record.
+/// The longest run of RAM bytes a kept confirmation checks in one question
+/// ([`Memory::ram_holds`]).
+const RUN: usize = 64;
+
+/// A confirmed iteration, kept to be found again at its head: what it is,
+/// and what must hold there for the next iteration to be the same one —
+/// packed, because that is asked every time the processor comes round.
 #[derive(Debug, Clone)]
 struct Record<S> {
     head: u64,
     snap: S,
     steps: Vec<u64>,
     loads: Vec<u64>,
+    /// What it read, each distinct load once; the value of one that is not
+    /// an input (the iteration wrote it first) is not kept.
     seen: Vec<Seen>,
-    writes: Vec<Restore>,
+    /// The device registers it wrote, and what they held.
+    registers: Vec<Restore>,
+    /// The RAM it wrote, as runs of adjacent bytes: an address and a range
+    /// of `bytes`, what the run held.
+    ram: Vec<(u64, core::ops::Range<usize>)>,
+    bytes: Vec<u8>,
     flags: u8,
     /// The addresses its instructions were fetched from, `[lo, hi)`.
     code: (u64, u64),
@@ -271,12 +374,18 @@ pub struct Tracker<S> {
     flags: u8,
     /// The lowest and highest PC the iteration has stepped from.
     code: (u64, u64),
-    /// The last confirmation, kept across a restart to be resumed.
+    /// The last confirmation, kept to be found again at its head.
     kept: Option<Record<S>>,
-    /// Steps taken while resuming.
+    /// Steps taken on the way back to the kept head.
     resume: usize,
     /// The confirmation the processor sits at was resumed (diagnostics).
     resumed: bool,
+    /// How many times running the kept confirmation has been found again at
+    /// its head since the last skip.
+    unused: u32,
+    /// The wait after the next shelving; it doubles up to [`MAX_BACKOFF`]
+    /// each time and drops back on a skip.
+    lull: u32,
     /// How many iterations of the candidate came back clean but not to the
     /// state they started from.
     retried: u32,
@@ -288,6 +397,7 @@ pub struct Tracker<S> {
     skips: u64,
     skipped: u64,
     kinds: Kinds,
+    work: Work,
     last: Option<(u64, u64, u64, Vec<u64>)>,
     /// Diagnostics: how often each unsteady load address disqualified a
     /// candidate, and each candidate head failed for anything else.
@@ -317,12 +427,15 @@ impl<S> Default for Tracker<S> {
             kept: None,
             resume: 0,
             resumed: false,
+            unused: 0,
+            lull: MIN_BACKOFF,
             retried: 0,
             clean: true,
             unsteady: None,
             skips: 0,
             skipped: 0,
             kinds: Kinds::default(),
+            work: Work::default(),
             last: None,
             why: alloc::collections::BTreeMap::new(),
             heads: alloc::collections::BTreeMap::new(),
@@ -342,8 +455,7 @@ impl<S: Clone + PartialEq> Tracker<S> {
     /// Turn tracking on or off. Off, every hook is one branch.
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
-        self.kept = None;
-        self.restart();
+        self.reset();
     }
 
     /// Whether tracking is on.
@@ -356,16 +468,45 @@ impl<S: Clone + PartialEq> Tracker<S> {
     /// The world outside the processor may have moved (a scheduler round
     /// began, the processor was reset or restored): forget any candidate,
     /// and resume the last confirmation, if there is one, at its head.
+    ///
+    /// A candidate cut short here is a failed one, and backs off like any
+    /// other: a loop longer than its owner's budgets can never be recorded
+    /// whole, and trying at every budget would record — at a load, a store
+    /// and a step hook an instruction — everything the processor runs. Nor
+    /// does a restart end a back-off under way, for the same reason: real
+    /// work is real work on both sides of a budget.
     pub fn restart(&mut self) {
-        self.clear();
-        self.wait = 0;
+        self.work.restarts += 1;
+        match self.phase {
+            Phase::Recording => {
+                self.disqualify(Failure::Cut);
+                self.fail();
+            }
+            // At the head: the way back to it starts here.
+            Phase::Confirmed if self.kept.is_some() => {
+                self.phase = Phase::Resuming;
+                self.resume = 0;
+            }
+            // On the way back already, and `resume` goes on counting: the
+            // way is an iteration long however many budgets it is cut into,
+            // and a processor that has left the loop for good must not be
+            // watched for ever because each budget is short.
+            Phase::Resuming if self.kept.is_some() => {}
+            _ => self.phase = Phase::Watching,
+        }
         self.snap = None;
-        self.resume = 0;
-        self.phase = if self.kept.is_some() {
-            Phase::Resuming
-        } else {
-            Phase::Watching
-        };
+    }
+
+    /// [`restart`](Tracker::restart), and forget everything learnt: the
+    /// kept confirmation and the back-off. For a processor that is somewhere
+    /// else entirely — reset, restored from a snapshot.
+    pub fn reset(&mut self) {
+        self.kept = None;
+        self.restart();
+        self.wait = 0;
+        self.backoff = MIN_BACKOFF;
+        self.unused = 0;
+        self.lull = MIN_BACKOFF;
     }
 
     /// Locations for which `changed` answers `true` were changed from outside
@@ -391,16 +532,16 @@ impl<S: Clone + PartialEq> Tracker<S> {
         }
     }
 
-    /// Whether an iteration is being recorded — or is about to be, the
-    /// processor stepping on from a confirmed head — so the load hooks have
-    /// work to do.
+    /// Whether an iteration is being recorded, so the load hooks have work
+    /// to do.
     #[inline]
     #[must_use]
     pub fn recording(&self) -> bool {
-        matches!(self.phase, Phase::Recording | Phase::Confirmed)
+        self.phase == Phase::Recording
     }
 
-    /// Whether the store hook has work to do: recording, or resuming.
+    /// Whether the store hook has work to do: recording, or on the way back
+    /// to a kept head (from a restart, or from the head itself).
     #[inline]
     #[must_use]
     pub fn watching_stores(&self) -> bool {
@@ -411,15 +552,19 @@ impl<S: Clone + PartialEq> Tracker<S> {
     }
 
     /// A hook fired at a confirmed head: the processor is stepping on past a
-    /// confirmation nobody used, and this step is the first of the next
-    /// iteration, which is recorded from here — its loads and stores with
-    /// the rest.
+    /// confirmation — nobody used it, or the skip it allowed is done — into
+    /// the next iteration. That iteration is not recorded again: the
+    /// confirmation is kept, and checked when the processor is back at the
+    /// head ([`resume_at`](Tracker::resume_at)), exactly as after a restart.
     #[inline]
     fn wake(&mut self) {
         if self.phase == Phase::Confirmed {
-            self.phase = Phase::Recording;
-            self.resumed = false;
-            self.clear();
+            self.phase = if self.kept.is_some() {
+                Phase::Resuming
+            } else {
+                Phase::Watching
+            };
+            self.resume = 0;
         }
     }
 
@@ -568,8 +713,8 @@ impl<S: Clone + PartialEq> Tracker<S> {
             Phase::Resuming => self.drop_kept(),
             Phase::Recording => self.disqualify(Failure::Taint),
             Phase::Confirmed => {
-                self.disqualify(Failure::Taint);
-                self.phase = Phase::Watching;
+                self.phase = Phase::Resuming;
+                self.drop_kept();
             }
         }
     }
@@ -590,6 +735,9 @@ impl<S: Clone + PartialEq> Tracker<S> {
         if !self.enabled {
             return false;
         }
+        // From a confirmed head, with no hook fired: the first step of the
+        // next iteration, on its way back to the head.
+        self.wake();
         match self.phase {
             Phase::Watching => {
                 if self.wait > 0 {
@@ -605,6 +753,7 @@ impl<S: Clone + PartialEq> Tracker<S> {
             }
             Phase::Resuming => {
                 self.resume += 1;
+                self.work.resuming += 1;
                 let Some(head) = self.kept.as_ref().map(|k| k.head) else {
                     self.phase = Phase::Watching;
                     return false;
@@ -618,11 +767,10 @@ impl<S: Clone + PartialEq> Tracker<S> {
                 }
                 false
             }
-            Phase::Confirmed | Phase::Recording => {
-                // From a confirmed head, with no hook fired: the processor
-                // stepped on past a confirmation nobody used, and the next
-                // iteration is recorded from here (`wake`).
-                self.wake();
+            // `wake` left this one behind.
+            Phase::Confirmed => false,
+            Phase::Recording => {
+                self.work.recorded += 1;
                 self.steps.push(charged);
                 // No instruction here is 16 bytes long; the range is only
                 // compared with stores, so a bound past its end is safe.
@@ -660,6 +808,8 @@ impl<S: Clone + PartialEq> Tracker<S> {
 
     /// Record a skip of `cycles` (diagnostics only).
     pub fn note_skip(&mut self, cycles: u64) {
+        self.unused = 0;
+        self.lull = MIN_BACKOFF;
         self.skips += 1;
         self.skipped += cycles;
         let k = &mut self.kinds;
@@ -687,6 +837,12 @@ impl<S: Clone + PartialEq> Tracker<S> {
     #[must_use]
     pub fn kinds(&self) -> Kinds {
         self.kinds
+    }
+
+    /// Diagnostics: the work done so far.
+    #[must_use]
+    pub fn work(&self) -> Work {
+        self.work
     }
 
     /// Diagnostics: how often each candidate head failed, by cause.
@@ -739,6 +895,7 @@ impl<S: Clone + PartialEq> Tracker<S> {
     }
 
     fn begin(&mut self, head: u64, snap: S) {
+        self.work.begun += 1;
         self.phase = Phase::Recording;
         self.head = head;
         self.snap = Some(snap);
@@ -772,6 +929,7 @@ impl<S: Clone + PartialEq> Tracker<S> {
     }
 
     fn drop_kept(&mut self) {
+        self.work.dropped += u64::from(self.kept.is_some());
         self.kept = None;
         if self.phase == Phase::Resuming {
             self.phase = Phase::Watching;
@@ -799,19 +957,12 @@ impl<S: Clone + PartialEq> Tracker<S> {
             None
         };
         if regs && memory.is_none() && self.steps.iter().sum::<u64>() > 0 {
+            self.work.confirmed += 1;
             self.phase = Phase::Confirmed;
+            self.unused = 0;
             self.backoff = MIN_BACKOFF;
             self.retried = 0;
-            self.kept = Some(Record {
-                head: self.head,
-                snap: now,
-                steps: self.steps.clone(),
-                loads: self.loads.clone(),
-                seen: self.seen.clone(),
-                writes: self.writes.clone(),
-                flags: self.flags,
-                code: self.code,
-            });
+            self.kept = Some(self.keep(now, mem));
             return true;
         }
         // Clean, but the registers moved (an induction variable, a counter)
@@ -829,9 +980,62 @@ impl<S: Clone + PartialEq> Tracker<S> {
         false
     }
 
-    /// Back at the kept head after a restart, in state `now`: if the next
-    /// iteration's every input is what the kept one's was, it is the kept
-    /// one — confirmed. Else record it afresh from here.
+    /// The iteration just confirmed, in state `now` at its head, as a
+    /// [`Record`]. Every written location holds its old value (`close`
+    /// checked), so `mem` can be asked whether it will answer for a run of
+    /// RAM whole; one it will not answer for is kept byte by byte.
+    fn keep(&self, now: S, mem: &dyn Memory) -> Record<S> {
+        let mut seen: Vec<Seen> = self
+            .seen
+            .iter()
+            .map(|s| Seen {
+                value: if s.input { s.value } else { 0 },
+                ..*s
+            })
+            .collect();
+        seen.sort_unstable_by_key(|s| (s.addr, s.width, s.input, s.value));
+        seen.dedup();
+        let registers = self.writes.iter().filter(|w| w.register).copied().collect();
+        let mut olds: Vec<(u64, u8)> = self
+            .writes
+            .iter()
+            .filter(|w| !w.register)
+            .map(|w| (w.addr, w.old as u8))
+            .collect();
+        olds.sort_unstable();
+        let bytes: Vec<u8> = olds.iter().map(|o| o.1).collect();
+        let mut ram = Vec::new();
+        let mut at = 0;
+        while at < olds.len() {
+            let mut end = at + 1;
+            while end < olds.len() && end - at < RUN && olds[end].0 == olds[end - 1].0 + 1 {
+                end += 1;
+            }
+            if mem.ram_holds(olds[at].0, &bytes[at..end]) {
+                ram.push((olds[at].0, at..end));
+            } else {
+                ram.extend((at..end).map(|k| (olds[k].0, k..k + 1)));
+            }
+            at = end;
+        }
+        Record {
+            head: self.head,
+            snap: now,
+            steps: self.steps.clone(),
+            loads: self.loads.clone(),
+            seen,
+            registers,
+            ram,
+            bytes,
+            flags: self.flags,
+            code: self.code,
+        }
+    }
+
+    /// Back at the kept head — after a restart, or once round from the head
+    /// itself — in state `now`: if the next iteration's every input is what
+    /// the kept one's was, it is the kept one — confirmed. Else record it
+    /// afresh from here.
     fn resume_at(&mut self, now: S, mem: &dyn Memory) -> bool {
         let Some(k) = self.kept.take() else {
             self.phase = Phase::Watching;
@@ -842,23 +1046,39 @@ impl<S: Clone + PartialEq> Tracker<S> {
                 mem.steady(s.addr, s.width)
                     && (!s.input || mem.value(s.addr, s.width) == Some(s.value))
             })
-            && k.writes.iter().all(|w| {
-                let want = if w.register {
-                    StoreKind::Register
-                } else {
-                    StoreKind::Ram
-                };
-                mem.kind(w.addr, w.width) == want
+            && k.registers.iter().all(|w| {
+                mem.kind(w.addr, w.width) == StoreKind::Register
+                    && mem.value(w.addr, w.width) == Some(w.old)
             })
-            && Self::moved(&k.writes, mem).is_none();
+            && k.ram
+                .iter()
+                .all(|(addr, run)| mem.ram_holds(*addr, &k.bytes[run.clone()]));
+        if same && self.unused >= UNUSED {
+            // Still the confirmed loop, and still nobody skipping it: stop
+            // checking for a while. A candidate found after the wait is
+            // recorded and confirmed like any other.
+            self.work.shelved += 1;
+            self.unused = 0;
+            self.head = k.head;
+            self.cause = Some(Failure::Unused);
+            self.note_failure();
+            self.phase = Phase::Watching;
+            self.wait = self.lull;
+            self.lull = (self.lull * 2).min(MAX_BACKOFF);
+            return false;
+        }
         if same {
+            self.unused += 1;
+            self.work.resumed += 1;
             self.phase = Phase::Confirmed;
             self.head = k.head;
             self.snap = Some(now);
             self.steps.clone_from(&k.steps);
             self.loads.clone_from(&k.loads);
-            self.seen.clone_from(&k.seen);
-            self.writes.clone_from(&k.writes);
+            // What the iteration read and wrote is the record's from here
+            // on; the tracker's own lists are for one being recorded.
+            self.seen.clear();
+            self.writes.clear();
             self.flags = k.flags;
             self.code = k.code;
             self.clean = true;
@@ -867,12 +1087,14 @@ impl<S: Clone + PartialEq> Tracker<S> {
             self.kept = Some(k);
             return true;
         }
+        self.work.missed += 1;
         self.retried = 0;
         self.begin(k.head, now);
         false
     }
 
-    fn fail(&mut self) {
+    /// Tally `cause` against the head (diagnostics).
+    fn note_failure(&mut self) {
         if self.heads.len() < 1024 || self.heads.contains_key(&self.head) {
             *self.heads.entry(self.head).or_default() += 1;
         }
@@ -881,6 +1103,11 @@ impl<S: Clone + PartialEq> Tracker<S> {
         {
             *self.causes.entry((self.head, why)).or_default() += 1;
         }
+    }
+
+    fn fail(&mut self) {
+        self.work.failed += 1;
+        self.note_failure();
         self.phase = Phase::Watching;
         self.wait = self.backoff;
         self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
@@ -1115,5 +1342,202 @@ mod tests {
         t.invalidate(|a| a == 0x2000);
         t.step(10, 12, 1, || 0, &m);
         assert!(!t.step(12, 10, 1, || 0, &m));
+    }
+
+    #[test]
+    fn stepping_on_from_a_confirmed_head_is_checked_there_not_recorded_again() {
+        let m = mem();
+        let mut t = confirmed(&m);
+        let recorded = t.work();
+        // A thousand times round, the owner skipping from the head each
+        // time and the processor running the iteration after the skip.
+        for _ in 0..1000 {
+            t.note_skip(2);
+            assert!(!t.recording());
+            assert!(!t.step(10, 12, 1, || 0, &m));
+            assert!(t.step(12, 10, 1, || 0, &m));
+            assert!(t.confirmed().is_some());
+        }
+        let w = t.work();
+        assert_eq!(
+            (w.begun, w.recorded, w.confirmed),
+            (recorded.begun, recorded.recorded, recorded.confirmed)
+        );
+        assert_eq!(w.resumed, 1000);
+        // A restart in the middle changes nothing either.
+        t.step(10, 12, 1, || 0, &m);
+        t.restart();
+        assert!(t.step(12, 10, 1, || 0, &m));
+        assert_eq!(t.work().recorded, recorded.recorded);
+
+        // What it read moves while it spins: the head sees it, and the next
+        // iteration is recorded like any candidate's.
+        let moved = Mem {
+            over: alloc::vec![(0x2000, 9)],
+            steady: true,
+        };
+        t.step(10, 12, 1, || 0, &moved);
+        assert!(!t.step(12, 10, 1, || 0, &moved));
+        assert!(t.recording());
+        assert_eq!(t.work().missed, 1);
+        // ... and confirmed afresh if it is a fixed point on the new value.
+        t.load(0x2000, true);
+        t.loaded(0x2000, 4, &moved);
+        t.step(10, 12, 1, || 0, &moved);
+        assert!(t.step(12, 10, 1, || 0, &moved));
+        assert_eq!(t.work().confirmed, recorded.confirmed + 1);
+
+        // An exception at the head, or on the way round, drops it: the
+        // processor is back at the head and nothing is confirmed.
+        for at_head in [true, false] {
+            let mut t = confirmed(&m);
+            if !at_head {
+                t.step(10, 12, 1, || 0, &m);
+            }
+            t.taint();
+            assert!(t.confirmed().is_none());
+            t.step(12, 10, 1, || 0, &m);
+            assert!(t.confirmed().is_none());
+            assert_eq!(t.work().resumed, 0);
+        }
+        // So does a store with an effect of its own.
+        let mut t = confirmed(&m);
+        t.store(0x4000_0000, 4, StoreKind::Other, &m);
+        t.step(10, 12, 1, || 0, &m);
+        assert!(!t.step(12, 10, 1, || 0, &m));
+        assert_eq!(t.work().resumed, 0);
+    }
+
+    #[test]
+    fn a_confirmation_nobody_skips_from_is_shelved_for_longer_each_time() {
+        let m = mem();
+        let mut t = confirmed(&m);
+        // Round and round with no skip: found at its head `UNUSED` times,
+        // then not looked for until a wait has passed — and then recorded
+        // and confirmed like a new candidate, and shelved again for twice
+        // as long.
+        let mut confirmed_at = alloc::vec::Vec::new();
+        for k in 0..2_000u32 {
+            t.load(0x2000, true);
+            t.loaded(0x2000, 4, &m);
+            t.step(10, 12, 1, || 0, &m);
+            if t.step(12, 10, 1, || 0, &m) {
+                confirmed_at.push(k);
+            }
+        }
+        let w = t.work();
+        let unused = u64::from(UNUSED);
+        assert!(w.shelved >= 4, "{w:?}");
+        assert!(
+            (unused * w.shelved..=unused * (w.shelved + 1)).contains(&w.resumed),
+            "{w:?}"
+        );
+        assert!(w.resumed + w.confirmed < 100, "{w:?}");
+        assert_eq!(confirmed_at.len() as u64, w.resumed + w.confirmed - 1);
+        assert!(t.failures().iter().any(|f| f.1 == Failure::Unused));
+        // The gaps between one shelving and the next confirmation grow.
+        let gaps: alloc::vec::Vec<u32> = confirmed_at
+            .windows(2)
+            .map(|p| p[1] - p[0])
+            .filter(|g| *g > 1)
+            .collect();
+        assert!(gaps.windows(2).all(|g| g[1] > g[0]), "{gaps:?}");
+
+        // A skip is a use: the count and the wait start over.
+        let mut t = confirmed(&m);
+        for _ in 0..100 {
+            for _ in 0..UNUSED {
+                t.step(10, 12, 1, || 0, &m);
+                assert!(t.step(12, 10, 1, || 0, &m));
+            }
+            t.note_skip(2);
+        }
+        assert_eq!(t.work().shelved, 0);
+    }
+
+    #[test]
+    fn a_kept_confirmation_checks_ram_by_the_run_and_by_the_byte_alike() {
+        // A memory that answers for runs itself, and gives up on any run
+        // crossing 0x2000_0008 — as an address space does at the edge of a
+        // mapping.
+        struct Split(Mem, bool);
+        impl Memory for Split {
+            fn value(&self, addr: u64, width: u8) -> Option<u64> {
+                self.0.value(addr, width)
+            }
+            fn steady(&self, addr: u64, width: u8) -> bool {
+                self.0.steady(addr, width)
+            }
+            fn kind(&self, addr: u64, width: u8) -> StoreKind {
+                self.0.kind(addr, width)
+            }
+            fn ram_holds(&self, addr: u64, bytes: &[u8]) -> bool {
+                let edge = 0x2000_0008;
+                !(self.1 && addr < edge && edge < addr + bytes.len() as u64)
+                    && self.0.ram_holds(addr, bytes)
+            }
+        }
+        for split in [false, true] {
+            // Twelve bytes of RAM written and put back, across the edge and
+            // out of order, then a hole and one more byte.
+            let run = |over: alloc::vec::Vec<(u64, u64)>| {
+                let was = Split(mem(), split);
+                let now = Split(Mem { over, steady: true }, split);
+                let mut t: Tracker<u32> = Tracker::new();
+                t.set_enabled(true);
+                t.step(12, 10, 1, || 0, &was);
+                t.store(0x2000_0008, 4, StoreKind::Ram, &was);
+                t.store(0x2000_0000, 8, StoreKind::Ram, &was);
+                t.store(0x2000_0010, 1, StoreKind::Ram, &was);
+                t.step(10, 12, 1, || 0, &was);
+                assert!(t.step(12, 10, 1, || 0, &was));
+                // Once round, and what does the head find?
+                t.step(10, 12, 1, || 0, &now);
+                t.step(12, 10, 1, || 0, &now)
+            };
+            assert!(run(alloc::vec::Vec::new()), "split {split}");
+            for at in [
+                0x2000_0000,
+                0x2000_0007,
+                0x2000_0008,
+                0x2000_000b,
+                0x2000_0010,
+            ] {
+                assert!(!run(alloc::vec![(at, 0x55)]), "split {split}, {at:#x}");
+            }
+            // Bytes it never wrote are none of its business.
+            assert!(run(alloc::vec![(0x2000_000c, 0x55)]), "split {split}");
+        }
+    }
+
+    #[test]
+    fn a_loop_longer_than_its_budgets_is_not_recorded_at_every_one() {
+        // 10 -> 12 -> 14 -> 16 -> 10, restarted every three steps: no
+        // recording ever sees the whole iteration.
+        let m = mem();
+        let mut t: Tracker<u32> = Tracker::new();
+        t.set_enabled(true);
+        let mut pc = 10u64;
+        let rounds = 100_000u64;
+        for _ in 0..rounds {
+            t.restart();
+            for _ in 0..3 {
+                let next = if pc == 16 { 10 } else { pc + 2 };
+                assert!(!t.step(pc, next, 1, || 0, &m));
+                pc = next;
+            }
+        }
+        let w = t.work();
+        assert_eq!(w.confirmed, 0);
+        // Each cut candidate doubled the wait, up to MAX_BACKOFF steps.
+        let steps = 3 * rounds;
+        let most = u64::from(MAX_BACKOFF.ilog2()) + steps / u64::from(MAX_BACKOFF) + 2;
+        assert!(w.failed <= most, "{w:?}");
+        assert!(w.recorded <= 3 * most, "{w:?}");
+        assert!(
+            t.failures().iter().any(|f| f.1 == Failure::Cut),
+            "{:?}",
+            t.failures()
+        );
     }
 }

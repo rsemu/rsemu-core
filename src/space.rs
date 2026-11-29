@@ -464,6 +464,10 @@ impl crate::core::idle::Memory for AddressSpace {
             self.store_kind(addr, w)
         })
     }
+
+    fn ram_holds(&self, addr: u64, bytes: &[u8]) -> bool {
+        self.try_view().is_some_and(|v| v.ram_holds(addr, bytes))
+    }
 }
 
 #[cfg(test)]
@@ -1359,6 +1363,32 @@ impl SpaceView<'_> {
         };
         e.read_value(rel, width, MemAttrs::DEBUG)
             .is_ok_and(|old| old == value & mask)
+    }
+
+    /// Whether the bytes from `addr` up are one run of plain RAM — what
+    /// [`store_kind`](SpaceView::store_kind) calls
+    /// [`StoreKind::Ram`](crate::core::idle::StoreKind::Ram) — holding
+    /// `bytes`, read without side effect. `false` for a run that crosses
+    /// from one mapping into the next, RAM or not: the caller asks byte by
+    /// byte then ([`core::idle`](crate::core::idle), checking that what an
+    /// idle loop wrote is as the loop left it).
+    #[must_use]
+    pub fn ram_holds(&self, addr: u64, bytes: &[u8]) -> bool {
+        let Some(e) = self.locate(addr).and_then(|i| self.topo.flat.entry(i)) else {
+            return false;
+        };
+        let rel = addr - e.start();
+        if !e.is_direct_ram() || e.run_len(rel) < bytes.len() as u64 {
+            return false;
+        }
+        let mut held = [0u8; 64];
+        bytes
+            .chunks(held.len())
+            .zip((rel..).step_by(held.len()))
+            .all(|(want, at)| {
+                let got = &mut held[..want.len()];
+                e.read(at, got, MemAttrs::DEBUG, None).is_ok() && got == want
+            })
     }
 
     /// [`AddressSpace::store_kind`] under this view.
