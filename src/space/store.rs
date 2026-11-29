@@ -802,8 +802,9 @@ pub struct RamStore {
 /// first, fallibly, as a reservation that touches no page and is given
 /// straight back. The window between that and the allocation below is a race
 /// against the rest of this process, not against whoever chose `n`; closing
-/// it needs `alloc_zeroed` called by hand, which is an `unsafe` this file has
-/// so far done without.
+/// it needs `alloc_zeroed` called by hand, which is an `unsafe` of a different
+/// kind from the reborrow in `wide` — an allocation and a deallocation to get
+/// right — and one this file has so far done without.
 ///
 /// **It wrote every byte.** A gigabyte of guest RAM was a gigabyte of resident
 /// host memory before the guest had run an instruction, and a board that maps
