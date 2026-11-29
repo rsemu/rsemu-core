@@ -466,6 +466,16 @@ mod wide {
     }
 }
 
+/// Set one bit of a dirty word.
+///
+/// Out of line and cold: [`RamStore::mark_dirty`] tests before it sets, and
+/// in the steady state the test is all that runs.
+#[cold]
+#[inline(never)]
+fn set_dirty_bit(word: &AtomicU64, bit: u64) {
+    word.fetch_or(1u64 << bit, Ordering::Relaxed);
+}
+
 /// Bytes in a machine word, the unit the bulk paths move.
 const WORD: usize = core::mem::size_of::<usize>();
 
@@ -1038,7 +1048,7 @@ impl RamStore {
     pub fn write_u8(&self, offset: u64, value: u8) -> MemResult {
         let base = self.range(offset, 1)?;
         self.cells[base].store(value, Ordering::Relaxed);
-        self.mark_dirty(offset, 1);
+        self.mark_stored(offset, 1);
         Ok(())
     }
 
@@ -1131,7 +1141,7 @@ impl RamStore {
             Width::U64 => store_u64(cells, raw),
         }
         .ok_or(BusError::BadAccess)?;
-        self.mark_dirty(offset, bytes);
+        self.mark_stored(offset, bytes);
         Ok(())
     }
 
@@ -1297,13 +1307,56 @@ impl RamStore {
         if page >= self.pages {
             return;
         }
+        self.mark_tracked_page(page);
+    }
+
+    /// [`mark_page`](RamStore::mark_page) for a page the caller has already
+    /// shown to be one of this store's, which is every page a bounds-checked
+    /// store touched.
+    ///
+    /// The bit is *tested* here and *set* out of line. Setting it is the rare
+    /// half — once per page per clear — and inlining it put the mask it needs
+    /// (a load of one, a copy of the page number, a variable shift) on the
+    /// path of every store that did not need it.
+    #[inline(always)]
+    fn mark_tracked_page(&self, page: u64) {
         let (word, bit) = (page / 64, page % 64);
         let Some(w) = self.dirty.get(word as usize) else {
             return;
         };
-        let mask = 1u64 << bit;
-        if w.load(Ordering::Relaxed) & mask == 0 {
-            w.fetch_or(mask, Ordering::Relaxed);
+        if (w.load(Ordering::Relaxed) >> bit) & 1 == 0 {
+            set_dirty_bit(w, bit);
+        }
+    }
+
+    /// Mark the pages a store of `bytes` bytes at `offset` touched, after
+    /// [`range`](RamStore::range) has accepted exactly that store.
+    ///
+    /// [`mark_dirty`](RamStore::mark_dirty) without the two things a public
+    /// entry point has to allow for and this one has had proved for it:
+    /// `bytes` is not zero, and no page of the range is past the last one, so
+    /// neither test is made. `inline(always)` for the reason
+    /// [`write_value`](RamStore::write_value) gives — it is that function's
+    /// last line.
+    #[inline(always)]
+    fn mark_stored(&self, offset: u64, bytes: u64) {
+        let first = offset >> self.page_bits;
+        // No overflow: `offset + bytes <= self.len`.
+        let last = (offset + (bytes - 1)) >> self.page_bits;
+        if first == last {
+            self.mark_tracked_page(first);
+        } else {
+            self.mark_pages(first, last);
+        }
+    }
+
+    /// The store that straddles a page boundary: rare, and kept out of the
+    /// code of the one that does not.
+    #[cold]
+    #[inline(never)]
+    fn mark_pages(&self, first: u64, last: u64) {
+        for page in first..=last {
+            self.mark_page(page);
         }
     }
 
