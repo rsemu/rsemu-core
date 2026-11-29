@@ -757,7 +757,9 @@ const fn order(raw: u64, width: Width, endian: Endian) -> u64 {
 /// dirty state can be recorded: host signals are forbidden (wasm has none), so
 /// there is no way to trap a write after the fact (`ROADMAP.md` §4.1).
 pub struct RamStore {
-    /// `len` bytes of guest RAM, preceded by `base` bytes of alignment slack.
+    /// `len` bytes of guest RAM, preceded by `base` bytes of alignment slack
+    /// and followed by nothing: `cells.len() == base + len`, which
+    /// [`tail`](RamStore::tail) relies on to refuse an access past the end.
     ///
     /// Never resized after construction — a hypervisor holds
     /// [`host_addr`](RamStore::host_addr) until its memory slot is removed, so
@@ -897,13 +899,19 @@ impl RamStore {
             .and_then(|n| n.checked_add(pad))
             .ok_or_else(refused)?;
         let words = usize::try_from(pages.div_ceil(64)).map_err(|_| refused())?;
-        let cells = zeroed(total, AtomicU8::new).ok_or_else(refused)?;
+        let mut cells = zeroed(total, AtomicU8::new).ok_or_else(refused)?;
         let dirty = zeroed(words, AtomicU64::new).ok_or_else(refused)?;
         let base = if len == 0 {
             0
         } else {
             align_gap(cells.as_ptr() as usize)
         };
+        // Drop the slack *after* the last guest byte from the vector's length
+        // (never from its allocation: `truncate` does not reallocate, and the
+        // cells have no destructor). The vector then ends exactly where guest
+        // RAM does, which is what lets `tail` bound a value access with the
+        // slice's own length instead of checking it twice.
+        cells.truncate(base + (total - pad));
         Ok(RamStore {
             cells,
             base,
@@ -973,6 +981,26 @@ impl RamStore {
         Ok(self.base + at)
     }
 
+    /// The cells from guest byte `offset` to the end of the store.
+    ///
+    /// The bound of a value access, made once. [`range`](RamStore::range)
+    /// proves `offset + n <= len` and the slicing that follows then proves it
+    /// again against the vector, because the compiler cannot see that the two
+    /// lengths are the same number. Here only the *start* is checked against
+    /// `len` — which also keeps `base + offset` from wrapping — and the
+    /// caller's `first_chunk::<N>()` is the one test of the end: the vector
+    /// stops at the last guest byte, so a chunk that fits is a chunk inside
+    /// the store and one that does not is [`BusError::BadAccess`].
+    #[inline(always)]
+    fn tail(&self, offset: u64) -> MemResult<&[AtomicU8]> {
+        if offset > self.len {
+            return Err(BusError::BadAccess);
+        }
+        // `self.len` fits in a usize by construction, so `offset` does too.
+        let at = usize::try_from(offset).map_err(|_| BusError::BadAccess)?;
+        self.cells.get(self.base + at..).ok_or(BusError::BadAccess)
+    }
+
     /// Copy `dst.len()` bytes from `offset` into `dst`.
     ///
     /// Never has a side effect, so [`MemAttrs::debug`](super::MemAttrs::debug)
@@ -1039,15 +1067,15 @@ impl RamStore {
     /// Read one byte.
     #[inline]
     pub fn read_u8(&self, offset: u64) -> MemResult<u8> {
-        let base = self.range(offset, 1)?;
-        Ok(self.cells[base].load(Ordering::Relaxed))
+        let cell = self.tail(offset)?.first().ok_or(BusError::BadAccess)?;
+        Ok(cell.load(Ordering::Relaxed))
     }
 
     /// Write one byte, marking its page dirty.
     #[inline]
     pub fn write_u8(&self, offset: u64, value: u8) -> MemResult {
-        let base = self.range(offset, 1)?;
-        self.cells[base].store(value, Ordering::Relaxed);
+        let cell = self.tail(offset)?.first().ok_or(BusError::BadAccess)?;
+        cell.store(value, Ordering::Relaxed);
         self.mark_stored(offset, 1);
         Ok(())
     }
@@ -1070,8 +1098,7 @@ impl RamStore {
     /// says what it rests on.
     #[inline(always)]
     pub fn read_value(&self, offset: u64, width: Width, endian: Endian) -> MemResult<u64> {
-        let base = self.range(offset, width.bytes())?;
-        let cells = self.cells.get(base..).ok_or(BusError::BadAccess)?;
+        let cells = self.tail(offset)?;
         // One arm per width, so each is a constant trip count and every shift
         // below is an immediate.
         let raw = match width {
@@ -1129,8 +1156,7 @@ impl RamStore {
     #[inline(always)]
     pub fn write_value(&self, offset: u64, width: Width, value: u64, endian: Endian) -> MemResult {
         let bytes = width.bytes();
-        let base = self.range(offset, bytes)?;
-        let cells = self.cells.get(base..).ok_or(BusError::BadAccess)?;
+        let cells = self.tail(offset)?;
         let raw = order(value, width, endian);
         match width {
             Width::U8 => cells
@@ -1781,6 +1807,33 @@ mod tests {
         }
         assert!(bytes_of(&ram).iter().all(|&b| b == 0));
         assert_eq!(ram.dirty_page_count(), 0, "a refused store dirties nothing");
+        assert_eq!(ram.read_u8(LEN), Err(BusError::BadAccess));
+        assert_eq!(ram.write_u8(LEN, 1), Err(BusError::BadAccess));
+        assert_eq!(ram.read_u8(u64::MAX), Err(BusError::BadAccess));
+        assert_eq!(ram.write_u8(u64::MAX, 1), Err(BusError::BadAccess));
+
+        // Stores smaller than the value, down to none at all: the slack that
+        // aligns the allocation is not guest memory, on either side of it.
+        for len in 0..8u64 {
+            let ram = RamStore::new(len);
+            for width in WIDTHS {
+                for offset in 0..=len {
+                    let fits = offset + width.bytes() <= len;
+                    assert_eq!(
+                        ram.write_value(offset, width, u64::MAX, Endian::Big)
+                            .is_ok(),
+                        fits,
+                        "{width:?} at {offset} of {len}"
+                    );
+                    assert_eq!(
+                        ram.read_value(offset, width, Endian::Big).is_ok(),
+                        fits,
+                        "{width:?} at {offset} of {len}"
+                    );
+                }
+            }
+            assert_eq!(ram.read_u8(len), Err(BusError::BadAccess));
+        }
     }
 
     #[test]
