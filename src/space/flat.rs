@@ -1064,7 +1064,17 @@ pub(super) struct Buckets {
     /// Per bucket, the half-open run `[lo, hi)` of entry indices that
     /// intersect it. Empty for a bucket nothing is mapped in, and the table
     /// stops at the last mapped byte.
+    ///
+    /// A crowded bucket that has a second-level table holds
+    /// `[table, Buckets::FINE]` instead: its own run is never wanted again,
+    /// and [`Buckets::FINE`] is no run's end.
     runs: Vec<[u32; 2]>,
+    /// The second-level tables, end to end, `1 << fine_bits` slots each: a
+    /// crowded bucket cut into equal parts, each with its run of entries as
+    /// `runs` has them. See [`Buckets::FINE_BITS`].
+    fine: Vec<[u32; 2]>,
+    /// How many times finer a second-level slot is than a bucket, as a shift.
+    fine_bits: u32,
 }
 
 /// Something a [`Buckets`] can index: a range of guest addresses.
@@ -1091,6 +1101,28 @@ impl Buckets {
     /// The longest run [`Buckets::find`] scans rather than searches.
     const SCAN: usize = 4;
 
+    /// A bucket whose run is longer than [`Buckets::SCAN`] is **crowded** — a
+    /// peripheral bus, dozens of kilobyte apertures inside one megabyte — and
+    /// gets a second table of `1 << FINE_BITS` slots over itself, so that the
+    /// lookup there is a second load and a scan rather than a binary search:
+    /// five dependent probes for an STM32's APB, each a compare the processor
+    /// cannot predict, where the device call it leads to is the same one
+    /// every iteration of a polling loop.
+    ///
+    /// Eight bits because that is what an STM32 needs and no more: its buckets
+    /// are a megabyte, its apertures a kilobyte apart, and a 4 KiB slot holds
+    /// at most the four a scan takes.
+    const FINE_BITS: u32 = 8;
+
+    /// The most second-level tables one list gets; a crowded bucket past this
+    /// keeps the search. 2 KiB each, so 64 KiB at the outside.
+    const FINE_MAX: usize = 32;
+
+    /// In place of a run's end: the slot's first word is a second-level table
+    /// rather than an entry index. No run ends here — [`Buckets::build`]
+    /// declines a list this long.
+    const FINE: u32 = u32::MAX;
+
     /// Index `entries`, which are sorted and do not overlap.
     pub(super) fn build<T: Spanned>(entries: &[T]) -> Buckets {
         // The last byte of an entry, inclusive, so that one reaching the top
@@ -1104,7 +1136,7 @@ impl Buckets {
         };
         // An index is a `u32`; a view with more entries than that keeps the
         // plain search, which `find` falls back to for an empty table.
-        if u32::try_from(entries.len()).is_err() {
+        if u32::try_from(entries.len()).map_or(true, |n| n == Self::FINE) {
             return Buckets::default();
         }
         let top = end(last);
@@ -1131,22 +1163,103 @@ impl Buckets {
         // BAR or a process that calls `mmap` pays every time, for a lookup
         // it may make only a few of. This way it is 5.5.
         let mut runs = alloc::vec![[0u32; 2]; count as usize];
+        // The buckets whose run outgrew a scan, noted as it happens — for the
+        // reason above: finding them afterwards is a walk over every slot.
+        let mut crowded = Vec::new();
         for (i, e) in entries.iter().enumerate() {
             let (start, len) = e.span();
             if len == 0 {
                 continue;
             }
             let i = i as u32;
-            let reached = (start >> shift) as usize..=(end(e) >> shift) as usize;
-            for run in runs.get_mut(reached).into_iter().flatten() {
+            let first = (start >> shift) as usize;
+            let reached = first..=(end(e) >> shift) as usize;
+            for (k, run) in runs.get_mut(reached).into_iter().flatten().enumerate() {
                 if run[0] == run[1] {
                     *run = [i, i + 1];
                 } else {
+                    // Once, as the run passes a scan's length. Not a test
+                    // for one length: an empty entry is skipped, so a run
+                    // can grow by more than one.
+                    let was = (run[1] - run[0]) as usize;
                     run[1] = i + 1;
+                    if was <= Self::SCAN && (run[1] - run[0]) as usize > Self::SCAN {
+                        crowded.push(first + k);
+                    }
                 }
             }
         }
-        Buckets { shift, runs }
+        let mut buckets = Buckets {
+            shift,
+            runs,
+            fine: Vec::new(),
+            fine_bits: Self::FINE_BITS.min(shift),
+        };
+        buckets.refine(entries, &crowded);
+        buckets
+    }
+
+    /// Build the second-level tables: one for each of the `crowded` buckets,
+    /// in the order given, until [`Buckets::FINE_MAX`] of them exist.
+    fn refine<T: Spanned>(&mut self, entries: &[T], crowded: &[usize]) {
+        let bits = self.fine_bits;
+        if bits == 0 {
+            // A bucket is one byte: nothing to cut.
+            return;
+        }
+        let slots = 1usize << bits;
+        let fine_shift = self.shift - bits;
+        let crowded = crowded.get(..Self::FINE_MAX).unwrap_or(crowded);
+        self.fine.reserve_exact(crowded.len() * slots);
+        for &b in crowded {
+            let Some(&[lo, hi]) = self.runs.get(b) else {
+                continue;
+            };
+            // The bucket's own first and last byte; an entry is clipped to
+            // them, since it may begin before the bucket or run on past it.
+            let first = (b as u64) << self.shift;
+            let last = first | ((1u64 << self.shift) - 1);
+            let base = self.fine.len();
+            self.fine.resize(base + slots, [0u32; 2]);
+            for i in lo..hi {
+                let Some((start, len)) = entries.get(i as usize).map(Spanned::span) else {
+                    continue;
+                };
+                if len == 0 {
+                    continue;
+                }
+                let end = start.saturating_add(len - 1);
+                if end < first || start > last {
+                    continue;
+                }
+                let from = ((start.max(first) - first) >> fine_shift) as usize;
+                let to = ((end.min(last) - first) >> fine_shift) as usize;
+                // Sorted and non-overlapping, so the entries reaching one
+                // slot are consecutive, as they are for a bucket.
+                for run in self.fine[base..].get_mut(from..=to).into_iter().flatten() {
+                    if run[0] == run[1] {
+                        *run = [i, i + 1];
+                    } else {
+                        run[1] = i + 1;
+                    }
+                }
+            }
+            // At most `FINE_MAX` tables, so the index is nowhere near a
+            // `u32`'s end.
+            if let Some(run) = self.runs.get_mut(b) {
+                *run = [(base >> bits) as u32, Self::FINE];
+            }
+        }
+    }
+
+    /// The slot for `addr` in second-level table `table`: a narrower run of
+    /// the entries its bucket holds.
+    #[inline(always)]
+    fn fine_run(&self, table: u32, addr: u64) -> Option<[u32; 2]> {
+        let slot = (addr >> (self.shift - self.fine_bits)) as usize & ((1 << self.fine_bits) - 1);
+        self.fine
+            .get(((table as usize) << self.fine_bits) | slot)
+            .copied()
     }
 
     /// The index in `entries` — the list this was built over — of the one
@@ -1171,7 +1284,7 @@ impl Buckets {
     /// [`space`](super), which is this function's hot caller.
     #[inline(always)]
     pub(super) fn find<T: Spanned>(&self, entries: &[T], addr: u64) -> Option<usize> {
-        let Some(&[lo, hi]) = usize::try_from(addr >> self.shift)
+        let Some(&[mut lo, mut hi]) = usize::try_from(addr >> self.shift)
             .ok()
             .and_then(|i| self.runs.get(i))
         else {
@@ -1183,21 +1296,30 @@ impl Buckets {
                 None
             };
         };
+        if hi.wrapping_sub(lo) as usize > Self::SCAN {
+            // A crowded bucket: its second-level table, where it has one,
+            // names the few of its entries that reach `addr`'s part of it.
+            if hi == Self::FINE {
+                [lo, hi] = self.fine_run(lo, addr)?;
+            }
+            if hi.wrapping_sub(lo) as usize > Self::SCAN {
+                let lo = lo as usize;
+                let run = entries.get(lo..hi as usize)?;
+                return Self::search(run, addr).map(|i| lo + i);
+            }
+        }
         let lo = lo as usize;
         let run = entries.get(lo..hi as usize)?;
-        if run.len() <= Self::SCAN {
-            // `wrapping_sub` folds "starts at or below `addr`" and "ends above
-            // it" into one compare: an entry that starts above `addr` wraps to
-            // something no length reaches.
-            for (i, e) in run.iter().enumerate() {
-                let (start, len) = e.span();
-                if addr.wrapping_sub(start) < len {
-                    return Some(lo + i);
-                }
+        // `wrapping_sub` folds "starts at or below `addr`" and "ends above
+        // it" into one compare: an entry that starts above `addr` wraps to
+        // something no length reaches.
+        for (i, e) in run.iter().enumerate() {
+            let (start, len) = e.span();
+            if addr.wrapping_sub(start) < len {
+                return Some(lo + i);
             }
-            return None;
         }
-        Self::search(run, addr).map(|i| lo + i)
+        None
     }
 
     /// The entry of `run` covering `addr`, by binary search: a bucket shared
@@ -1879,6 +2001,95 @@ fn resolve_overlaps(cands: Vec<Cand>, combine: CombinePolicy, out: &mut Vec<Piec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A span, for indexing without a flat view around it.
+    struct At(u64, u64);
+
+    impl Spanned for At {
+        fn span(&self) -> (u64, u64) {
+            (self.0, self.1)
+        }
+    }
+
+    /// What `Buckets::find` has to answer: the entry covering `addr`, found
+    /// the slow way.
+    fn covering(entries: &[At], addr: u64) -> Option<usize> {
+        entries.iter().position(|e| addr.wrapping_sub(e.0) < e.1)
+    }
+
+    #[test]
+    fn a_crowded_bucket_is_found_through_its_second_table_as_by_search() {
+        // A peripheral bus: two large memories far apart, and between them
+        // apertures of every size from a few bytes to several slots, some
+        // adjacent, some with holes, one straddling a bucket boundary — more
+        // than a scan's worth in one bucket, so the second level is what
+        // answers. Every address around every edge has to find what a linear
+        // search finds.
+        let mut entries = alloc::vec![At(0x0800_0000, 0x10_0000), At(0x2000_0000, 0x3_0000)];
+        let mut at = 0x4000_0000u64;
+        for n in 0..90u64 {
+            let len = [0x400, 0x20, 0x1000, 0x3400, 0x8, 0x400][n as usize % 6];
+            entries.push(At(at, len));
+            // Adjacent every third time, otherwise a hole of varying size.
+            at += len + [0, 0x400, 0x1c00][n as usize % 3];
+        }
+        entries.push(At(0x400f_f000, 0x2000));
+        entries.push(At(0xe000_0000, 0x10_0000));
+        entries.sort_by_key(|e| e.0);
+        let buckets = Buckets::build(&entries);
+        assert!(
+            !buckets.fine.is_empty(),
+            "the map is meant to have a crowded bucket"
+        );
+        for e in &entries {
+            for edge in [e.0, e.0 + e.1] {
+                for addr in edge.saturating_sub(3)..edge + 3 {
+                    assert_eq!(
+                        buckets.find(&entries, addr),
+                        covering(&entries, addr),
+                        "{addr:#x}"
+                    );
+                }
+            }
+        }
+        // And a sweep across the crowded range at an odd stride.
+        let mut addr = 0x3fff_f000u64;
+        while addr < 0x4012_0000 {
+            assert_eq!(
+                buckets.find(&entries, addr),
+                covering(&entries, addr),
+                "{addr:#x}"
+            );
+            addr += 0x1d3;
+        }
+    }
+
+    #[test]
+    fn more_crowded_buckets_than_tables_keep_the_search() {
+        // Past `FINE_MAX` crowded buckets the rest have no second table and
+        // are searched as before; both kinds have to answer alike.
+        let mut entries = Vec::new();
+        for bucket in 0..(Buckets::FINE_MAX as u64 + 8) {
+            for n in 0..6u64 {
+                entries.push(At((bucket << 24) + n * 0x1000, 0x800));
+            }
+        }
+        let buckets = Buckets::build(&entries);
+        assert_eq!(
+            buckets.fine.len(),
+            Buckets::FINE_MAX << buckets.fine_bits,
+            "the cap is reached"
+        );
+        for e in &entries {
+            for addr in [e.0, e.0 + e.1 - 1, e.0 + e.1, e.0.wrapping_sub(1)] {
+                assert_eq!(
+                    buckets.find(&entries, addr),
+                    covering(&entries, addr),
+                    "{addr:#x}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_device_write_is_laid_out_as_endian_store_lays_it_out() {
