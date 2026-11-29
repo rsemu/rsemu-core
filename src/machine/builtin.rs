@@ -116,7 +116,7 @@ impl Device for Ram {
     fn reset(&self, kind: ResetKind) {
         // Power clears memory; a reset line does not. That is what makes a
         // "did we come from power-on?" check in a guest's reset handler work.
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             let _ = self.store.fill(0, self.store.len(), 0);
         }
     }
@@ -520,6 +520,11 @@ mod tests {
         wram.reset(ResetKind::Warm);
         assert_eq!(wram.store().read_u8(3).unwrap(), 0xa5);
         wram.reset(ResetKind::Cold);
+        assert_eq!(wram.store().read_u8(3).unwrap(), 0);
+        // Nor does power coming *back*: a wake from a powered-down state has
+        // lost the RAM as surely as the first power-on had none.
+        wram.store().write_u8(3, 0xa5).unwrap();
+        wram.reset(ResetKind::Wake);
         assert_eq!(wram.store().read_u8(3).unwrap(), 0);
     }
 

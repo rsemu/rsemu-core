@@ -682,8 +682,8 @@ impl Machine {
     /// Carry out a whole-board reset a device asked for during the quantum
     /// that just ended; the boundary is where nothing is in flight.
     fn take_reset_request(&mut self) {
-        if self.reset_request.as_ref().is_some_and(|r| r.take()) {
-            self.reset(ResetKind::Warm);
+        if let Some(kind) = self.reset_request.as_ref().and_then(|r| r.take()) {
+            self.reset(kind);
         }
     }
 

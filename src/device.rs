@@ -58,6 +58,33 @@ pub enum ResetKind {
     Warm,
     /// A bus-level reset affecting only devices on that bus.
     Bus,
+    /// The main supply coming back after a powered-down low-power state: an
+    /// STM32 leaving Standby or Shutdown, a board resuming from soft-off.
+    ///
+    /// Everything [`Cold`](ResetKind::Cold) resets is reset, memory included,
+    /// **except** state on a supply that never dropped — a real-time clock
+    /// and its backup registers, a battery-backed RAM, the wake-up logic, the
+    /// record of why the part reset. Neither of the other two says this:
+    /// `Warm` keeps the RAM a power-down loses, and `Cold` wipes the clock
+    /// that was running all along and is often what ended the sleep.
+    ///
+    /// A device with no such supply treats this exactly as `Cold`, and
+    /// [`is_power_on`](ResetKind::is_power_on) is the question it asks. A
+    /// device that *is* the always-on part keeps comparing against `Cold`.
+    Wake,
+}
+
+impl ResetKind {
+    /// Whether the main supply came up: [`Cold`](ResetKind::Cold) or
+    /// [`Wake`](ResetKind::Wake).
+    ///
+    /// What a device on that supply tests before it clears what only a loss
+    /// of power clears — RAM, a core's registers, a latch a reset line does
+    /// not reach.
+    #[must_use]
+    pub fn is_power_on(self) -> bool {
+        matches!(self, ResetKind::Cold | ResetKind::Wake)
+    }
 }
 
 /// One declared property of a device class.
@@ -1255,8 +1282,10 @@ impl Deferred {
 /// with the processor while memory keeps its contents, and a pin reaches only
 /// the core. A device that is such a chip takes this handle from
 /// [`RealizeCtx::machine_reset`] and calls [`request`](MachineReset::request);
-/// the machine resets every device with [`ResetKind::Warm`] at the next
-/// quantum boundary, in declaration order, exactly as
+/// the machine resets every device with [`ResetKind::Warm`] — or, for a power
+/// controller bringing the supply back
+/// ([`request_wake`](MachineReset::request_wake)), [`ResetKind::Wake`] — at the
+/// next quantum boundary, in declaration order, exactly as
 /// [`Machine::reset`](crate::machine::Machine::reset) does.
 ///
 /// It meets the machine through the build's host-object table as a
@@ -1265,7 +1294,8 @@ impl Deferred {
 /// virtual time alone.
 #[derive(Debug, Default)]
 pub struct MachineReset {
-    pending: crate::core::sync::AtomicBool,
+    /// The deepest reset owed: 0 none, 1 warm, 2 wake.
+    pending: crate::core::sync::AtomicU32,
 }
 
 impl MachineReset {
@@ -1285,13 +1315,25 @@ impl MachineReset {
     /// Ask for a warm reset of the whole machine at the next quantum boundary.
     pub fn request(&self) {
         self.pending
-            .store(true, crate::core::sync::Ordering::Release);
+            .fetch_max(1, crate::core::sync::Ordering::AcqRel);
     }
 
-    /// Whether one is owed, clearing it. The machine's side.
-    pub fn take(&self) -> bool {
+    /// Ask for a [`ResetKind::Wake`] of the whole machine at the next quantum
+    /// boundary: what a power controller raises when the supply it switched
+    /// off comes back. It outranks a warm request made in the same quantum —
+    /// a part that both lost power and was asked to reset has lost power.
+    pub fn request_wake(&self) {
         self.pending
-            .swap(false, crate::core::sync::Ordering::AcqRel)
+            .fetch_max(2, crate::core::sync::Ordering::AcqRel);
+    }
+
+    /// The reset owed, clearing it. The machine's side.
+    pub fn take(&self) -> Option<ResetKind> {
+        match self.pending.swap(0, crate::core::sync::Ordering::AcqRel) {
+            0 => None,
+            1 => Some(ResetKind::Warm),
+            _ => Some(ResetKind::Wake),
+        }
     }
 }
 
@@ -1384,6 +1426,31 @@ mod tests {
     use alloc::string::ToString;
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn a_wake_is_a_power_on_and_a_warm_reset_is_not() {
+        assert!(ResetKind::Cold.is_power_on());
+        assert!(ResetKind::Wake.is_power_on());
+        assert!(!ResetKind::Warm.is_power_on());
+        assert!(!ResetKind::Bus.is_power_on());
+    }
+
+    #[test]
+    fn a_machine_reset_request_keeps_the_deepest_kind_asked_for() {
+        let request = MachineReset::default();
+        assert_eq!(request.take(), None);
+        request.request();
+        assert_eq!(request.take(), Some(ResetKind::Warm));
+        assert_eq!(request.take(), None, "taken once");
+        // Lost power *and* asked to reset, in either order: it lost power.
+        request.request_wake();
+        request.request();
+        assert_eq!(request.take(), Some(ResetKind::Wake));
+        request.request();
+        request.request_wake();
+        assert_eq!(request.take(), Some(ResetKind::Wake));
+        assert_eq!(request.take(), None);
+    }
 
     #[test]
     fn deferred_actions_run_in_push_order() {

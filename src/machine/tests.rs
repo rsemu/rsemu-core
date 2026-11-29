@@ -738,8 +738,9 @@ fn run_for_honours_a_requested_board_reset() {
     machine
         .run_for(crate::core::clock::GlobalTime::from_nanos(5_000_000))
         .expect("runs");
-    assert!(
-        !request.take(),
+    assert_eq!(
+        request.take(),
+        None,
         "the run took the request and reset the board"
     );
 }
