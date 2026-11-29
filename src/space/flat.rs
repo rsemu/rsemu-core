@@ -1049,6 +1049,9 @@ impl Buckets {
     /// The most. Eight bytes each, so 32 KiB for the largest view.
     const MAX: u64 = 4096;
 
+    /// The longest run [`FlatView::find`] scans rather than searches.
+    const SCAN: usize = 4;
+
     /// Index `entries`, which are sorted and do not overlap.
     fn build(entries: &[FlatEntry]) -> Buckets {
         let Some(last) = entries.last() else {
@@ -1173,9 +1176,23 @@ impl FlatView {
     /// The entry covering `addr`, by index.
     ///
     /// The only path for a space with no dense dispatch table, which is every
-    /// board in `machines/`: one load from the bucket index, and then either
-    /// the single entry that bucket can hold or a binary search over the few
-    /// that share it.
+    /// board in `machines/`: one load from the bucket index, and then the few
+    /// entries that bucket can hold.
+    ///
+    /// # A short run is scanned, not searched
+    ///
+    /// A run of up to [`Buckets::SCAN`] entries is tested one after another
+    /// with the compare that decides the answer anyway. A binary search over
+    /// two or three entries is no fewer compares and is a chain of dependent
+    /// loads ending in a conditional move, which the processor cannot guess
+    /// its way through; a scan is branches, and a guest that keeps hitting
+    /// the same RAM is predicted straight to it. An STM32's three RAMs sit
+    /// within 256 KiB of each other and share a bucket: a load from the first
+    /// under a held view was 8.5 ns searched and 5.7 scanned, where a fetch
+    /// from the flash array, alone in its bucket, was 4.2 either way.
+    ///
+    /// `inline(always)` for the reason given at `Topology::locate` in
+    /// [`space`](super), which is this function's hot caller.
     #[inline(always)]
     #[must_use]
     pub fn find(&self, addr: u64) -> Option<usize> {
@@ -1187,29 +1204,39 @@ impl FlatView {
             // Above the last mapped byte — or a view too large to index,
             // which has no table at all.
             return if b.runs.is_empty() {
-                self.find_in(0, self.entries.len(), addr)
+                Self::search(&self.entries, addr)
             } else {
                 None
             };
         };
-        self.find_in(lo as usize, hi as usize, addr)
+        let lo = lo as usize;
+        let run = self.entries.get(lo..hi as usize)?;
+        if run.len() <= Buckets::SCAN {
+            // `wrapping_sub` folds "starts at or below `addr`" and "ends above
+            // it" into one compare: an entry that starts above `addr` wraps to
+            // something no length reaches.
+            for (i, e) in run.iter().enumerate() {
+                if addr.wrapping_sub(e.start) < e.len {
+                    return Some(lo + i);
+                }
+            }
+            return None;
+        }
+        Self::search(run, addr).map(|i| lo + i)
     }
 
-    /// [`find`](FlatView::find) among the entries `[lo, hi)`.
+    /// The entry of `run` covering `addr`, by binary search: a bucket shared
+    /// by many small apertures.
+    ///
+    /// Inlined with [`find`](FlatView::find), which was tried the other way
+    /// first on the argument that an access that reaches this loop is on its
+    /// way to a device call anyway. The call cost an MMIO load 0.5 to 0.6 ns
+    /// (18.7 to 19.3) and bought a RAM access nothing measurable.
     #[inline(always)]
-    fn find_in(&self, lo: usize, hi: usize, addr: u64) -> Option<usize> {
-        let run = self.entries.get(lo..hi)?;
-        // A run of one is the common case and needs no search; the test below
-        // is the whole decision either way. `wrapping_sub` folds "starts at or
-        // below `addr`" and "ends above it" into one compare: an entry that
-        // starts above `addr` wraps to something no length reaches.
-        let i = if run.len() == 1 {
-            0
-        } else {
-            run.partition_point(|e| e.start <= addr).checked_sub(1)?
-        };
+    fn search(run: &[FlatEntry], addr: u64) -> Option<usize> {
+        let i = run.partition_point(|e| e.start <= addr).checked_sub(1)?;
         let e = run.get(i)?;
-        (addr.wrapping_sub(e.start) < e.len).then_some(lo + i)
+        (addr.wrapping_sub(e.start) < e.len).then_some(i)
     }
 
     /// The entry at `index`.
