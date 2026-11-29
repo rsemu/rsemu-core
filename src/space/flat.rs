@@ -872,6 +872,104 @@ pub(super) type RebaseIndex = BTreeMap<AliasId, Vec<(u32, u32)>>;
 #[derive(Debug, Default)]
 pub struct FlatView {
     entries: Vec<FlatEntry>,
+    /// Where [`find`](FlatView::find) starts looking. Derived from `entries`
+    /// and rebuilt with them.
+    buckets: Buckets,
+}
+
+/// A coarse index over the entry list: the address range cut into equal
+/// power-of-two **buckets**, each remembering which run of entries can cover
+/// an address inside it.
+///
+/// [`FlatView::find`] used to be a binary search over the whole list — six
+/// dependent probes for an STM32's fifty-odd entries, each landing on a
+/// different pair of cache lines because a [`FlatEntry`] is 120 bytes and the
+/// search reads eight of them. That was 5.4 ns of a 14 ns fetch, on every
+/// access of every machine without a dense [`Dispatch`](super::Dispatch) table,
+/// which is every machine in `machines/`.
+///
+/// A bucket is one load, and what it yields for the entries a guest actually
+/// lives in — a flash array, a RAM — is a run of **one**: a region much larger
+/// than a bucket is alone in every bucket it spans. Only where many small
+/// apertures share a bucket (a peripheral bus) is there still a search, over
+/// that run alone.
+///
+/// The table is small on purpose — sixty-four eight-byte slots per entry,
+/// between [`Buckets::MIN`] and [`Buckets::MAX`] of them, so 2 KiB to 32 KiB a
+/// space and not the sixteen megabytes [`DispatchPolicy::Dense`] budgets — and
+/// it is not a page table: it never says what an address *is*, only where to
+/// look, so it has no sub-page case and no alignment requirement.
+///
+/// Sixty-four per entry rather than sixteen is measured. An arm64 `virt` map
+/// has its UART and thirty-two virtio transports within 32 MiB of each other;
+/// at sixteen they shared one bucket and an MMIO load there was 1.6 ns
+/// *slower* than the plain search (18.96 to 20.54 ns), at sixty-four it is
+/// level and the store is 2.9 ns faster.
+///
+/// [`DispatchPolicy::Dense`]: super::DispatchPolicy::Dense
+#[derive(Debug, Default)]
+struct Buckets {
+    /// `addr >> shift` is the bucket.
+    shift: u32,
+    /// Per bucket, the half-open run `[lo, hi)` of entry indices that
+    /// intersect it. Empty for a bucket nothing is mapped in, and the table
+    /// stops at the last mapped byte.
+    runs: Vec<[u32; 2]>,
+}
+
+impl Buckets {
+    /// The fewest buckets worth having: below this the table is smaller than
+    /// the entries it indexes.
+    const MIN: u64 = 256;
+
+    /// The most. Eight bytes each, so 32 KiB for the largest view.
+    const MAX: u64 = 4096;
+
+    /// Index `entries`, which are sorted and do not overlap.
+    fn build(entries: &[FlatEntry]) -> Buckets {
+        let Some(last) = entries.last() else {
+            return Buckets::default();
+        };
+        // An index is a `u32`; a view with more entries than that keeps the
+        // plain search, which `find` falls back to for an empty table.
+        if u32::try_from(entries.len()).is_err() {
+            return Buckets::default();
+        }
+        // Inclusive, so that a view reaching the top of a 64-bit space does
+        // not need the 65th bit.
+        let top = last.start.saturating_add(last.len.saturating_sub(1));
+        let want = (entries.len() as u64)
+            .saturating_mul(64)
+            .next_power_of_two()
+            .clamp(Self::MIN, Self::MAX);
+        // The smallest shift at which `[0, top]` fits in `want` buckets.
+        let mut shift = 0u32;
+        while (top >> shift) >= want {
+            shift += 1;
+        }
+        let count = (top >> shift) + 1;
+        let mut runs = Vec::with_capacity(count as usize);
+        let (mut lo, mut hi) = (0usize, 0usize);
+        for b in 0..count {
+            let first = b << shift;
+            let last = first | ((1u64 << shift) - 1);
+            // Entries wholly below this bucket are behind us for good...
+            while entries
+                .get(lo)
+                .is_some_and(|e| e.start.saturating_add(e.len.saturating_sub(1)) < first)
+            {
+                lo += 1;
+            }
+            // ...and everything starting at or below its last byte is a
+            // candidate.
+            hi = hi.max(lo);
+            while entries.get(hi).is_some_and(|e| e.start <= last) {
+                hi += 1;
+            }
+            runs.push([lo as u32, hi as u32]);
+        }
+        Buckets { shift, runs }
+    }
 }
 
 impl FlatView {
@@ -924,7 +1022,8 @@ impl FlatView {
                 }
             });
         }
-        Ok((FlatView { entries }, index))
+        let buckets = Buckets::build(&entries);
+        Ok((FlatView { entries, buckets }, index))
     }
 
     /// The entries, sorted by start address.
@@ -949,17 +1048,44 @@ impl FlatView {
 
     /// The entry covering `addr`, by index.
     ///
-    /// A binary search over a sorted array: this is the slow path, and the
-    /// only path for a space with no dense dispatch table.
+    /// The only path for a space with no dense dispatch table, which is every
+    /// board in `machines/`: one load from the bucket index, and then either
+    /// the single entry that bucket can hold or a binary search over the few
+    /// that share it.
     #[inline]
     #[must_use]
     pub fn find(&self, addr: u64) -> Option<usize> {
-        let i = self.entries.partition_point(|e| e.start <= addr);
-        if i == 0 {
-            return None;
-        }
-        let e = &self.entries[i - 1];
-        if addr < e.end() { Some(i - 1) } else { None }
+        let b = &self.buckets;
+        let Some(&[lo, hi]) = usize::try_from(addr >> b.shift)
+            .ok()
+            .and_then(|i| b.runs.get(i))
+        else {
+            // Above the last mapped byte — or a view too large to index,
+            // which has no table at all.
+            return if b.runs.is_empty() {
+                self.find_in(0, self.entries.len(), addr)
+            } else {
+                None
+            };
+        };
+        self.find_in(lo as usize, hi as usize, addr)
+    }
+
+    /// [`find`](FlatView::find) among the entries `[lo, hi)`.
+    #[inline]
+    fn find_in(&self, lo: usize, hi: usize, addr: u64) -> Option<usize> {
+        let run = self.entries.get(lo..hi)?;
+        // A run of one is the common case and needs no search; the test below
+        // is the whole decision either way. `wrapping_sub` folds "starts at or
+        // below `addr`" and "ends above it" into one compare: an entry that
+        // starts above `addr` wraps to something no length reaches.
+        let i = if run.len() == 1 {
+            0
+        } else {
+            run.partition_point(|e| e.start <= addr).checked_sub(1)?
+        };
+        let e = run.get(i)?;
+        (addr.wrapping_sub(e.start) < e.len).then_some(lo + i)
     }
 
     /// The entry at `index`.

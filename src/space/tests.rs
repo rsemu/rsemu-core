@@ -3022,3 +3022,136 @@ fn a_fill_that_changes_nothing_still_fills_and_still_dirties() {
     assert_eq!(ram.read_u8(0x1000), Ok(0));
     assert_eq!(ram.read_u8(0x4000), Ok(0));
 }
+
+// ---------------------------------------------------------------------------
+// The bucket index under `FlatView::find`
+// ---------------------------------------------------------------------------
+
+/// What `FlatView::find` was before it had an index: a binary search over the
+/// whole list. The oracle the index is held to.
+fn find_plain(view: &FlatView, addr: u64) -> Option<usize> {
+    let entries = view.entries();
+    let i = entries.partition_point(|e| e.start() <= addr);
+    let e = entries.get(i.checked_sub(1)?)?;
+    (addr < e.end()).then_some(i - 1)
+}
+
+/// Every address worth asking a view about: both sides of every entry edge,
+/// both sides of a spread of power-of-two boundaries (wherever the buckets
+/// happen to fall), and a pseudo-random scatter.
+fn probe_addresses(view: &FlatView, bits: u32) -> Vec<u64> {
+    let top = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let mut out = vec![0, 1, top, top - 1, top / 2];
+    for e in view.entries() {
+        for a in [e.start(), e.end() - 1, e.start() + e.len() / 2] {
+            out.extend([a.wrapping_sub(1), a, a.wrapping_add(1)]);
+        }
+    }
+    for shift in 0..bits {
+        for k in [1u64, 2, 3, 5, 7, 255, 4095] {
+            let a = k.wrapping_shl(shift);
+            out.extend([a.wrapping_sub(1), a, a.wrapping_add(1)]);
+        }
+    }
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    for _ in 0..20_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push(x);
+        // Biased towards where the entries are, or a sparse 64-bit map is
+        // probed almost entirely in its holes.
+        if let Some(e) = view.entry((x % view.len().max(1) as u64) as usize) {
+            out.push(e.start() + (x >> 20) % e.len());
+        }
+    }
+    out.retain(|a| *a <= top);
+    out
+}
+
+fn assert_index_agrees(space: &AddressSpace) {
+    let view = space.view();
+    let flat = view.flat_view();
+    for a in probe_addresses(flat, space.bits()) {
+        assert_eq!(
+            flat.find(a),
+            find_plain(flat, a),
+            "{}: find({a:#x}) disagrees with the plain search over {} entries",
+            space.name(),
+            flat.len()
+        );
+    }
+}
+
+#[test]
+fn the_bucket_index_finds_what_a_plain_search_finds() {
+    // Nothing mapped at all.
+    assert_index_agrees(&AddressSpace::new("empty", 16));
+
+    // A page at the very top of a 64-bit space: the inclusive arithmetic.
+    let top = AddressSpace::new("top", 64);
+    top.topology()
+        .map(ram("r", 0x1000).1, u64::MAX - 0x1000)
+        .unwrap();
+    assert_index_agrees(&top);
+
+    // An MCU: big stores alone in their buckets, a peripheral bus where many
+    // small apertures share one, and holes between all of them.
+    let mcu = AddressSpace::new("mcu", 32);
+    {
+        let mut t = mcu.topology();
+        t.map(ram("flash", 1 << 20).1, 0x0800_0000).unwrap();
+        t.map(ram("sram1", 192 << 10).1, 0x2000_0000).unwrap();
+        t.map(ram("sram2a", 32 << 10).1, 0x2003_0000).unwrap();
+        t.map(ram("sram2b", 32 << 10).1, 0x2003_8000).unwrap();
+        for i in 0..40u64 {
+            let len = 0x0c + (i * 37) % 0x3f0;
+            t.map(ram("periph", len).1, 0x4000_0000 + i * 0x400)
+                .unwrap();
+        }
+        t.map(ram("dbg", 0x54).1, 0xe004_2000).unwrap();
+    }
+    assert_index_agrees(&mcu);
+
+    // A sixteen-bit bus decoded a few bytes at a time: more entries than the
+    // smallest table has buckets, so the bucket count scales, and entries
+    // smaller than a bucket, so runs are long.
+    let small = AddressSpace::new("io", 16);
+    {
+        let mut t = small.topology();
+        for i in 0..1280u64 {
+            t.map(ram("port", 3).1, i * 51).unwrap();
+        }
+    }
+    assert_eq!(small.view().flat_view().len(), 1280);
+    assert_index_agrees(&small);
+
+    // Entries scattered over all sixty-four bits, at every scale at once.
+    let wide = AddressSpace::new("wide", 64);
+    {
+        let mut t = wide.topology();
+        let mut at = 0u64;
+        for i in 0..60u32 {
+            let len = 1u64 << (i % 13);
+            t.map(ram("r", len).1, at).unwrap();
+            at = at.wrapping_add(len).wrapping_add(1u64 << i);
+        }
+    }
+    assert_index_agrees(&wide);
+
+    // And the index follows a retopology: map somewhere new, ask again, unmap
+    // it, ask again.
+    let id = mcu
+        .topology()
+        .map(ram("late", 0x100).1, 0x3000_0000)
+        .unwrap();
+    assert_index_agrees(&mcu);
+    assert!(mcu.view().flat_view().find(0x3000_0000).is_some());
+    mcu.topology().unmap(id).unwrap();
+    assert_index_agrees(&mcu);
+    assert_eq!(mcu.view().flat_view().find(0x3000_0000), None);
+}
