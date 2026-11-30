@@ -3452,7 +3452,7 @@ fn a_quick_store_is_the_store_the_span_loop_makes() {
                         let want = {
                             let view = slow.view();
                             view.access().write_straddling(
-                                view.locate(addr),
+                                view.locate(addr).and_then(|i| view.flat_view().entry(i)),
                                 addr,
                                 width,
                                 value,

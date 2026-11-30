@@ -1743,44 +1743,107 @@ impl Access<'_> {
         // The fast path is the whole access landing in one entry, which is
         // every ordinary store: a value-typed access crosses a region boundary
         // only on a bus that permits one, and then it takes the loop below.
-        let at = self.topo.locate(addr);
-        if let Some(i) = at
+        if let Some(i) = self.topo.locate(addr)
             && let Some(e) = self.topo.flat.entry(i)
         {
             let rel = addr.wrapping_sub(e.start());
-            // Plain RAM is resolved first — the same store `write_value` would
-            // reach, minus everything in between (`FlatEntry::quick_store`) —
-            // and then both kinds share one monitor bracket, so that there is
-            // one of it to get right and one copy of each store in the code.
-            let quick = e.quick_store(rel, width);
-            if quick.is_some() || e.write_run_len(rel) >= total {
-                // Both sides of the transfer, and never for a debug access,
-                // for the reasons `write_span` states at length.
-                if !attrs.debug {
-                    self.space.monitor.note_store(addr, total);
-                }
-                let res = match quick {
-                    Some((store, off, endian)) => store.write_value(off, width, value, endian),
-                    None => e.write_value(rel, width, value, attrs),
-                };
-                if !attrs.debug {
-                    self.space.monitor.note_store(addr, total);
-                }
-                return res;
-            }
+            // Plain RAM is resolved here — the same store `write_value` would
+            // reach, minus everything in between (`FlatEntry::quick_store`).
+            // Everything else that is mapped is `write_entry`'s.
+            let Some((store, off, endian)) = e.quick_store(rel, width) else {
+                return self.write_entry(e, addr, width, value, attrs);
+            };
+            self.note_store(addr, total, attrs);
+            let res = store.write_value(off, width, value, endian);
+            self.note_store(addr, total, attrs);
+            return res;
         }
-        self.write_straddling(at, addr, width, value, attrs)
+        self.write_straddling(None, addr, width, value, attrs)
+    }
+
+    /// Tell the exclusive monitor of a store of `total` bytes at `addr` —
+    /// unless it is a debug access, which tells it nothing. Called on
+    /// **both** sides of every value store that lands whole in one entry,
+    /// for the reasons [`write_span`](Access::write_span) states at length,
+    /// and the one place such a store decides whether the monitor hears.
+    #[inline(always)]
+    fn note_store(self, addr: u64, total: u64, attrs: MemAttrs) {
+        if !attrs.debug {
+            self.space.monitor.note_store(addr, total);
+        }
+    }
+
+    /// The rest of [`write`](Access::write) for an address that is mapped
+    /// and is not plain RAM: the write that is one call into one device
+    /// ([`FlatEntry::device_store`]), bracketed for the monitor, and a
+    /// second call for everything else.
+    ///
+    /// Out of line, and starting again from the entry, on purpose. `write`
+    /// used to ask the entry how long a run it had, bracket a call to
+    /// [`FlatEntry::write_value`], and keep the address, the length and the
+    /// space across that call for the second half of the bracket — in the
+    /// function every store to RAM runs through, which saved registers and
+    /// spilled values for a call it did not make. Under callgrind a
+    /// four-byte store to RAM through `AddressSpace::write` went from 197
+    /// host instructions to 188 and one to a device from 255 to 251
+    /// (`benches/space_access.rs`, the benchmark's loop included).
+    ///
+    /// The same was tried for reads and is not here: the device's read moved
+    /// out of [`read`](Access::read) into a function of its own came to two
+    /// instructions *more* for a device and three more for RAM, because a
+    /// read has no bracket to keep anything across.
+    #[inline(never)]
+    fn write_entry(
+        self,
+        e: &FlatEntry,
+        addr: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        let rel = addr.wrapping_sub(e.start());
+        if let Some((leaf, ops, id, off)) = e.device_store(rel, width) {
+            self.note_store(addr, width.bytes(), attrs);
+            let res = leaf.device_write(ops, id, off, width, value, attrs);
+            self.note_store(addr, width.bytes(), attrs);
+            return res;
+        }
+        self.write_general(e, addr, width, value, attrs)
+    }
+
+    /// [`write_entry`](Access::write_entry) for an entry that is not a plain
+    /// device: one call into `e`, bracketed for the monitor, or the span
+    /// loop — which brackets itself — if the access runs off the entry's
+    /// end.
+    #[inline(never)]
+    fn write_general(
+        self,
+        e: &FlatEntry,
+        addr: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        let rel = addr.wrapping_sub(e.start());
+        let total = width.bytes();
+        if e.write_run_len(rel) >= total {
+            self.note_store(addr, total, attrs);
+            let res = e.write_value(rel, width, value, attrs);
+            self.note_store(addr, total, attrs);
+            return res;
+        }
+        self.write_straddling(Some(e), addr, width, value, attrs)
     }
 
     /// The rest of [`write`](Access::write): nothing is mapped at `addr`, or
     /// the access straddles two entries — the general path, which has to
-    /// locate per run in any case. `at` is what
-    /// [`locate`](Access::locate) answered for `addr`. Out of line for
+    /// locate per run in any case. `at` is the entry holding `addr`, if one
+    /// does. Out of line for
     /// [`read_straddling`](Access::read_straddling)'s reason.
     #[inline(never)]
     fn write_straddling(
         self,
-        at: Option<usize>,
+        at: Option<&FlatEntry>,
         addr: u64,
         width: Width,
         value: u64,
@@ -1793,9 +1856,7 @@ impl Access<'_> {
         // little-endian whenever the pair disagreed. `endian_at` itself stays
         // read-side — it is public API, `cpu::arm::aprofile::exec` and
         // `cpu::arm::v7m::exec` ask it about loads, and it is right for those.
-        let endian = at
-            .and_then(|i| self.topo.flat.entry(i))
-            .map_or(self.space.endian, |e| e.write_endian());
+        let endian = at.map_or(self.space.endian, FlatEntry::write_endian);
         let buf = flat::Bytes::of(value, endian);
         self.write_span(addr, buf.of_width(width), attrs, Some(width))
     }

@@ -479,6 +479,28 @@ impl FlatLeaf {
             }
         }
     }
+
+    /// [`write_value`](FlatLeaf::write_value) for a leaf already known to be
+    /// the device `ops`, at the store offset `off` already worked out — what
+    /// [`FlatEntry::device_store`] resolved.
+    #[inline(always)]
+    pub(super) fn device_write(
+        &self,
+        ops: &Arc<dyn MemOps>,
+        id: RegionId,
+        off: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        if !self.perms.contains(Perms::WRITE) {
+            return Err(BusError::Protected);
+        }
+        self.constraints.check(off, width, attrs)?;
+        crate::core::trace::mmio(id.0, true);
+        let buf = Bytes::of(value, self.constraints.endian);
+        ops.write(off, buf.of_width(width), attrs)
+    }
 }
 
 /// The value of the first `width` bytes of `buf` in `endian` order, **given
@@ -835,6 +857,39 @@ impl FlatEntry {
         Some((s, l.offset().wrapping_add(rel), l.constraints.endian))
     }
 
+    /// The device a `width`-byte write `rel` bytes into this entry lands in
+    /// whole, as the leaf that carries its rules, its handler, its trace id
+    /// and the offset to hand it. `None` for everything else — a
+    /// combined entry, a store, a repeating window, an access that runs off
+    /// the end — which is then made as it always was. An entry with a separate write side answers with that side, as
+    /// [`write_value`](FlatEntry::write_value) does.
+    ///
+    /// It resolves the target instead of performing the write for
+    /// [`quick_store`](FlatEntry::quick_store)'s reason: the caller brackets
+    /// the write with the exclusive monitor, and then makes it with
+    /// [`FlatLeaf::device_write`].
+    #[inline(always)]
+    pub(super) fn device_store(
+        &self,
+        rel: u64,
+        width: Width,
+    ) -> Option<(&FlatLeaf, &Arc<dyn MemOps>, RegionId, u64)> {
+        let l = match &self.write_to {
+            Some(l) => &**l,
+            None => match &self.kind {
+                EntryKind::Single(l) => l,
+                EntryKind::Combine { .. } => return None,
+            },
+        };
+        let FlatTarget::Io(ops, id) = &l.target else {
+            return None;
+        };
+        if l.period != 0 || self.len.saturating_sub(rel) < width.bytes() {
+            return None;
+        }
+        Some((l, ops, *id, l.offset().wrapping_add(rel)))
+    }
+
     /// How many times a [`CombinePolicy::Conflict`] range saw more than one
     /// responder.
     #[must_use]
@@ -972,6 +1027,7 @@ impl FlatEntry {
     /// converts from its own [`AccessConstraints`], and
     /// [`FlatEntry::write_endian`] is what a caller that has to know the order
     /// before it has the bytes should ask.
+    #[inline]
     pub fn write_value(&self, rel: u64, width: Width, value: u64, attrs: MemAttrs) -> MemResult {
         // Both single-destination shapes take the value straight to the leaf,
         // and the leaf converts from the constraints it reads anyway.
