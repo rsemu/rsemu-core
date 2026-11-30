@@ -33,7 +33,9 @@
 //! [`MemAttrs::debug`] store — the same absence of one. That holds because the
 //! map contains only what [`FlatEntry::quick_load`] and
 //! [`FlatEntry::quick_store`] already answer without consulting anything but
-//! the leaf, and makes the same final call they make. Concretely an entry is
+//! the leaf, and makes the same final call they make
+//! (`RamStore::read_value` or `write_value`, at the leaf's offset plus the
+//! distance into the entry, in the leaf's byte order). Concretely an entry is
 //! in the map only if it is a single leaf that is RAM or ROM, whose window
 //! does not repeat, whose constraints accept every width at any alignment
 //! from any master, and — the one condition the in-space quick path does not
@@ -59,10 +61,37 @@
 //! observe the difference; a caller that needs the guard's exclusion — a
 //! snapshot — takes the guard.
 //!
+//! # The span an access hit last
+//!
+//! Finding the span is a table lookup and a scan, and a master asks for the
+//! same one again and again: every fetch lands in the store the last fetch
+//! did, and nearly every load in the store the last load did. So the cache
+//! remembers, **per kind of access** — fetch, load, store — where the last
+//! one landed ([`Last`]), and an access that falls inside that span again is
+//! one subtract and one compare away from its store. Three memos rather than
+//! one because the kinds interleave: an instruction is fetched from flash and
+//! then loads from RAM, and one memo for both would miss on every access.
+//!
+//! A memo is filled only by an access of its own kind that the map *served*,
+//! so it never has a permission left to check, and it names a span of the map
+//! this cache holds and nothing else — it is dropped with that map, on the
+//! generation compare every access makes first. It can therefore be wrong
+//! only as the map can, which is the next section.
+//!
 //! # No `unsafe`
 //!
 //! Stores are reached by offset through their own bounds-checked accessors,
-//! never through a host pointer (`ROADMAP.md` §11.2).
+//! never through a host pointer (`ROADMAP.md` §11.2). A memo is an index into
+//! the map's spans, bounds-checked like any other, not a reference into it.
+//!
+//! That index is why each cache also keeps its own handle on every store of
+//! the map (`AccessCache::held`), taken once per refill. Through the shared
+//! map a hit was three dependent loads from the cache to the store — the map,
+//! its span list, the span — and a test that there was a map at all; through
+//! the cache's own list it is one. Remembering the store *in* the memo would
+//! be one fewer still, and would make every change of span a pair of locked
+//! reference-count updates on a word every other master shares, which is the
+//! cost this type exists to remove.
 //!
 //! [`AddressSpace::read`]: super::AddressSpace::read
 //! [`AddressSpace::write`]: super::AddressSpace::write
@@ -79,7 +108,7 @@ use super::{AddressSpace, FlatTarget, FlatView, MemAttrs, MemResult, Perms, RamS
 use crate::core::value::{Endian, Width};
 
 /// The memory behind one [`Span`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Store {
     /// Writable memory.
     Ram(Arc<RamStore>),
@@ -110,6 +139,76 @@ impl Spanned for Span {
     #[inline(always)]
     fn span(&self) -> (u64, u64) {
         (self.start, self.len)
+    }
+}
+
+/// Where one kind of access landed last: a span of the [`QuickMap`] its
+/// [`AccessCache`] holds, with what an access needs of it copied out.
+///
+/// Derived twice over — from a map that is itself derived — and valid for
+/// exactly as long as that map is the cache's: [`AccessCache::refill`] and
+/// [`AccessCache::clear`] drop every one.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Last {
+    /// First guest address of the span.
+    start: u64,
+    /// At how many addresses, counted from `start`, an access of the widest
+    /// width fits whole: the span's length less seven. Zero for a memo that
+    /// remembers nothing, and for a span shorter than a doubleword.
+    ///
+    /// The length would do, and cost a subtract, a clamp and a compare per
+    /// access where this costs the compare — see [`Last::holds`].
+    reach: u64,
+    /// The span's store offset less its guest address, so that the offset of
+    /// a byte is its address plus this — in wrapping arithmetic, where it is
+    /// the same sum as `offset + (addr - start)`.
+    bias: u64,
+    /// Which span of the map.
+    index: usize,
+    endian: Endian,
+}
+
+impl Last {
+    /// Nothing remembered.
+    const NONE: Last = Last {
+        start: 0,
+        reach: 0,
+        bias: 0,
+        index: 0,
+        endian: Endian::Little,
+    };
+}
+
+impl Default for Last {
+    fn default() -> Last {
+        Last::NONE
+    }
+}
+
+impl Last {
+    /// Remember `span`, which is number `index` of its map.
+    #[inline(always)]
+    fn of(span: &Span, index: usize) -> Last {
+        Last {
+            start: span.start,
+            reach: span.len.saturating_sub(Width::U64.bytes() - 1),
+            bias: span.offset.wrapping_sub(span.start),
+            index,
+            endian: span.endian,
+        }
+    }
+
+    /// Whether an access of **any** width at `addr` is inside the span.
+    ///
+    /// Deliberately not "whether *this* access is": that needs the width,
+    /// and so a subtract and a clamp before the compare, on every access, to
+    /// serve the last seven bytes of a region. This is one subtract and one
+    /// compare — an address below `start` wraps past any reach — and what it
+    /// turns away is looked up in the map as a first access would be, which
+    /// is where the exact test lives ([`QuickMap::find`]).
+    #[inline(always)]
+    fn holds(&self, addr: u64) -> bool {
+        addr.wrapping_sub(self.start) < self.reach
     }
 }
 
@@ -160,41 +259,23 @@ impl QuickMap {
         QuickMap { spans, buckets }
     }
 
-    /// The span holding all `width` bytes at `addr`, and how far in.
-    #[inline(always)]
-    fn at(&self, addr: u64, width: Width) -> Option<(&Span, u64)> {
-        let span = self.spans.get(self.buckets.find(&self.spans, addr)?)?;
-        let rel = addr.wrapping_sub(span.start);
-        (span.len.saturating_sub(rel) >= width.bytes()).then_some((span, rel))
-    }
-
-    /// `FlatEntry::quick_load`, from the map: the load, or `None` for
-    /// anything the space has to decide.
-    #[inline(always)]
-    pub(super) fn load(&self, addr: u64, width: Width, attrs: MemAttrs) -> Option<MemResult<u64>> {
-        let (span, rel) = self.at(addr, width)?;
-        if !span.perms.contains(attrs.read_perm()) {
-            return None;
-        }
-        let off = span.offset.wrapping_add(rel);
-        Some(match &span.store {
-            Store::Ram(s) => s.read_value(off, width, span.endian),
-            Store::Rom(s) => s.read_value(off, width, span.endian),
-        })
-    }
-
-    /// `FlatEntry::quick_store`, from the map: where the store lands, or
+    /// The span holding all `width` bytes at `addr`, if it answers an access
+    /// that needs `need` — as a memo, for the accesses that follow this one.
     /// `None` for anything the space has to decide.
+    ///
+    /// [`FlatEntry::quick_load`](super::FlatEntry) and `quick_store`, from the
+    /// map: the same three tests — one plain store, the whole access inside
+    /// it, the permission granted — on the same numbers, since a span *is*
+    /// its entry's `start`, `len`, `quick` permissions and fixed offset.
     #[inline(always)]
-    pub(super) fn store(&self, addr: u64, width: Width) -> Option<(&RamStore, u64, Endian)> {
-        let (span, rel) = self.at(addr, width)?;
-        if !span.perms.contains(Perms::WRITE) {
+    pub(super) fn find(&self, addr: u64, width: Width, need: Perms) -> Option<Last> {
+        let index = self.buckets.find(&self.spans, addr)?;
+        let span = self.spans.get(index)?;
+        let rel = addr.wrapping_sub(span.start);
+        if span.len.saturating_sub(rel) < width.bytes() || !span.perms.contains(need) {
             return None;
         }
-        match &span.store {
-            Store::Ram(s) => Some((s, span.offset.wrapping_add(rel), span.endian)),
-            Store::Rom(_) => None,
-        }
+        Some(Last::of(span, index))
     }
 }
 
@@ -205,8 +286,9 @@ impl QuickMap {
 /// header of `core/space/cache.rs` argues — for a master that issues many of
 /// them: a CPU core's fetches, loads and stores. What a hit skips is the
 /// topology guard.
-/// What a miss costs is the generation compare and one failed lookup before
-/// the space is asked exactly as it would have been.
+/// What a miss costs is the generation compare, a memo that does not match
+/// and one failed lookup before the space is asked exactly as it would have
+/// been.
 ///
 /// # Holding one
 ///
@@ -233,6 +315,16 @@ pub struct AccessCache {
     pub(super) generation: u64,
     /// The address of the space `map` belongs to.
     space: usize,
+    /// The store behind each span of `map`, in the map's order: what a memo's
+    /// index is an index into. Empty exactly when `map` is `None`.
+    held: Vec<Store>,
+    /// Where the last load `map` served landed.
+    loads: Last,
+    /// The same for the last fetch: a span that grants [`Perms::EXEC`].
+    fetches: Last,
+    /// The same for the last store: a span of RAM that grants
+    /// [`Perms::WRITE`].
+    stores: Last,
 }
 
 impl Clone for AccessCache {
@@ -249,6 +341,10 @@ impl AccessCache {
             map: None,
             generation: 0,
             space: 0,
+            held: Vec::new(),
+            loads: Last::NONE,
+            fetches: Last::NONE,
+            stores: Last::NONE,
         }
     }
 
@@ -280,14 +376,35 @@ impl AccessCache {
         width: Width,
         attrs: MemAttrs,
     ) -> MemResult<u64> {
-        if let Some(map) = self.map(space)
-            && let Some(res) = map.load(addr, width, attrs)
-        {
-            return res;
+        self.validate(space);
+        let need = attrs.read_perm();
+        let last = if need.contains(Perms::EXEC) {
+            &mut self.fetches
+        } else {
+            &mut self.loads
+        };
+        if !last.holds(addr) {
+            // Another span — or none: a device, a region with rules, a hole,
+            // a straddle, a refused permission, a space in the middle of a
+            // retopology. The memo is left on the span it had, since a load
+            // from a register says nothing about where the next one lands.
+            match self
+                .map
+                .as_deref()
+                .and_then(|map| map.find(addr, width, need))
+            {
+                Some(found) => *last = found,
+                None => return space.read(addr, width, attrs),
+            }
         }
-        // A device, a region with rules, a hole, a straddle, a refused
-        // permission — or a space in the middle of a retopology.
-        space.read(addr, width, attrs)
+        let off = addr.wrapping_add(last.bias);
+        match self.held.get(last.index) {
+            Some(Store::Ram(s)) => s.read_value(off, width, last.endian),
+            Some(Store::Rom(s)) => s.read_value(off, width, last.endian),
+            // Unreachable — a memo names a span of this map — and answered
+            // rather than asserted: the space is always right.
+            None => space.read(addr, width, attrs),
+        }
     }
 
     /// [`AddressSpace::write`](super::AddressSpace::write), made straight
@@ -311,30 +428,43 @@ impl AccessCache {
         value: u64,
         attrs: MemAttrs,
     ) -> MemResult {
-        if let Some(map) = self.map(space)
-            && let Some((store, off, endian)) = map.store(addr, width)
-        {
-            if attrs.debug {
-                return store.write_value(off, width, value, endian);
+        self.validate(space);
+        let total = width.bytes();
+        let last = &mut self.stores;
+        if !last.holds(addr) {
+            match self
+                .map
+                .as_deref()
+                .and_then(|map| map.find(addr, width, Perms::WRITE))
+            {
+                Some(found) => *last = found,
+                None => return space.write(addr, width, value, attrs),
             }
-            let total = width.bytes();
-            space.monitor().note_store(addr, total);
-            let res = store.write_value(off, width, value, endian);
-            space.monitor().note_store(addr, total);
-            return res;
         }
-        space.write(addr, width, value, attrs)
+        // A span that grants `WRITE` is RAM: `FlatLeaf::quick_perms` takes
+        // the permission away from a ROM.
+        let Some(Store::Ram(store)) = self.held.get(last.index) else {
+            return space.write(addr, width, value, attrs);
+        };
+        let off = addr.wrapping_add(last.bias);
+        if attrs.debug {
+            return store.write_value(off, width, value, last.endian);
+        }
+        space.monitor().note_store(addr, total);
+        let res = store.write_value(off, width, value, last.endian);
+        space.monitor().note_store(addr, total);
+        res
     }
 
-    /// The current map of `space`, refreshed if the space has been
-    /// retopologised — or is not the one this cache last saw.
+    /// Make the map — and so every memo — the current one of `space`: a
+    /// refill if the space has been retopologised, or is not the one this
+    /// cache last saw. The check every access is linearised at.
     #[inline(always)]
-    fn map(&mut self, space: &AddressSpace) -> Option<&QuickMap> {
+    fn validate(&mut self, space: &AddressSpace) {
         if self.generation != space.generation() || self.space != core::ptr::from_ref(space).addr()
         {
             self.refill(space);
         }
-        self.map.as_deref()
     }
 
     /// Out of line on purpose: this is the miss, taken once per retopology.
@@ -342,6 +472,9 @@ impl AccessCache {
     fn refill(&mut self, space: &AddressSpace) {
         match space.quick_map() {
             Some((map, generation)) => {
+                // Every memo names a span of the map being replaced.
+                self.clear();
+                self.held = map.spans.iter().map(|s| s.store.clone()).collect();
                 self.map = Some(map);
                 self.generation = generation;
                 self.space = core::ptr::from_ref(space).addr();
@@ -350,5 +483,270 @@ impl AccessCache {
             // the space, which answers `Retry`, and the next one asks again.
             None => self.clear(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::BusError;
+    use crate::core::space::{AccessPurpose, MemOps, Region};
+
+    const AT: MemAttrs = MemAttrs::DEFAULT;
+
+    fn fetch() -> MemAttrs {
+        AT.with_purpose(AccessPurpose::FETCH)
+    }
+
+    fn filled(len: u64, byte: u8) -> Arc<RamStore> {
+        let store = Arc::new(RamStore::new(len));
+        store.fill(0, len, byte).unwrap();
+        store.clear_dirty();
+        store
+    }
+
+    #[derive(Debug)]
+    struct Dev;
+
+    impl MemOps for Dev {
+        fn read(&self, _offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+            dst.fill(0x5a);
+            Ok(())
+        }
+
+        fn write(&self, _offset: u64, _src: &[u8], _attrs: MemAttrs) -> MemResult {
+            Ok(())
+        }
+    }
+
+    /// Load, fetch and store at `addr` until each kind's memo is on the span
+    /// there, and say so.
+    fn warm(cache: &mut AccessCache, space: &AddressSpace, addr: u64) {
+        for _ in 0..2 {
+            cache.read(space, addr, Width::U32, AT).unwrap();
+            cache.read(space, addr, Width::U32, fetch()).unwrap();
+            let v = cache.read(space, addr, Width::U8, AT).unwrap();
+            cache.write(space, addr, Width::U8, v, AT).unwrap();
+        }
+        for (kind, last) in [
+            ("load", &cache.loads),
+            ("fetch", &cache.fetches),
+            ("store", &cache.stores),
+        ] {
+            assert!(last.holds(addr), "the {kind} memo is not on {addr:#x}");
+        }
+    }
+
+    /// Every address near `base`, at every width, as a load and as a fetch:
+    /// the cache against the space it fronts, values and errors both.
+    fn agree(cache: &mut AccessCache, space: &AddressSpace, base: u64, span: u64) {
+        for attrs in [AT, fetch(), MemAttrs::DEBUG] {
+            for addr in base.saturating_sub(9)..base + span + 9 {
+                for width in [Width::U8, Width::U16, Width::U32, Width::U64] {
+                    assert_eq!(
+                        cache.read(space, addr, width, attrs),
+                        space.read(addr, width, attrs),
+                        "{width:?} at {addr:#x}, {attrs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The invalidation a memo has: it goes with the map, on the generation
+    /// compare. Each retopology here leaves the stale memo *wrong* in a
+    /// different way — its index names another store, its reach covers bytes
+    /// that are gone, its permission has been withdrawn — so an access that
+    /// trusted it would be seen.
+    #[test]
+    fn a_memo_does_not_outlive_the_map_it_indexes() {
+        let space = AddressSpace::new("mem", 32);
+        let (a, low) = (filled(0x100, 0xaa), filled(0x100, 0x11));
+        let mut cache = AccessCache::new();
+        let id = space
+            .topology()
+            .map(Region::ram("a", a.clone()), 0x1000)
+            .unwrap();
+        warm(&mut cache, &space, 0x1010);
+
+        // A store mapped *below*: the span at 0x1000 is now the map's second,
+        // and index 0 is another store altogether.
+        let low_id = space
+            .topology()
+            .map(Region::ram("low", low.clone()), 0x800)
+            .unwrap();
+        assert_eq!(cache.read(&space, 0x1010, Width::U16, AT), Ok(0xaaaa));
+        assert_eq!(cache.read(&space, 0x1010, Width::U16, fetch()), Ok(0xaaaa));
+        cache.write(&space, 0x1010, Width::U8, 0x77, AT).unwrap();
+        assert_eq!(a.read_u8(0x10), Ok(0x77));
+        assert_eq!(low.read_u8(0x10), Ok(0x11), "the store went to index 0");
+        assert_eq!(low.dirty_page_count(), 0);
+        warm(&mut cache, &space, 0x1010);
+
+        // The same address over a shorter store: the old reach runs past it.
+        let short = filled(0x10, 0xcc);
+        let id = {
+            let mut t = space.topology();
+            t.unmap(id).unwrap();
+            t.unmap(low_id).unwrap();
+            t.map(Region::ram("short", short), 0x1000).unwrap()
+        };
+        for attrs in [AT, fetch()] {
+            assert_eq!(
+                cache.read(&space, 0x1010, Width::U16, attrs),
+                Err(BusError::Unassigned)
+            );
+        }
+        assert_eq!(
+            cache.write(&space, 0x1010, Width::U8, 1, AT),
+            Err(BusError::Unassigned)
+        );
+        assert_eq!(a.read_u8(0x10), Ok(0x77), "the unmapped store was written");
+        warm(&mut cache, &space, 0x1000);
+
+        // The same store, read-only: each memo was filled under a permission
+        // the mapping no longer grants.
+        space.topology().reprotect(id, Perms::READ).unwrap();
+        assert_eq!(cache.read(&space, 0x1000, Width::U8, AT), Ok(0xcc));
+        assert_eq!(
+            cache.read(&space, 0x1000, Width::U8, fetch()),
+            space.read(0x1000, Width::U8, fetch())
+        );
+        assert!(space.read(0x1000, Width::U8, fetch()).is_err());
+        assert_eq!(
+            cache.write(&space, 0x1000, Width::U8, 2, AT),
+            Err(BusError::Protected)
+        );
+        agree(&mut cache, &space, 0x1000, 0x10);
+    }
+
+    /// The other two things that replace the map: being handed another space
+    /// that stands at the same generation, and being cleared. A clone starts
+    /// with nothing.
+    #[test]
+    fn a_memo_is_dropped_on_another_space_a_clear_and_a_clone() {
+        let make = |byte: u8, at: u64| {
+            let space = AddressSpace::new("mem", 32);
+            let store = filled(0x100, byte);
+            let mut t = space.topology();
+            // A second store, on the far side in each, so the spans the two
+            // spaces have at `0x1000` do not share an index either.
+            t.map(Region::ram("pad", filled(0x100, 0xee)), at).unwrap();
+            t.map(Region::ram("ram", store.clone()), 0x1000).unwrap();
+            drop(t);
+            (space, store)
+        };
+        let ((one, s1), (two, s2)) = (make(0x11, 0x800), make(0x22, 0x1800));
+        assert_eq!(one.generation(), two.generation());
+        let mut cache = AccessCache::new();
+        for round in 0..3u8 {
+            warm(&mut cache, &one, 0x1040);
+            assert_eq!(cache.read(&two, 0x1040, Width::U8, AT), Ok(0x22));
+            assert_eq!(cache.read(&two, 0x1040, Width::U8, fetch()), Ok(0x22));
+            cache
+                .write(&two, 0x1041 + u64::from(round), Width::U8, 0x33, AT)
+                .unwrap();
+            assert_eq!(s2.read_u8(0x41 + u64::from(round)), Ok(0x33));
+            assert_eq!(s1.read_u8(0x41 + u64::from(round)), Ok(0x11));
+        }
+        warm(&mut cache, &one, 0x1040);
+        let copy = cache.clone();
+        for c in [&copy, &{
+            cache.clear();
+            cache
+        }] {
+            assert!(c.map.is_none() && c.held.is_empty() && c.generation == 0);
+            for last in [&c.loads, &c.fetches, &c.stores] {
+                assert_eq!(last.reach, 0, "a memo survived");
+            }
+        }
+    }
+
+    /// A memo answers for the span's interior and turns away its last seven
+    /// bytes, which the map then serves exactly: the access that fits is
+    /// made, the one that runs off the end is the space's to refuse, and a
+    /// span too short for a memo at all is still served.
+    #[test]
+    fn the_end_of_a_span_is_served_by_the_map_not_the_memo() {
+        let space = AddressSpace::new("mem", 32);
+        {
+            let mut t = space.topology();
+            let ram = Arc::new(RamStore::new(0x40));
+            for i in 0..0x40 {
+                ram.write_u8(i, 0x80 | i as u8).unwrap();
+            }
+            t.map(Region::ram("ram", ram), 0x1000).unwrap();
+            // Hard against it: a device, so a straddle has a far side.
+            t.map(Region::io("dev", 0x40, Arc::new(Dev)), 0x1040)
+                .unwrap();
+            // And a store no doubleword fits in.
+            t.map(Region::ram("tiny", filled(5, 0x3c)), 0x2000).unwrap();
+        }
+        let mut cache = AccessCache::new();
+        warm(&mut cache, &space, 0x1010);
+        assert!(cache.loads.holds(0x1038) && !cache.loads.holds(0x1039));
+        assert!(!cache.loads.holds(0xfff), "below the span");
+        for _ in 0..2 {
+            agree(&mut cache, &space, 0x1000, 0x80);
+            agree(&mut cache, &space, 0x2000, 5);
+        }
+        assert_eq!(cache.read(&space, 0x103c, Width::U32, AT), Ok(0xbfbe_bdbc));
+        assert_eq!(cache.read(&space, 0x2001, Width::U32, AT), Ok(0x3c3c_3c3c));
+        assert_eq!(cache.loads.reach, 0, "a five-byte span has no reach");
+        // Stores too: the last byte of each, and one that would straddle.
+        cache.write(&space, 0x103f, Width::U8, 0x01, AT).unwrap();
+        cache.write(&space, 0x2004, Width::U8, 0x02, AT).unwrap();
+        assert_eq!(space.read(0x103f, Width::U8, AT), Ok(0x01));
+        assert_eq!(space.read(0x2004, Width::U8, AT), Ok(0x02));
+        assert_eq!(
+            cache.write(&space, 0x2004, Width::U16, 0, AT),
+            space.write(0x2004, Width::U16, 0, AT)
+        );
+    }
+
+    /// A memo is per kind and is filled only by an access of its kind that
+    /// was served, so a span that grants one permission never answers for
+    /// another through it.
+    #[test]
+    fn a_memo_answers_only_for_the_kind_that_filled_it() {
+        let space = AddressSpace::new("mem", 32);
+        let (ro, rx) = (filled(0x100, 0x44), filled(0x100, 0x55));
+        {
+            let mut t = space.topology();
+            t.map_with_perms(Region::ram("ro", ro.clone()), 0x1000, Perms::READ)
+                .unwrap();
+            t.map_with_perms(Region::ram("rx", rx.clone()), 0x2000, Perms::RX)
+                .unwrap();
+        }
+        let mut cache = AccessCache::new();
+        for _ in 0..3 {
+            // Loaded, so the load memo is on it — and neither other kind may
+            // use that.
+            assert_eq!(cache.read(&space, 0x1020, Width::U8, AT), Ok(0x44));
+            assert!(cache.loads.holds(0x1020));
+            assert_eq!(
+                cache.read(&space, 0x1020, Width::U8, fetch()),
+                Err(BusError::Protected)
+            );
+            assert_eq!(
+                cache.write(&space, 0x1020, Width::U8, 0, AT),
+                Err(BusError::Protected)
+            );
+            // A debug fetch is a read, and takes the load memo.
+            let debug_fetch = MemAttrs::DEBUG.with_purpose(AccessPurpose::FETCH);
+            assert_eq!(cache.read(&space, 0x1020, Width::U8, debug_fetch), Ok(0x44));
+            // Fetched and loaded; still not stored.
+            assert_eq!(cache.read(&space, 0x2020, Width::U8, fetch()), Ok(0x55));
+            assert_eq!(cache.read(&space, 0x2020, Width::U8, AT), Ok(0x55));
+            assert!(cache.fetches.holds(0x2020) && cache.loads.holds(0x2020));
+            assert_eq!(
+                cache.write(&space, 0x2020, Width::U8, 0, AT),
+                Err(BusError::Protected)
+            );
+        }
+        assert_eq!(cache.stores.reach, 0, "nothing here takes a store");
+        assert!(!cache.fetches.holds(0x1020));
+        assert_eq!((ro.read_u8(0x20), rx.read_u8(0x20)), (Ok(0x44), Ok(0x55)));
+        assert_eq!(ro.dirty_page_count() + rx.dirty_page_count(), 0);
     }
 }

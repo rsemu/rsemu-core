@@ -3578,24 +3578,23 @@ fn an_access_cache_is_the_space_to_its_master() {
     // And it is the *cache* answering where it should be, not the fallback
     // being right behind it: the map holds exactly the plain stores.
     let map = cache.map.as_deref().expect("the cache was used");
-    let at = MemAttrs::DEFAULT;
-    let fetch = at.with_purpose(AccessPurpose::FETCH);
+    let serves = |a: u64, width: Width, need: Perms| map.find(a, width, need).is_some();
     for a in [
         0x000, 0x100, 0x200, 0x300, 0x400, 0x500, 0x900, 0xa00, 0x1100,
     ] {
-        assert!(map.load(a, Width::U32, at).is_some(), "{a:#x} is a store");
+        assert!(serves(a, Width::U32, Perms::READ), "{a:#x} is a store");
     }
     for a in [0x600, 0x700, 0x800, 0xb00, 0xc00, 0xd00, 0xe00, 0xf00] {
-        assert!(map.load(a, Width::U32, at).is_none(), "{a:#x} is not");
+        assert!(!serves(a, Width::U32, Perms::READ), "{a:#x} is not");
     }
-    assert!(map.load(0x400, Width::U16, fetch).is_none(), "r-- fetched");
-    assert!(map.load(0x500, Width::U16, fetch).is_some(), "r-x fetched");
-    assert!(map.load(0x03d, Width::U32, at).is_none(), "a straddle");
+    assert!(!serves(0x400, Width::U16, Perms::EXEC), "r-- fetched");
+    assert!(serves(0x500, Width::U16, Perms::EXEC), "r-x fetched");
+    assert!(!serves(0x03d, Width::U32, Perms::READ), "a straddle");
     for a in [0x000, 0x100, 0x900] {
-        assert!(map.store(a, Width::U32).is_some(), "{a:#x} takes a store");
+        assert!(serves(a, Width::U32, Perms::WRITE), "{a:#x} takes a store");
     }
     for a in [0x200, 0x400, 0x500, 0x600, 0xa00, 0xc00, 0xd00, 0x1100] {
-        assert!(map.store(a, Width::U32).is_none(), "{a:#x} does not");
+        assert!(!serves(a, Width::U32, Perms::WRITE), "{a:#x} does not");
     }
 }
 
@@ -3776,12 +3775,14 @@ fn an_access_cache_keeps_stores_alive_and_devices_not() {
         t.unmap(dev_id).unwrap();
     }
     // The stale map still holds the store — merely stale, never dangling —
-    // and never held the device.
+    // and never held the device. Two handles beside this test's own: the
+    // map's, and the one the cache keeps for itself so that a hit does not
+    // go through the map.
     assert!(
         weak_device.upgrade().is_none(),
         "the cache kept a device alive"
     );
-    assert_eq!(Arc::strong_count(&store), 2);
+    assert_eq!(Arc::strong_count(&store), 3);
     cache.clear();
     assert_eq!(Arc::strong_count(&store), 1);
 }
