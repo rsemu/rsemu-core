@@ -1113,6 +1113,26 @@ impl ClockForest {
         Ok(self.osc(osc)?.units)
     }
 
+    /// Where the tree's current conversion segment begins: the unit position
+    /// and the timeline instant its unit rate took effect at (`(0, 0)` until
+    /// the first rescale).
+    ///
+    /// Every timeline instant the tree reports is counted from this anchor —
+    /// the exact floor of `base_time + (units - base_units) / rate` — so two
+    /// trees at the same unit position but on different anchors can report
+    /// instants one 2⁻⁶⁴-second unit apart. That makes it architectural for a
+    /// snapshot: a device's event at a tick is placed on the timeline through
+    /// it, and a unit decides on which side of a round boundary the event
+    /// falls ([`ClockForest::restore_conversion_anchor`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ClockError::UnknownOscillator`] if the handle is not from this forest.
+    pub fn conversion_anchor(&self, osc: OscillatorId) -> ClockResult<(u64, u128)> {
+        let o = self.osc(osc)?;
+        Ok((o.base_units, o.base_time))
+    }
+
     /// The tree's unit-tick rate, in Hz.
     ///
     /// # Errors
@@ -1610,6 +1630,47 @@ impl ClockForest {
         // which is what keeps the error from growing after the restore.
         let num = o.unit_rate.num() as u128;
         o.residual = (units as u128)
+            .checked_mul(o.rem)
+            .ok_or_else(|| o.overflow("global timeline"))?
+            % num;
+        Ok(())
+    }
+
+    /// Puts back the anchor of a tree's conversion segment
+    /// ([`ClockForest::conversion_anchor`]), recomputing the tree's timeline
+    /// position and residual from it as the saved tree had them.
+    ///
+    /// For snapshot restore, after [`ClockForest::restore_unit_position`],
+    /// which from the unit position alone can only anchor the segment at
+    /// zero. That is the right timeline to within one 2⁻⁶⁴-second unit — and
+    /// the unit is enough to move a device's event across a round boundary,
+    /// so that the restored machine plans a round more or fewer than the saved
+    /// one did and its round-robin cursor parts from the saved machine's.
+    ///
+    /// # Errors
+    ///
+    /// [`ClockError::UnknownOscillator`]; [`ClockError::Overflow`] for an
+    /// anchor past the tree's position, which no tree reaches.
+    pub fn restore_conversion_anchor(
+        &mut self,
+        osc: OscillatorId,
+        base_units: u64,
+        base_time: u128,
+    ) -> ClockResult<()> {
+        let o = self
+            .oscillators
+            .get_mut(osc.index())
+            .ok_or(ClockError::UnknownOscillator(osc))?;
+        if base_units > o.units {
+            return Err(o.overflow("conversion anchor"));
+        }
+        o.base_units = base_units;
+        o.base_time = base_time;
+        o.time = o.time_for_units(o.units)?;
+        // `accumulate` restarted the residual at zero at the anchor and has
+        // carried the remainder of every unit since.
+        let num = o.unit_rate.num() as u128;
+        o.residual = u128::from(o.units - base_units)
             .checked_mul(o.rem)
             .ok_or_else(|| o.overflow("global timeline"))?
             % num;
@@ -2531,6 +2592,89 @@ mod tests {
             g.ticks(cpu2).unwrap(),
             f.ticks(cpu).unwrap(),
             "the restored forest lost the phase it was part way through"
+        );
+    }
+
+    /// A restore keeps the conversion anchor of a tree re-rated since it
+    /// started, not only its counters.
+    ///
+    /// The re-rating rescales the tree's units and starts a conversion
+    /// segment at the instant already reached, which is itself a floor; the
+    /// instants of the segment are counted from it. A restore from the
+    /// counters alone counts them from zero instead, and lands up to a unit
+    /// away — which put a device's event on the other side of a round
+    /// boundary, and a restored STM32WB one round ahead of the machine it was
+    /// saved from.
+    #[test]
+    fn a_restore_keeps_the_conversion_anchor_of_a_re_rated_tree() {
+        // Run, re-rate (2/3 rescales the tree's units), run on.
+        let original = |before: u64| {
+            let (mut f, _m, cpu, ppu) = nes();
+            f.advance_domain(ppu, before).unwrap();
+            f.set_rating(cpu, 2, 3).unwrap();
+            f.advance_domain(ppu, 1_000_003).unwrap();
+            (f, cpu, ppu)
+        };
+        let restore = |(f, cpu, ppu): &(ClockForest, DomainId, DomainId), anchor: bool| {
+            let osc = f.root_of(*cpu).unwrap();
+            let (mut g, _m2, cpu2, ppu2) = nes();
+            let osc2 = g.root_of(cpu2).unwrap();
+            // What a machine's load does first: its devices ask for the
+            // ratings the snapshot was taken with.
+            g.set_rating(cpu2, 2, 3).unwrap();
+            g.restore_unit_position(osc2, f.unit_position(osc).unwrap())
+                .unwrap();
+            g.restore_ticks(cpu2, f.ticks(*cpu).unwrap()).unwrap();
+            g.restore_ticks(ppu2, f.ticks(*ppu).unwrap()).unwrap();
+            if anchor {
+                let (units, time) = f.conversion_anchor(osc).unwrap();
+                g.restore_conversion_anchor(osc2, units, time).unwrap();
+            }
+            (g, osc2, cpu2, ppu2)
+        };
+        // A run whose anchor's floor a restore from the counters alone gets
+        // wrong: its timeline comes back a unit off.
+        let before = (1..2_000)
+            .find(|&n| {
+                let o = original(n);
+                let (g, osc2, _, _) = restore(&o, false);
+                g.global_time(osc2).unwrap() != o.0.global_time(o.0.root_of(o.1).unwrap()).unwrap()
+            })
+            .expect("a re-rated tree that a restore from its counters gets wrong");
+        let o = original(before);
+        let (mut g, osc2, cpu2, ppu2) = restore(&o, true);
+        let (mut f, cpu, ppu) = o;
+        let osc = f.root_of(cpu).unwrap();
+        assert_ne!(
+            f.conversion_anchor(osc).unwrap(),
+            (0, 0),
+            "re-rated: a segment of its own"
+        );
+        assert_eq!(
+            g.conversion_anchor(osc2).unwrap(),
+            f.conversion_anchor(osc).unwrap()
+        );
+        assert_eq!(g.global_time(osc2).unwrap(), f.global_time(osc).unwrap());
+        // A domain that was not re-rated has its phase from the tree (the
+        // re-rated one's is `restore_ticks`'s to keep, and it does not yet).
+        let next = f.ticks(ppu).unwrap() + 1_001;
+        assert_eq!(
+            g.global_time_of_tick(ppu2, next).unwrap(),
+            f.global_time_of_tick(ppu, next).unwrap()
+        );
+        // And it stays exact: the residual came back with it.
+        let mut rng = Lcg(7);
+        for _ in 0..1_000 {
+            let n = rng.next() % 4_099;
+            f.advance_domain(ppu, n).unwrap();
+            g.advance_domain(ppu2, n).unwrap();
+            assert_eq!(g.global_time(osc2).unwrap(), f.global_time(osc).unwrap());
+            assert_eq!(g.ticks(ppu2).unwrap(), f.ticks(ppu).unwrap());
+        }
+        let _ = (cpu2, cpu);
+        assert!(
+            g.restore_conversion_anchor(osc2, u64::MAX, 0).is_err(),
+            "an anchor past the tree"
         );
     }
 

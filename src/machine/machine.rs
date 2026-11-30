@@ -1388,11 +1388,33 @@ fn save_clocks(forest: &ClockForest, sink: &mut impl Sink) -> Result<()> {
             Err(e) => Some(Err(e)),
         })
         .collect::<core::result::Result<_, _>>()?;
-    if !leads.is_empty() {
+    // Conversion anchors, only when a tree has one: where each tree's current
+    // unit rate took effect (`ClockForest::conversion_anchor`). The timeline
+    // instant of every tick is counted from it, and a restore that anchored
+    // the tree at zero would place a device's event up to a 2⁻⁶⁴-second unit
+    // away from where the saved machine had it — across a round boundary,
+    // now and then, so that the two plan different rounds. Absent is *every
+    // tree anchored at zero*: a machine whose clocks were never re-rated, and
+    // every snapshot a build before this one wrote. The lead section comes
+    // first, written empty when there are anchors and no leads, so a reader
+    // knows which section it is looking at.
+    let anchors: Vec<(u64, u128)> = forest
+        .oscillators()
+        .map(|osc| forest.conversion_anchor(osc))
+        .collect::<core::result::Result<_, _>>()?;
+    let anchored = anchors.iter().any(|&a| a != (0, 0));
+    if !leads.is_empty() || anchored {
         sink.write_seq_len(leads.len() as u64)?;
         for (index, lead) in leads {
             sink.write_u64(index)?;
             sink.write_u64(lead)?;
+        }
+    }
+    if anchored {
+        sink.write_seq_len(anchors.len() as u64)?;
+        for (units, time) in anchors {
+            sink.write_u64(units)?;
+            sink.write_u128(time)?;
         }
     }
     Ok(())
@@ -1439,6 +1461,22 @@ fn load_clocks<'a>(forest: &mut ClockForest, src: &mut impl Source<'a>) -> Resul
                     ))
                 })?;
             forest.restore_lead(*id, src.read_u64()?)?;
+        }
+    }
+    // The optional anchor section, after the lead section when a tree had
+    // one (see `save_clocks`).
+    if src.remaining() > 0 {
+        let oscillators: Vec<_> = forest.oscillators().collect();
+        let count = src.read_seq_len(24)? as usize;
+        if count != oscillators.len() {
+            return Err(Error::State(format!(
+                "snapshot anchors {count} oscillators, this machine has {}",
+                oscillators.len()
+            )));
+        }
+        for osc in oscillators {
+            let units = src.read_u64()?;
+            forest.restore_conversion_anchor(osc, units, src.read_u128()?)?;
         }
     }
     Ok(())
