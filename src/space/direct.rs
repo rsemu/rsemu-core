@@ -164,8 +164,17 @@ struct Slot {
     page: u64,
     /// The topology generation the answer was taken under.
     generation: u64,
-    /// The permission the answer was taken for.
-    need: Perms,
+    /// What a read of the page may be checked for and still be served from
+    /// `span`: the permissions of the mapping behind it, less
+    /// [`Perms::WRITE`] — the span cannot write — and nothing at all for a
+    /// page with no span.
+    ///
+    /// Not "the permission the slot was filled for", which is what this was:
+    /// a page then had one answer for a fetch and another for a load, and a
+    /// literal pool beside the code that reads it refilled the slot on every
+    /// access. Whether a page is plain memory does not depend on who asks;
+    /// only whether they may read it does, and that is this one test.
+    grants: Perms,
     /// The store behind the page, or `None` for a page that has to keep
     /// taking [`AddressSpace::read`](super::AddressSpace::read) — which is
     /// worth remembering too, or every access to a device page would probe
@@ -190,24 +199,25 @@ impl Slot {
 ///
 /// # Where it stops paying
 ///
-/// Two access patterns evict a slot on every access, and both are ordinary:
-///
-/// * **Two hot pages with one index.** The table is direct-mapped on the low
-///   six bits of the page number. A microcontroller's flash and RAM both
-///   start on a large power-of-two boundary, so its program counter and its
-///   stack are in pages that differ only above those bits.
-/// * **A fetch and a load of the same page.** A slot is filled for one
-///   permission and a literal pool is *loaded* from the page the code beside
-///   it is *fetched* from.
+/// One access pattern evicts a slot on every access, and it is ordinary:
+/// **two hot pages with one index.** The table is direct-mapped on the low
+/// six bits of the page number. A microcontroller's flash and RAM both start
+/// on a large power-of-two boundary, so its program counter and its stack
+/// are in pages that differ only above those bits.
 ///
 /// Each refill is a guarded probe of the space, so the cache is then several
-/// times dearer than not having one: `benches/space_access.rs` measures
-/// 21 ns an access for either pattern against 3.1 for a hit and 11.5 for a
-/// plain [`AddressSpace::read`]. [`AccessCache`](super::AccessCache) keeps
-/// whole regions rather than pages, checks the permission per access rather
-/// than per fill, and also stores; it has neither pattern, and is what a new
-/// adopter should reach for. This type stays for the holder that wants the
-/// [`DirectSpan`] itself, to index many bytes of one page in a row.
+/// times dearer than not having one: 290 host instructions an access against
+/// 70 for a hit and 170 for a plain [`AddressSpace::read`].
+///
+/// There used to be a second: a fetch and a load of the same page, which a
+/// literal pool beside the code that reads it does all day. A slot was
+/// filled for one permission; it now records what the mapping grants and
+/// serves either.
+///
+/// [`AccessCache`](super::AccessCache) keeps whole regions rather than pages,
+/// so it has no table to collide in at all, and it also stores; it is what a
+/// new adopter should reach for. This type stays for the holder that wants
+/// the [`DirectSpan`] itself, as something to keep.
 ///
 /// Per master and not shared: the holder passes the same space every time.
 /// A cache that has been used with one space and is handed another would
@@ -224,6 +234,10 @@ impl Slot {
 pub struct ReadCache {
     /// Empty until the first read, so constructing a core allocates nothing.
     slots: Vec<Slot>,
+    /// How many times a slot has been filled, for the tests that pin which
+    /// access patterns do not refill.
+    #[cfg(test)]
+    fills: u32,
 }
 
 impl Clone for ReadCache {
@@ -243,7 +257,11 @@ impl ReadCache {
     /// An empty cache.
     #[must_use]
     pub const fn new() -> ReadCache {
-        ReadCache { slots: Vec::new() }
+        ReadCache {
+            slots: Vec::new(),
+            #[cfg(test)]
+            fills: 0,
+        }
     }
 
     /// Forget everything. Never needed for correctness within one space — a
@@ -307,33 +325,39 @@ impl ReadCache {
         let fresh = self
             .slots
             .get(index)
-            .is_some_and(|s| s.page == page && s.generation == generation && s.need == need);
+            .is_some_and(|s| s.page == page && s.generation == generation);
         if !fresh {
-            self.fill(space, index, page, generation, need);
+            self.fill(space, index, page, generation);
         }
-        self.slots.get(index)?.span.as_ref()
+        let slot = self.slots.get(index)?;
+        // A page with no span grants nothing, so this is also the test that
+        // there is one.
+        if slot.grants.contains(need) {
+            slot.span.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Out of line on purpose: this is the miss, and its probe of the flat
     /// view has no business in the hit's code.
     #[inline(never)]
-    fn fill(
-        &mut self,
-        space: &AddressSpace,
-        index: usize,
-        page: u64,
-        generation: u64,
-        need: Perms,
-    ) {
+    fn fill(&mut self, space: &AddressSpace, index: usize, page: u64, generation: u64) {
         if self.slots.is_empty() {
             self.slots.resize_with(Self::SLOTS, || Slot {
                 page: Slot::EMPTY,
                 generation: 0,
-                need: Perms::NONE,
+                grants: Perms::NONE,
                 span: None,
             });
         }
-        let span = space.direct_span(page, Self::PAGE, need);
+        #[cfg(test)]
+        {
+            self.fills += 1;
+        }
+        let found = space
+            .try_view()
+            .and_then(|view| view.direct_resolve(page, Self::PAGE));
         let Some(slot) = self.slots.get_mut(index) else {
             return;
         };
@@ -341,10 +365,15 @@ impl ReadCache {
         // guard that walked the map. Otherwise the one read before the probe,
         // which is the older of the two a racing retopology could leave and so
         // the one that makes the next use probe again.
-        slot.generation = span.as_ref().map_or(generation, DirectSpan::generation);
+        slot.generation = found
+            .as_ref()
+            .map_or(generation, |(span, _)| span.generation());
         slot.page = page;
-        slot.need = need;
-        slot.span = span;
+        // The span cannot write, and says so by never granting it.
+        slot.grants = found
+            .as_ref()
+            .map_or(Perms::NONE, |(_, perms)| perms.without(Perms::WRITE));
+        slot.span = found.map(|(span, _)| span);
     }
 }
 
@@ -363,7 +392,21 @@ impl SpaceView<'_> {
     /// module docs for each condition.
     #[must_use]
     pub fn direct_span(&self, addr: u64, len: u64, need: Perms) -> Option<DirectSpan> {
-        if len == 0 || need.contains(Perms::WRITE) {
+        if need.contains(Perms::WRITE) {
+            return None;
+        }
+        let (span, perms) = self.direct_resolve(addr, len)?;
+        perms.contains(need).then_some(span)
+    }
+
+    /// [`direct_span`](SpaceView::direct_span) less its one question about
+    /// the reader: the store behind the span, with the permissions its
+    /// mapping grants, for a caller that will put that question per read —
+    /// [`ReadCache`], whose slot serves fetches and loads alike.
+    ///
+    /// Every other condition is a fact about the span and is tested here.
+    fn direct_resolve(&self, addr: u64, len: u64) -> Option<(DirectSpan, Perms)> {
+        if len == 0 {
             return None;
         }
         let end = addr.checked_add(len)?;
@@ -383,7 +426,7 @@ impl SpaceView<'_> {
             && !c.natural_alignment
             && !c.secure_only
             && !c.privileged_only;
-        if !leaf.perms().contains(need) || !permissive {
+        if !permissive {
             return None;
         }
         let offset = leaf.offset_of(addr - entry.start());
@@ -395,7 +438,7 @@ impl SpaceView<'_> {
         if offset.checked_add(len)? > store_len {
             return None;
         }
-        Some(DirectSpan {
+        let span = DirectSpan {
             backing,
             offset,
             len,
@@ -403,7 +446,8 @@ impl SpaceView<'_> {
             // Read under the view's guard, which excludes the retopology that
             // would bump it: this is the generation of what was just walked.
             generation: self.space().generation(),
-        })
+        };
+        Some((span, leaf.perms()))
     }
 }
 
@@ -615,6 +659,10 @@ mod tests {
             )
             .unwrap();
             t.map(window.clone(), 0x4_0000).unwrap();
+            // Readable and not executable: a load is served and a fetch of
+            // the same page is the space's to refuse.
+            t.map_with_perms(Region::ram("rw", patterned_ram(PAGE)), 0x5_0000, Perms::RW)
+                .unwrap();
         }
         (space, window)
     }
@@ -622,7 +670,9 @@ mod tests {
     /// Every address the cache is asked about, at every width, against the
     /// space itself — values and errors both.
     fn agree(cache: &mut ReadCache, space: &AddressSpace) {
-        let bases = [0, PAGE, 0x1_0000, 0x2_0000, 0x3_0000, 0x4_0000, 0x8_0000];
+        let bases = [
+            0, PAGE, 0x1_0000, 0x2_0000, 0x3_0000, 0x4_0000, 0x5_0000, 0x8_0000,
+        ];
         // A fetch is checked for a different permission and must not be
         // answered from a slot a load filled.
         let fetch = MemAttrs::DEFAULT.with_purpose(crate::core::space::AccessPurpose::FETCH);
@@ -685,6 +735,48 @@ mod tests {
             .unwrap();
         assert_ne!(space.generation(), generation);
         agree(&mut cache, &space);
+    }
+
+    /// A fetch and a load of one page used to refill its slot by turns, and
+    /// now fill it once.
+    #[test]
+    fn a_page_is_filled_once_for_fetches_and_loads() {
+        let (space, _) = mixed();
+        let fetch = MemAttrs::DEFAULT.with_purpose(crate::core::space::AccessPurpose::FETCH);
+        let load = MemAttrs::DEFAULT;
+        let mut cache = ReadCache::new();
+        let same = |cache: &mut ReadCache, addr: u64, attrs: MemAttrs| {
+            assert_eq!(
+                cache.read(&space, addr, Width::U32, attrs),
+                space.read(addr, Width::U32, attrs),
+                "{addr:#x}, {attrs:?}"
+            );
+        };
+
+        // Code and the literal pool beside it.
+        for i in 0..64 {
+            same(&mut cache, i * 4, fetch);
+            same(&mut cache, 0x800 + i * 8, load);
+        }
+        assert_eq!(cache.fills, 1, "one page, asked for two permissions");
+
+        // A page that grants the one and not the other is still one fill:
+        // the refusal is the space's, every time, and is not a miss.
+        for _ in 0..8 {
+            same(&mut cache, 0x5_0010, load);
+            same(&mut cache, 0x5_0010, fetch);
+        }
+        assert!(space.read(0x5_0010, Width::U32, fetch).is_err());
+        assert_eq!(cache.fills, 2);
+
+        // A span is never handed out for a request that includes a write,
+        // whatever the mapping grants.
+        assert!(cache.span_at(&space, 0x10, Perms::READ).is_some());
+        assert!(cache.span_at(&space, 0x10, Perms::EXEC).is_some());
+        assert!(cache.span_at(&space, 0x10, Perms::RW).is_none());
+        assert!(cache.span_at(&space, 0x10, Perms::WRITE).is_none());
+        assert!(cache.span_at(&space, 0x5_0010, Perms::EXEC).is_none());
+        assert!(cache.span_at(&space, 0x3_0010, Perms::READ).is_none());
     }
 
     #[test]
