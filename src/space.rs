@@ -1537,7 +1537,7 @@ impl SpaceView<'_> {
         let mut buf = [0u8; 8];
         let mut driven = true;
         let endian = self.read_span_driven(addr, &mut buf[..n], attrs, Some(width), &mut driven)?;
-        Ok((flat::value_of(buf, width, endian), driven))
+        Ok((flat::value_of(&buf, width, endian), driven))
     }
 
     /// Write the low `width` bytes of `value` at `addr`, in the target
@@ -1701,7 +1701,7 @@ impl Access<'_> {
         let n = width.bytes() as usize;
         let mut buf = [0u8; 8];
         let endian = self.read_span(addr, &mut buf[..n], attrs, Some(width))?;
-        Ok(flat::value_of(buf, width, endian))
+        Ok(flat::value_of(&buf, width, endian))
     }
 
     /// [`SpaceView::write`] and [`AddressSpace::write`], both, in

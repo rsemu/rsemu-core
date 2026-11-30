@@ -415,7 +415,7 @@ impl FlatLeaf {
                 let n = width.bytes() as usize;
                 let mut buf = [0u8; 8];
                 ops.read(off, &mut buf[..n], attrs)?;
-                Ok(value_of(buf, width, self.constraints.endian))
+                Ok(value_of(&buf, width, self.constraints.endian))
             }
         }
     }
@@ -503,22 +503,41 @@ impl FlatLeaf {
     }
 }
 
-/// The value of the first `width` bytes of `buf` in `endian` order, **given
-/// that every byte after them is zero** — what [`Endian::load`] makes of
-/// `&buf[..width.bytes()]`.
+/// The value of the first `width` bytes of `buf` in `endian` order — what
+/// [`Endian::load`] makes of `&buf[..width.bytes()]`.
 ///
-/// The buffer a device read fills is eight zero bytes with the access at the
-/// front, so the whole of it is the value already: read as a little-endian
-/// doubleword the zeros are the high bytes, and read as a big-endian one they
-/// are the low bytes, shifted out. Two or three instructions with no loop,
-/// where [`Endian::load`] is given a length it cannot see through and builds
-/// the value a byte and a variable shift at a time — 46 host instructions of
-/// a four-byte device read's 260.
+/// `Endian::load` is given a length it cannot see through, and builds the
+/// value a byte and a variable shift at a time: 46 host instructions for
+/// four bytes, of a device read that is 260 before the device runs. Here the
+/// width picks one load of exactly that many bytes and a byte swap or none.
+///
+/// # One load of the width, not one of the whole buffer
+///
+/// The buffer is eight zero bytes with the access at the front, so read
+/// whole as a doubleword it *is* the value, and that is a shorter function
+/// still. It is also slower than the loop it replaced. The device has just
+/// stored `width` bytes into the front of that buffer — one four-byte store,
+/// from nearly every register block in the tree — and a load of eight bytes
+/// that needs four of them from that store and four from the zeroing before
+/// it cannot be forwarded from either: the processor waits for both to
+/// reach the cache. Under callgrind the whole-buffer read was 52
+/// instructions cheaper than the loop; on the clock a device read through
+/// `AddressSpace::read` went from 18.6 ns to 19.8 with it. A load of the
+/// width the device stored is forwarded like any other.
 #[inline(always)]
-pub(super) fn value_of(buf: [u8; 8], width: Width, endian: Endian) -> u64 {
-    match endian {
-        Endian::Little => u64::from_le_bytes(buf),
-        Endian::Big => u64::from_be_bytes(buf) >> (64 - width.bits()),
+pub(super) fn value_of(buf: &[u8; 8], width: Width, endian: Endian) -> u64 {
+    match (width, endian) {
+        (Width::U8, _) => u64::from(buf[0]),
+        (Width::U16, Endian::Little) => u64::from(u16::from_le_bytes([buf[0], buf[1]])),
+        (Width::U16, Endian::Big) => u64::from(u16::from_be_bytes([buf[0], buf[1]])),
+        (Width::U32, Endian::Little) => {
+            u64::from(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
+        }
+        (Width::U32, Endian::Big) => {
+            u64::from(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]))
+        }
+        (Width::U64, Endian::Little) => u64::from_le_bytes(*buf),
+        (Width::U64, Endian::Big) => u64::from_be_bytes(*buf),
     }
 }
 
@@ -969,7 +988,7 @@ impl FlatEntry {
         let n = width.bytes() as usize;
         let mut buf = [0u8; 8];
         self.read(rel, &mut buf[..n], attrs, Some(width))?;
-        Ok(value_of(buf, width, self.endian()))
+        Ok(value_of(&buf, width, self.endian()))
     }
 
     /// Write `src` starting `rel` bytes into this entry.
@@ -2235,15 +2254,16 @@ mod tests {
     #[test]
     fn a_device_read_is_valued_as_endian_load_values_it() {
         // `value_of` replaces `Endian::load` wherever a read was assembled
-        // from a zeroed eight-byte buffer with the access at its front.
+        // in an eight-byte buffer with the access at its front — whatever is
+        // behind the access, which a narrow read must not look at.
         let filled = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
         for endian in [Endian::Little, Endian::Big] {
             for width in [Width::U8, Width::U16, Width::U32, Width::U64] {
                 let n = width.bytes() as usize;
-                let mut buf = [0u8; 8];
+                let mut buf = [0xa5u8; 8];
                 buf[..n].copy_from_slice(&filled[..n]);
                 assert_eq!(
-                    value_of(buf, width, endian),
+                    value_of(&buf, width, endian),
                     endian.load(&buf[..n], width).unwrap(),
                     "{endian:?} {width:?}"
                 );
