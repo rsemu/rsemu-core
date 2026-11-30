@@ -415,7 +415,7 @@ impl FlatLeaf {
                 let n = width.bytes() as usize;
                 let mut buf = [0u8; 8];
                 ops.read(off, &mut buf[..n], attrs)?;
-                self.constraints.endian.load(&buf[..n], width)
+                Ok(value_of(buf, width, self.constraints.endian))
             }
         }
     }
@@ -474,25 +474,67 @@ impl FlatLeaf {
             // the call that follows dwarfs the buffer.
             FlatTarget::Io(ops, id) => {
                 crate::core::trace::mmio(id.0, true);
-                let n = width.bytes() as usize;
-                let buf = bytes_of(value, width, self.constraints.endian);
-                ops.write(off, &buf[..n], attrs)
+                let buf = Bytes::of(value, self.constraints.endian);
+                ops.write(off, buf.of_width(width), attrs)
             }
         }
     }
 }
 
-/// The low `width` bytes of `value` in `endian` order, at the front of the
-/// array — what [`Endian::store`] writes into a `width`-byte slice.
+/// The value of the first `width` bytes of `buf` in `endian` order, **given
+/// that every byte after them is zero** — what [`Endian::load`] makes of
+/// `&buf[..width.bytes()]`.
 ///
-/// Only the first `width.bytes()` are handed to the device; what follows them
-/// here is the rest of the value (little-endian) or zero (big-endian) and is
-/// never looked at.
+/// The buffer a device read fills is eight zero bytes with the access at the
+/// front, so the whole of it is the value already: read as a little-endian
+/// doubleword the zeros are the high bytes, and read as a big-endian one they
+/// are the low bytes, shifted out. Two or three instructions with no loop,
+/// where [`Endian::load`] is given a length it cannot see through and builds
+/// the value a byte and a variable shift at a time — 46 host instructions of
+/// a four-byte device read's 260.
 #[inline(always)]
-fn bytes_of(value: u64, width: Width, endian: Endian) -> [u8; 8] {
+pub(super) fn value_of(buf: [u8; 8], width: Width, endian: Endian) -> u64 {
     match endian {
-        Endian::Little => value.to_le_bytes(),
-        Endian::Big => (value << (64 - 8 * width.bytes())).to_be_bytes(),
+        Endian::Little => u64::from_le_bytes(buf),
+        Endian::Big => u64::from_be_bytes(buf) >> (64 - width.bits()),
+    }
+}
+
+/// A value laid out for a device: its eight bytes in one byte order, of which
+/// a `width`-byte access hands over the `width` that carry its low bytes —
+/// what [`Endian::store`] writes into a `width`-byte slice.
+///
+/// Little-endian those are the first `width.bytes()`, and big-endian the
+/// last: the low bytes of a big-endian doubleword are at its end, already in
+/// order. So the conversion is one byte swap or none, whatever the width, and
+/// the width only chooses where the slice starts.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Bytes {
+    bytes: [u8; 8],
+    endian: Endian,
+}
+
+impl Bytes {
+    /// `value` in `endian` order.
+    #[inline(always)]
+    pub(super) fn of(value: u64, endian: Endian) -> Bytes {
+        Bytes {
+            bytes: match endian {
+                Endian::Little => value.to_le_bytes(),
+                Endian::Big => value.to_be_bytes(),
+            },
+            endian,
+        }
+    }
+
+    /// The bytes of a `width`-byte access, in ascending address order.
+    #[inline(always)]
+    pub(super) fn of_width(&self, width: Width) -> &[u8] {
+        let n = width.bytes() as usize;
+        match self.endian {
+            Endian::Little => &self.bytes[..n],
+            Endian::Big => &self.bytes[8 - n..],
+        }
     }
 }
 
@@ -872,7 +914,7 @@ impl FlatEntry {
         let n = width.bytes() as usize;
         let mut buf = [0u8; 8];
         self.read(rel, &mut buf[..n], attrs, Some(width))?;
-        self.endian().load(&buf[..n], width)
+        Ok(value_of(buf, width, self.endian()))
     }
 
     /// Write `src` starting `rel` bytes into this entry.
@@ -951,10 +993,8 @@ impl FlatEntry {
         if let Some(l) = single {
             return l.write_value(rel, width, value, attrs);
         }
-        let n = width.bytes() as usize;
-        let mut buf = [0u8; 8];
-        self.endian().store(&mut buf[..n], width, value)?;
-        self.write(rel, &buf[..n], attrs, Some(width))
+        let buf = Bytes::of(value, self.endian());
+        self.write(rel, buf.of_width(width), attrs, Some(width))
     }
 
     fn for_each_leaf(&self, mut f: impl FnMut(usize, &FlatLeaf)) {
@@ -2121,7 +2161,7 @@ mod tests {
 
     #[test]
     fn a_device_write_is_laid_out_as_endian_store_lays_it_out() {
-        // `bytes_of` replaces `Endian::store` on the device arm; the bytes a
+        // `Bytes` replaces `Endian::store` on the device arm; the bytes a
         // device is handed have to be the same for every width and both
         // orders.
         let value = 0x0123_4567_89ab_cdefu64;
@@ -2130,8 +2170,27 @@ mod tests {
                 let n = width.bytes() as usize;
                 let mut want = [0u8; 8];
                 endian.store(&mut want[..n], width, value).unwrap();
-                let got = bytes_of(value, width, endian);
-                assert_eq!(got[..n], want[..n], "{endian:?} {width:?}");
+                let got = Bytes::of(value, endian);
+                assert_eq!(got.of_width(width), &want[..n], "{endian:?} {width:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_read_is_valued_as_endian_load_values_it() {
+        // `value_of` replaces `Endian::load` wherever a read was assembled
+        // from a zeroed eight-byte buffer with the access at its front.
+        let filled = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        for endian in [Endian::Little, Endian::Big] {
+            for width in [Width::U8, Width::U16, Width::U32, Width::U64] {
+                let n = width.bytes() as usize;
+                let mut buf = [0u8; 8];
+                buf[..n].copy_from_slice(&filled[..n]);
+                assert_eq!(
+                    value_of(buf, width, endian),
+                    endian.load(&buf[..n], width).unwrap(),
+                    "{endian:?} {width:?}"
+                );
             }
         }
     }

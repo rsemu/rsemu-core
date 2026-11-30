@@ -1537,7 +1537,7 @@ impl SpaceView<'_> {
         let mut buf = [0u8; 8];
         let mut driven = true;
         let endian = self.read_span_driven(addr, &mut buf[..n], attrs, Some(width), &mut driven)?;
-        Ok((endian.load(&buf[..n], width)?, driven))
+        Ok((flat::value_of(buf, width, endian), driven))
     }
 
     /// Write the low `width` bytes of `value` at `addr`, in the target
@@ -1701,7 +1701,7 @@ impl Access<'_> {
         let n = width.bytes() as usize;
         let mut buf = [0u8; 8];
         let endian = self.read_span(addr, &mut buf[..n], attrs, Some(width))?;
-        endian.load(&buf[..n], width)
+        Ok(flat::value_of(buf, width, endian))
     }
 
     /// [`SpaceView::write`] and [`AddressSpace::write`], both, in
@@ -1786,8 +1786,6 @@ impl Access<'_> {
         value: u64,
         attrs: MemAttrs,
     ) -> MemResult {
-        let n = usize_of(width.bytes());
-        let mut buf = [0u8; 8];
         // The byte order is the **write** side's, which is not what
         // `endian_at` answers. A directed entry decodes reads and writes
         // separately and nothing says the two chips agree: `FlatEntry::endian`
@@ -1798,8 +1796,8 @@ impl Access<'_> {
         let endian = at
             .and_then(|i| self.topo.flat.entry(i))
             .map_or(self.space.endian, |e| e.write_endian());
-        endian.store(&mut buf[..n], width, value)?;
-        self.write_span(addr, &buf[..n], attrs, Some(width))
+        let buf = flat::Bytes::of(value, endian);
+        self.write_span(addr, buf.of_width(width), attrs, Some(width))
     }
 
     /// The distance from `addr` to the next mapped byte, capped at `max`.
