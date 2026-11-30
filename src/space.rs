@@ -522,7 +522,7 @@ pub use attrs::{
     RequesterId,
 };
 pub use buslock::{BusLock, BusLockGuard};
-pub use cache::AccessCache;
+pub use cache::{AccessCache, AccessSpan};
 pub use direct::{DirectSpan, ReadCache};
 pub use dispatch::{Dispatch, DispatchEntry, DispatchPolicy};
 pub use flat::{EntryKind, FlatEntry, FlatLeaf, FlatTarget, FlatView, RegionId};

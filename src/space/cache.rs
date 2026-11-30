@@ -168,6 +168,9 @@ pub(super) struct Last {
     /// The length would do, and cost a subtract, a clamp and a compare per
     /// access where this costs the compare — see [`Last::holds`].
     reach: u64,
+    /// How many bytes it covers: what [`AccessSpan`] bounds itself by. No
+    /// access reads it.
+    len: u64,
     /// The span's store offset less its guest address, so that the offset of
     /// a byte is its address plus this — in wrapping arithmetic, where it is
     /// the same sum as `offset + (addr - start)`.
@@ -182,6 +185,7 @@ impl Last {
     const NONE: Last = Last {
         start: 0,
         reach: 0,
+        len: 0,
         bias: 0,
         index: 0,
         endian: Endian::Little,
@@ -201,6 +205,7 @@ impl Last {
         Last {
             start: span.start,
             reach: span.len.saturating_sub(Width::U64.bytes() - 1),
+            len: span.len,
             bias: span.offset.wrapping_sub(span.start),
             index,
             endian: span.endian,
@@ -285,6 +290,100 @@ impl QuickMap {
             return None;
         }
         Some(Last::of(span, index))
+    }
+}
+
+/// A run of plain memory as an [`AccessCache`] found it: the bytes from one
+/// address to the end of the region holding it, for a holder that is about
+/// to read several values there and would rather not look the address up for
+/// each — both halfwords of an instruction, a variable-length instruction a
+/// byte at a time, a descriptor and its neighbour.
+///
+/// [`AccessCache::span_at`] hands one out; it starts **at the address
+/// asked for**, so `read_value(0, ..)` is the value at that address.
+///
+/// # What a read through it is
+///
+/// The read [`AddressSpace::read`](super::AddressSpace::read) would make of
+/// the same bytes with attributes whose
+/// [`read_perm`](super::MemAttrs::read_perm) is the permission the span was
+/// taken for — the same value, in the region's byte order — or `None`, which
+/// is "ask the space" and never an error: for a value that does not lie
+/// wholly inside the span, the holder makes the ordinary read, and that is
+/// what decides whether the bytes past the end are a device, a hole or the
+/// next region.
+///
+/// # How long it is good for
+///
+/// It borrows the cache, so it cannot be kept across another access through
+/// it, and it is not meant to be kept at all: it answers from the topology
+/// the cache saw when [`span_at`](AccessCache::span_at) was called, which is
+/// where every read through it is linearised (see the module documentation,
+/// "What current means"). Take one, read from it, drop it, inside one guest
+/// instruction.
+///
+/// Read-only, for the reason [`DirectSpan`](super::DirectSpan) is: a store
+/// owes the dirty bitmap and the exclusive monitor, and
+/// [`AccessCache::write`] is where those are paid.
+#[derive(Debug, Clone, Copy)]
+pub struct AccessSpan<'a> {
+    store: &'a Store,
+    /// Offset in the store of the span's first byte.
+    offset: u64,
+    /// How many bytes the span covers.
+    len: u64,
+    endian: Endian,
+}
+
+impl AccessSpan<'_> {
+    /// How many bytes the span covers: from the address it was taken at to
+    /// the end of the region. At least one.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the span covers nothing. Never true of one
+    /// [`AccessCache::span_at`] returned.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The byte order of the region behind the span.
+    #[inline]
+    #[must_use]
+    pub fn endian(&self) -> Endian {
+        self.endian
+    }
+
+    /// The byte `at` bytes into the span, or `None` past its end.
+    #[inline(always)]
+    #[must_use]
+    pub fn read_u8(&self, at: u64) -> Option<u8> {
+        self.read_value(at, Width::U8).map(|v| v as u8)
+    }
+
+    /// The `width`-byte value `at` bytes into the span, in the region's byte
+    /// order, or `None` if it does not lie wholly inside the span.
+    ///
+    /// `inline(always)` for [`AccessCache::read`]'s reason: this is that
+    /// function's last step, for a holder that has taken the first ones once.
+    #[inline(always)]
+    #[must_use]
+    pub fn read_value(&self, at: u64, width: Width) -> Option<u64> {
+        if self.len.saturating_sub(at) < width.bytes() {
+            return None;
+        }
+        // No wrap: `at < len`, and `offset + len` is the store offset of the
+        // region's end.
+        let off = self.offset.wrapping_add(at);
+        match self.store {
+            Store::Ram(s) => s.read_value(off, width, self.endian).ok(),
+            Store::Rom(s) => s.read_value(off, width, self.endian).ok(),
+        }
     }
 }
 
@@ -388,10 +487,10 @@ impl AccessCache {
     ) -> MemResult<u64> {
         self.validate(space);
         let need = attrs.read_perm();
-        // Another span than a memo's — or none: a device, a region with
-        // rules, a hole, a straddle, a refused permission, a space in the
-        // middle of a retopology. Only the first moves a memo, since a load
-        // from a register says nothing about where the next one lands.
+        // `seek`, written out: a memo of this access's kind, or the map —
+        // and then nothing moves unless the map served it. Not a call to
+        // `seek`, because that hands the memo back by value, and here that
+        // was four or five instructions on every load and fetch.
         let fetch = need.contains(Perms::EXEC);
         let last = if fetch && self.fetches.holds(addr) {
             &self.fetches
@@ -403,19 +502,7 @@ impl AccessCache {
             let Some(found) = self.find(addr, width, need) else {
                 return space.read(addr, width, attrs);
             };
-            if fetch {
-                self.fetches = found;
-                &self.fetches
-            } else {
-                // The end of the span the newer memo is already on — its
-                // last seven bytes, which no memo admits — must not push the
-                // older one out for a second copy of the same span.
-                if found.start != self.loads[0].start {
-                    self.loads[1] = self.loads[0];
-                }
-                self.loads[0] = found;
-                &self.loads[0]
-            }
+            Self::remember(&mut self.fetches, &mut self.loads, found, need)
         };
         let off = addr.wrapping_add(last.bias);
         match self.held.get(last.index) {
@@ -424,6 +511,98 @@ impl AccessCache {
             // Unreachable — a memo names a span of this map — and answered
             // rather than asserted: the space is always right.
             None => space.read(addr, width, attrs),
+        }
+    }
+
+    /// The plain memory at `addr`, for reads checked against `need`, from
+    /// `addr` to the end of its region — or `None` if `addr` is not plain
+    /// memory that grants `need`, in which case the holder reads through
+    /// [`read`](AccessCache::read) or the space as it would have.
+    ///
+    /// `need` is [`MemAttrs::read_perm`](super::MemAttrs::read_perm) of the
+    /// attributes the reads would have carried: [`Perms::EXEC`] for a
+    /// master that marks its fetches, [`Perms::READ`] otherwise. One that
+    /// includes [`Perms::WRITE`], or asks for nothing, is refused — the span
+    /// cannot write, and a span checked against no permission would be a
+    /// read of a mapping that grants none.
+    ///
+    /// The lookup is the one [`read`](AccessCache::read) makes — the same
+    /// memos, moved the same way — so alternating between the two costs
+    /// nothing. See [`AccessSpan`] for what a read through the result is and
+    /// how long it may be held.
+    #[inline(always)]
+    pub fn span_at(
+        &mut self,
+        space: &AddressSpace,
+        addr: u64,
+        need: Perms,
+    ) -> Option<AccessSpan<'_>> {
+        if need.contains(Perms::WRITE) || need.is_none() {
+            return None;
+        }
+        self.validate(space);
+        let last = self.seek(addr, Width::U8, need)?;
+        Some(AccessSpan {
+            store: self.held.get(last.index)?,
+            offset: addr.wrapping_add(last.bias),
+            // `seek` found `addr` inside the span, so this is at least one.
+            len: last.len.wrapping_sub(addr.wrapping_sub(last.start)),
+            endian: last.endian,
+        })
+    }
+
+    /// The span a read of `width` bytes at `addr` needing `need` lands in:
+    /// from the memo of its kind, or from the map, which then becomes the
+    /// memo. `None` for anything the map does not serve — a device, a region
+    /// with rules, a hole, a straddle, a refused permission, a space in the
+    /// middle of a retopology — and that moves no memo, since a load from a
+    /// register says nothing about where the next one lands.
+    #[inline(always)]
+    fn seek(&mut self, addr: u64, width: Width, need: Perms) -> Option<Last> {
+        // Exactly `EXEC` and exactly `READ` are what `MemAttrs::read_perm`
+        // answers, and what a memo was filled under; any other request is
+        // not one a memo vouches for.
+        let fetch = need.0 == Perms::EXEC.0;
+        let load = need.0 == Perms::READ.0;
+        if fetch && self.fetches.holds(addr) {
+            Some(self.fetches)
+        } else if load && self.loads[0].holds(addr) {
+            Some(self.loads[0])
+        } else if load && self.loads[1].holds(addr) {
+            Some(self.loads[1])
+        } else {
+            let found = self.find(addr, width, need)?;
+            if fetch || load {
+                Self::remember(&mut self.fetches, &mut self.loads, found, need);
+            }
+            Some(found)
+        }
+    }
+
+    /// Make `found`, which the map has just served a read needing `need`
+    /// from, the memo for reads of that kind, and hand back the memo.
+    ///
+    /// On the memos rather than on the cache, so that the caller still has
+    /// the rest of the cache to reach the store with.
+    #[inline(always)]
+    fn remember<'a>(
+        fetches: &'a mut Last,
+        loads: &'a mut [Last; 2],
+        found: Last,
+        need: Perms,
+    ) -> &'a Last {
+        if need.contains(Perms::EXEC) {
+            *fetches = found;
+            fetches
+        } else {
+            // The end of the span the newer memo is already on — its last
+            // seven bytes, which no memo admits — must not push the older
+            // one out for a second copy of the same span.
+            if found.start != loads[0].start {
+                loads[1] = loads[0];
+            }
+            loads[0] = found;
+            &loads[0]
         }
     }
 
@@ -521,7 +700,7 @@ impl AccessCache {
 mod tests {
     use super::*;
     use crate::core::BusError;
-    use crate::core::space::{AccessPurpose, MemOps, Region};
+    use crate::core::space::{AccessPurpose, MemOps, Region, RomWrite};
 
     const AT: MemAttrs = MemAttrs::DEFAULT;
 
@@ -774,6 +953,86 @@ mod tests {
         for base in [0x1000, 0x2000, 0x3000] {
             agree(&mut cache, &space, base, 0x100);
         }
+    }
+
+    /// A span is the reads the space would make, from the address it was
+    /// taken at to the end of the region and no further, over RAM and ROM,
+    /// for a load and for a fetch; and it is refused wherever a read has
+    /// something left to decide.
+    #[test]
+    fn a_span_reads_what_the_space_reads_and_stops_at_the_region() {
+        let space = AddressSpace::new("mem", 32);
+        let ram = Arc::new(RamStore::new(0x40));
+        for i in 0..0x40 {
+            ram.write_u8(i, 0x80 | i as u8).unwrap();
+        }
+        let image: alloc::vec::Vec<u8> = (0..0x30u8).map(|i| i.wrapping_mul(7)).collect();
+        let ro = filled(0x20, 0x44);
+        let id = {
+            let mut t = space.topology();
+            let id = t.map(Region::ram("ram", ram), 0x1000).unwrap();
+            t.map(Region::io("dev", 0x40, Arc::new(Dev)), 0x1040)
+                .unwrap();
+            let rom = Region::rom("rom", Arc::new(RomStore::new(image)), RomWrite::Ignore);
+            t.map(rom, 0x2000).unwrap();
+            t.map_with_perms(Region::ram("ro", ro), 0x3000, Perms::READ)
+                .unwrap();
+            id
+        };
+        let mut cache = AccessCache::new();
+        let mut values = 0u32;
+        for _ in 0..2 {
+            for (base, len) in [(0x1000u64, 0x40u64), (0x2000, 0x30)] {
+                for (need, attrs) in [(Perms::READ, AT), (Perms::EXEC, fetch())] {
+                    for addr in base..base + len {
+                        let span = cache
+                            .span_at(&space, addr, need)
+                            .unwrap_or_else(|| panic!("no span at {addr:#x}"));
+                        assert_eq!(span.len(), base + len - addr, "at {addr:#x}");
+                        assert!(!span.is_empty());
+                        assert_eq!(span.endian(), space.endian_at(addr));
+                        for at in 0..span.len() + 3 {
+                            for width in [Width::U8, Width::U16, Width::U32, Width::U64] {
+                                let want = (at + width.bytes() <= span.len())
+                                    .then(|| space.read(addr + at, width, attrs).unwrap());
+                                assert_eq!(
+                                    span.read_value(at, width),
+                                    want,
+                                    "{width:?}, {at:#x} into the span at {addr:#x}"
+                                );
+                                values += u32::from(want.is_some());
+                            }
+                            assert_eq!(
+                                span.read_u8(at).map(u64::from),
+                                span.read_value(at, Width::U8)
+                            );
+                        }
+                        assert_eq!(span.read_value(u64::MAX, Width::U16), None);
+                    }
+                }
+            }
+            // Interleaved with ordinary reads, which use the same memos.
+            agree(&mut cache, &space, 0x1000, 0x80);
+            agree(&mut cache, &space, 0x2000, 0x30);
+        }
+        assert!(values > 10_000, "{values} values compared");
+
+        // Refused: a device, a hole, a permission the mapping withholds, and
+        // the two requests a span cannot honour.
+        assert!(cache.span_at(&space, 0x1040, Perms::READ).is_none());
+        assert!(cache.span_at(&space, 0x8000, Perms::READ).is_none());
+        assert!(cache.span_at(&space, 0x3000, Perms::READ).is_some());
+        assert!(cache.span_at(&space, 0x3000, Perms::EXEC).is_none());
+        assert!(cache.span_at(&space, 0x3000, Perms::RX).is_none());
+        assert!(cache.span_at(&space, 0x1000, Perms::RX).is_some());
+        for need in [Perms::WRITE, Perms::RW, Perms::RWX, Perms::NONE] {
+            assert!(cache.span_at(&space, 0x1000, need).is_none(), "{need:?}");
+        }
+        // And it follows the topology like every other access.
+        assert!(cache.span_at(&space, 0x1010, Perms::READ).is_some());
+        space.topology().unmap(id).unwrap();
+        assert!(cache.span_at(&space, 0x1010, Perms::READ).is_none());
+        assert!(cache.span_at(&space, 0x1010, Perms::EXEC).is_none());
     }
 
     /// A memo is per kind and is filled only by an access of its kind that
