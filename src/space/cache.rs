@@ -510,7 +510,10 @@ impl AccessSpan<'_> {
 /// topology guard.
 /// What a miss costs is the generation compare, a memo that does not match
 /// and one failed lookup before the space is asked exactly as it would have
-/// been.
+/// been. [`load`](AccessCache::load), [`fetch`](AccessCache::fetch),
+/// [`fetch_span`](AccessCache::fetch_span) and
+/// [`load_span`](AccessCache::load_span) are the same accesses for a caller
+/// that knows the kind when it is compiled.
 ///
 /// # Holding one
 ///
@@ -551,6 +554,11 @@ pub struct AccessCache {
     /// Where the last access `map` could not serve landed, if that was
     /// outside every span.
     gap: Gap,
+    /// The span [`span_at`](AccessCache::span_at) last found for a
+    /// permission that is neither exactly a load's nor exactly a fetch's.
+    /// Never consulted as a memo: it is somewhere for that answer to live
+    /// while the caller reads through it.
+    other: Last,
 }
 
 impl Clone for AccessCache {
@@ -572,6 +580,7 @@ impl AccessCache {
             fetches: Last::NONE,
             stores: Last::NONE,
             gap: Gap::NONE,
+            other: Last::NONE,
         }
     }
 
@@ -603,12 +612,94 @@ impl AccessCache {
         width: Width,
         attrs: MemAttrs,
     ) -> MemResult<u64> {
+        // The kind is decided once, here, and each arm is then the read of
+        // a kind known when it was compiled. Handed down as a value it was
+        // tested again at every memo and every seat, and kept in a register
+        // across all of them to be tested.
+        if attrs.read_perm().contains(Perms::EXEC) {
+            self.read_as(space, addr, width, attrs, Perms::EXEC)
+        } else {
+            self.read_as(space, addr, width, attrs, Perms::READ)
+        }
+    }
+
+    /// [`read`](AccessCache::read) for a caller that knows the access is a
+    /// **data load**: one whose attributes ask for [`Perms::READ`], which is
+    /// every read not marked as a fetch and every debug read.
+    ///
+    /// `read` works the kind out from the attributes on every access — a
+    /// compare of the purpose, a test of the debug flag and a select, and
+    /// then a branch on the answer at each memo. A core knows which of its
+    /// reads are loads when it is compiled; said here, all of that folds
+    /// away and the load memos are tried with nothing in front of them.
+    ///
+    /// `attrs` must agree: [`MemAttrs::read_perm`] of it has to be
+    /// [`Perms::READ`], which a debug build asserts. Attributes that say
+    /// otherwise get a read checked as a load where the address is plain
+    /// memory and as `attrs` describes it everywhere else.
+    ///
+    /// # Errors
+    ///
+    /// Exactly those of the read it replaces.
+    #[inline(always)]
+    pub fn load(
+        &mut self,
+        space: &AddressSpace,
+        addr: u64,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> MemResult<u64> {
+        debug_assert!(
+            attrs.read_perm().0 == Perms::READ.0,
+            "`load` handed the attributes of a fetch"
+        );
+        self.read_as(space, addr, width, attrs, Perms::READ)
+    }
+
+    /// [`read`](AccessCache::read) for a caller that knows the access is an
+    /// **instruction fetch**: one whose attributes ask for [`Perms::EXEC`]
+    /// — marked [`AccessPurpose::FETCH`](super::AccessPurpose::FETCH) and
+    /// not a debug access. The counterpart of [`load`](AccessCache::load),
+    /// under the same rule: `attrs` must agree, and a debug build asserts
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Exactly those of the read it replaces.
+    #[inline(always)]
+    pub fn fetch(
+        &mut self,
+        space: &AddressSpace,
+        addr: u64,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> MemResult<u64> {
+        debug_assert!(
+            attrs.read_perm().0 == Perms::EXEC.0,
+            "`fetch` handed attributes that are not a fetch's"
+        );
+        self.read_as(space, addr, width, attrs, Perms::EXEC)
+    }
+
+    /// [`read`](AccessCache::read), [`load`](AccessCache::load) and
+    /// [`fetch`](AccessCache::fetch): a read whose attributes ask for
+    /// `need`, which is exactly [`Perms::READ`] or exactly [`Perms::EXEC`].
+    /// A constant from the typed entry points, so that every test of it
+    /// below is decided where they are compiled.
+    #[inline(always)]
+    fn read_as(
+        &mut self,
+        space: &AddressSpace,
+        addr: u64,
+        width: Width,
+        attrs: MemAttrs,
+        need: Perms,
+    ) -> MemResult<u64> {
         self.validate(space);
-        let need = attrs.read_perm();
-        // `seek`, written out: a memo of this access's kind, or the map —
-        // and then nothing moves unless the map served it. Not a call to
-        // `seek`, because that hands the memo back by value, and here that
-        // was four or five instructions on every load and fetch.
+        // A memo of this access's kind, or the map — and then nothing moves
+        // unless the map served it. Written out rather than shared with
+        // `span_as`, because a memo handed back by value was four or five
+        // instructions on every load and fetch.
         let fetch = need.contains(Perms::EXEC);
         let last = if fetch && self.fetches.holds(addr) {
             &self.fetches
@@ -648,6 +739,11 @@ impl AccessCache {
     /// memos, moved the same way — so alternating between the two costs
     /// nothing. See [`AccessSpan`] for what a read through the result is and
     /// how long it may be held.
+    ///
+    /// A caller that knows `need` when it is compiled should say so, with
+    /// [`fetch_span`](AccessCache::fetch_span) or
+    /// [`load_span`](AccessCache::load_span): here it is a value, and the
+    /// two refusals above and the choice of memo are worked out per call.
     #[inline(always)]
     pub fn span_at(
         &mut self,
@@ -658,43 +754,63 @@ impl AccessCache {
         if need.contains(Perms::WRITE) || need.is_none() {
             return None;
         }
+        self.span_as(space, addr, need)
+    }
+
+    /// [`span_at`](AccessCache::span_at) for instruction fetches — reads
+    /// that ask for [`Perms::EXEC`] — with the permission a constant: both
+    /// halfwords of an instruction, or a variable-length one a byte at a
+    /// time, out of one lookup.
+    #[inline(always)]
+    pub fn fetch_span(&mut self, space: &AddressSpace, addr: u64) -> Option<AccessSpan<'_>> {
+        self.span_as(space, addr, Perms::EXEC)
+    }
+
+    /// [`span_at`](AccessCache::span_at) for data loads — reads that ask
+    /// for [`Perms::READ`] — with the permission a constant.
+    #[inline(always)]
+    pub fn load_span(&mut self, space: &AddressSpace, addr: u64) -> Option<AccessSpan<'_>> {
+        self.span_as(space, addr, Perms::READ)
+    }
+
+    /// [`span_at`](AccessCache::span_at) once `need` is known to be a
+    /// read's.
+    ///
+    /// The memo is used where it lies, by reference, as
+    /// [`read_as`](AccessCache::read_as) uses it: copied out — six words —
+    /// it was what made both halfwords of an instruction through this span
+    /// dearer than through a page cache's.
+    #[inline(always)]
+    fn span_as(&mut self, space: &AddressSpace, addr: u64, need: Perms) -> Option<AccessSpan<'_>> {
         self.validate(space);
-        let last = self.seek(addr, Width::U8, need)?;
+        // Exactly `EXEC` and exactly `READ` are what `MemAttrs::read_perm`
+        // answers, and what a memo was filled under; any other request is
+        // not one a memo vouches for, and moves none.
+        let fetch = need.0 == Perms::EXEC.0;
+        let load = need.0 == Perms::READ.0;
+        let last = if fetch && self.fetches.holds(addr) {
+            &self.fetches
+        } else if load && self.loads[0].holds(addr) {
+            &self.loads[0]
+        } else if load && self.loads[1].holds(addr) {
+            &self.loads[1]
+        } else {
+            let found = self.find(addr, Width::U8, need)?;
+            if fetch || load {
+                Self::remember(&mut self.fetches, &mut self.loads, found, need)
+            } else {
+                self.other = found;
+                &self.other
+            }
+        };
         Some(AccessSpan {
             store: self.held.get(last.index)?,
             offset: addr.wrapping_add(last.bias),
-            // `seek` found `addr` inside the span, so this is at least one.
+            // The memo holds `addr`, or the map has just found `addr`
+            // inside the span, so this is at least one.
             len: last.len.wrapping_sub(addr.wrapping_sub(last.start)),
             endian: last.endian,
         })
-    }
-
-    /// The span a read of `width` bytes at `addr` needing `need` lands in:
-    /// from the memo of its kind, or from the map, which then becomes the
-    /// memo. `None` for anything the map does not serve — a device, a region
-    /// with rules, a hole, a straddle, a refused permission, a space in the
-    /// middle of a retopology — and that moves no memo, since a load from a
-    /// register says nothing about where the next one lands.
-    #[inline(always)]
-    fn seek(&mut self, addr: u64, width: Width, need: Perms) -> Option<Last> {
-        // Exactly `EXEC` and exactly `READ` are what `MemAttrs::read_perm`
-        // answers, and what a memo was filled under; any other request is
-        // not one a memo vouches for.
-        let fetch = need.0 == Perms::EXEC.0;
-        let load = need.0 == Perms::READ.0;
-        if fetch && self.fetches.holds(addr) {
-            Some(self.fetches)
-        } else if load && self.loads[0].holds(addr) {
-            Some(self.loads[0])
-        } else if load && self.loads[1].holds(addr) {
-            Some(self.loads[1])
-        } else {
-            let found = self.find(addr, width, need)?;
-            if fetch || load {
-                Self::remember(&mut self.fetches, &mut self.loads, found, need);
-            }
-            Some(found)
-        }
     }
 
     /// Make `found`, which the map has just served a read needing `need`
@@ -887,6 +1003,17 @@ mod tests {
                         cache.read(space, addr, width, attrs),
                         space.read(addr, width, attrs),
                         "{width:?} at {addr:#x}, {attrs:?}"
+                    );
+                    // And through the entry point that is told the kind.
+                    let typed = if attrs.read_perm().contains(Perms::EXEC) {
+                        cache.fetch(space, addr, width, attrs)
+                    } else {
+                        cache.load(space, addr, width, attrs)
+                    };
+                    assert_eq!(
+                        typed,
+                        space.read(addr, width, attrs),
+                        "typed, {width:?} at {addr:#x}, {attrs:?}"
                     );
                 }
             }
@@ -1122,6 +1249,16 @@ mod tests {
                         assert_eq!(span.len(), base + len - addr, "at {addr:#x}");
                         assert!(!span.is_empty());
                         assert_eq!(span.endian(), space.endian_at(addr));
+                        let first = span.read_u8(0);
+                        let typed = if need.contains(Perms::EXEC) {
+                            cache.fetch_span(&space, addr)
+                        } else {
+                            cache.load_span(&space, addr)
+                        }
+                        .unwrap_or_else(|| panic!("no typed span at {addr:#x}"));
+                        assert_eq!(typed.len(), base + len - addr, "typed, at {addr:#x}");
+                        assert_eq!(typed.read_u8(0), first, "typed, at {addr:#x}");
+                        let span = typed;
                         for at in 0..span.len() + 3 {
                             for width in [Width::U8, Width::U16, Width::U32, Width::U64] {
                                 let want = (at + width.bytes() <= span.len())
@@ -1154,6 +1291,10 @@ mod tests {
         assert!(cache.span_at(&space, 0x8000, Perms::READ).is_none());
         assert!(cache.span_at(&space, 0x3000, Perms::READ).is_some());
         assert!(cache.span_at(&space, 0x3000, Perms::EXEC).is_none());
+        assert!(cache.load_span(&space, 0x3000).is_some());
+        assert!(cache.fetch_span(&space, 0x3000).is_none());
+        assert!(cache.fetch_span(&space, 0x1040).is_none());
+        assert!(cache.load_span(&space, 0x8000).is_none());
         assert!(cache.span_at(&space, 0x3000, Perms::RX).is_none());
         assert!(cache.span_at(&space, 0x1000, Perms::RX).is_some());
         for need in [Perms::WRITE, Perms::RW, Perms::RWX, Perms::NONE] {
