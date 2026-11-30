@@ -1138,6 +1138,16 @@ struct CursorInner {
     /// The first tick at which some lazily-advanced device has an event of its
     /// own, in the *runnable's* ticks. `u64::MAX` when none has one.
     deadline: AtomicU64,
+    /// The half of `deadline` that is a device's own event: `deadline` is
+    /// the lower of this and `quiet`, so that publishing a position is still
+    /// one comparison ([`TickCursor::set`]).
+    event: AtomicU64,
+    /// The first tick at which some device that was told it is caught up
+    /// ([`LazyLink`]) no longer is: its domain reaches its next tick there.
+    /// `u64::MAX` when no device is waiting on this runnable.
+    quiet: AtomicU64,
+    /// Which devices those are, one bit per [`LazyId`] as in `touched`.
+    quiet_who: AtomicU64,
     /// The slots to catch up when that tick arrives.
     slots: Mutex<Option<Arc<[Arc<LazySlot>]>>>,
     /// Every lazily-advanced device in the machine, live view or not — what
@@ -1221,6 +1231,9 @@ impl TickCursor {
             inner: Arc::new(CursorInner {
                 ticks: AtomicU64::new(0),
                 deadline: AtomicU64::new(u64::MAX),
+                event: AtomicU64::new(u64::MAX),
+                quiet: AtomicU64::new(u64::MAX),
+                quiet_who: AtomicU64::new(0),
                 slots: Mutex::new(None),
                 every: Mutex::new(None),
                 exit,
@@ -1382,12 +1395,35 @@ impl TickCursor {
     /// the common path is one relaxed load.
     #[cold]
     fn reach(&self, ticks: u64) {
+        // Two things share the one deadline `set` compares against, and each
+        // is acted on only when its own tick has come: a device's event is
+        // reached exactly where it was before the second one existed.
+        if ticks >= self.inner.quiet.load(AtomicOrdering::Relaxed) {
+            self.end_quiet();
+        }
+        if ticks >= self.inner.event.load(AtomicOrdering::Relaxed) {
+            self.reach_event(ticks);
+        }
+        self.join_deadlines();
+    }
+
+    /// `deadline` from its two halves.
+    fn join_deadlines(&self) {
+        let event = self.inner.event.load(AtomicOrdering::Relaxed);
+        let quiet = self.inner.quiet.load(AtomicOrdering::Relaxed);
+        self.inner
+            .deadline
+            .store(event.min(quiet), AtomicOrdering::Relaxed);
+    }
+
+    /// The event half of [`TickCursor::reach`].
+    fn reach_event(&self, ticks: u64) {
         // Cloned out: the slot list is fixed after realize, and holding a leaf
         // lock across `LazySlot::sync` — which takes another leaf — is the
         // order violation `core::sync` exists to catch.
         let slots = self.inner.slots.lock().clone();
         let Some(slots) = slots else {
-            self.inner.deadline.store(u64::MAX, AtomicOrdering::Relaxed);
+            self.inner.event.store(u64::MAX, AtomicOrdering::Relaxed);
             return;
         };
         let mut next = u64::MAX;
@@ -1397,7 +1433,62 @@ impl TickCursor {
                 next = next.min(at.max(ticks + 1));
             }
         }
-        self.inner.deadline.store(next, AtomicOrdering::Relaxed);
+        self.inner.event.store(next, AtomicOrdering::Relaxed);
+    }
+
+    /// Promise to tell `id`'s device when this runnable reaches `until`: the
+    /// device has been told it is caught up (`LazySlot::freshen`) and stops
+    /// being so there.
+    ///
+    /// Loads and stores, as `LazySlot::touch` and for its reason: only a
+    /// round that runs one runnable at a time marks a device caught up.
+    fn quiet_until(&self, until: u64, id: LazyId) {
+        let inner = &*self.inner;
+        let who = inner.quiet_who.load(AtomicOrdering::Relaxed);
+        inner
+            .quiet_who
+            .store(who | touch_bit(id), AtomicOrdering::Relaxed);
+        if until < inner.quiet.load(AtomicOrdering::Relaxed) {
+            inner.quiet.store(until, AtomicOrdering::Relaxed);
+        }
+        if until < inner.deadline.load(AtomicOrdering::Relaxed) {
+            inner.deadline.store(until, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Keep that promise: every device waiting on this runnable is caught up
+    /// no longer, and the next access to it asks properly.
+    ///
+    /// All of them rather than only the ones whose tick has come. The first
+    /// access to each afterwards works out its own next tick again, and a
+    /// device nobody is polling costs nothing by being told early.
+    fn end_quiet(&self) {
+        let inner = &*self.inner;
+        let mut who = inner.quiet_who.load(AtomicOrdering::Relaxed);
+        inner.quiet_who.store(0, AtomicOrdering::Relaxed);
+        inner.quiet.store(u64::MAX, AtomicOrdering::Relaxed);
+        if who == 0 {
+            return;
+        }
+        // Cloned out, as in `reach_event`.
+        let slots = inner.slots.lock().clone();
+        let Some(slots) = slots else {
+            return;
+        };
+        while who != 0 {
+            let bit = who.trailing_zeros() as usize;
+            who &= who - 1;
+            if bit < 63 {
+                if let Some(slot) = slots.get(bit) {
+                    slot.stale();
+                }
+            } else {
+                // The bit every device past the sixty-third shares.
+                for slot in slots.iter().skip(63) {
+                    slot.stale();
+                }
+            }
+        }
     }
 
     /// Ask for this runnable's `run` call to end at an event a
@@ -1624,8 +1715,14 @@ impl TickCursor {
                 }
             }
         }
+        // Nothing waits on a runnable across a change of what it watches:
+        // arming and disarming a slot both end its being caught up, and this
+        // is called beside one or the other. Said to the old list, before it
+        // goes, in case one was missed.
+        self.end_quiet();
         *self.inner.slots.lock() = slots;
-        self.inner.deadline.store(next, AtomicOrdering::Relaxed);
+        self.inner.event.store(next, AtomicOrdering::Relaxed);
+        self.join_deadlines();
     }
 }
 
@@ -1848,14 +1945,18 @@ impl StopView {
     /// Look at one touched slot: lower `stop` to where its next event falls
     /// in the runnable's ticks, if that is inside the budget.
     fn look(&self, index: usize, now: u64, stop: &mut u64) {
-        let (Some(slot), Some(Some(line)), Some(seen)) = (
-            self.slots.get(index),
-            self.lines.get(index),
-            self.seen.get(index),
-        ) else {
+        let Some(slot) = self.slots.get(index) else {
             return;
         };
-        let event = slot.next_event_tick().unwrap_or(u64::MAX);
+        // Read through the slot's gate, so that a device with a
+        // [`LazyLink`] knows which event has had its say here and marks
+        // itself only when it has another one ([`LazyLink::settle`]).
+        let event = slot.next_event_seen().unwrap_or(u64::MAX);
+        let (Some(Some(line)), Some(seen)) = (self.lines.get(index), self.seen.get(index)) else {
+            // No line: nothing this device does moves this runnable's stop,
+            // whatever its event is, so any event has had its say.
+            return;
+        };
         if event == seen.load(AtomicOrdering::Relaxed) {
             return;
         }
@@ -2552,7 +2653,48 @@ struct LazyState {
     /// forest — the forest belongs to whoever is driving the run loop — so the
     /// scheduler pushes each domain's position here whenever it advances time.
     present: u64,
+    /// What the device's [`LazyLink`] reads without this lock, when it has
+    /// one. Derived state: in no snapshot, and written only with this lock
+    /// held.
+    gate: Option<Arc<LazyGate>>,
 }
+
+impl LazyState {
+    /// The catch-up target moved, or is about to: the device is no longer
+    /// known to be at it. Called by everything that changes `present` or
+    /// `live`.
+    #[inline]
+    fn stale(&self) {
+        if let Some(gate) = &self.gate {
+            gate.fresh.store(false, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+/// What a lazily-advanced device can know about its slot without taking the
+/// slot's lock: owned by the device's [`LazyLink`] and shared with the slot
+/// when the handle is attached. See [`LazyLink`] for what each half means and
+/// what ends it.
+#[derive(Debug, Default)]
+struct LazyGate {
+    /// The device is caught up: a [`LazyHandle::sync`] now would advance
+    /// nothing, for as long as the device stands at or past `at`.
+    fresh: AtomicBool,
+    /// The device's tick when `fresh` was set.
+    at: AtomicU64,
+    /// `seen` holds what the stop view of the `run` call under way last read
+    /// as this device's next event.
+    seen_valid: AtomicBool,
+    /// That event, `u64::MAX` for none.
+    seen: AtomicU64,
+}
+
+/// The shortest stretch, in the executing runnable's ticks, a device is worth
+/// telling it is caught up for. Ending one costs a cold call out of
+/// [`TickCursor::set`] and a full catch-up at the next access; a device whose
+/// domain ticks faster than that is better asked every time, as it always
+/// was.
+const QUIET_MIN: u64 = 16;
 
 /// One registered lazily-advanced device.
 ///
@@ -2634,7 +2776,84 @@ impl LazySlot {
 
     /// Records where the slot's domain has got to.
     fn publish(&self, present: u64) {
-        self.state.lock().present = present;
+        let mut state = self.state.lock();
+        state.present = present;
+        state.stale();
+    }
+
+    /// The device is not known to be caught up any more
+    /// ([`TickCursor::end_quiet`]).
+    fn stale(&self) {
+        self.state.lock().stale();
+    }
+
+    /// The stop view of a new `run` call has seen none of this device's
+    /// events yet ([`LazyLink::settle`]).
+    fn unsee(&self) {
+        if let Some(gate) = &self.state.lock().gate {
+            gate.seen_valid.store(false, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// [`LazySlot::next_event_tick`] for the stop view of the `run` call
+    /// under way, which notes in the gate that this event has been looked
+    /// at.
+    fn next_event_seen(&self) -> Option<u64> {
+        let state = self.state.lock();
+        let event = state.device.as_ref().and_then(|d| d.next_event_tick());
+        if let Some(gate) = &state.gate {
+            gate.seen
+                .store(event.unwrap_or(u64::MAX), AtomicOrdering::Relaxed);
+            gate.seen_valid.store(true, AtomicOrdering::Relaxed);
+        }
+        event
+    }
+
+    /// After a catch-up: tell the device's [`LazyLink`] it is caught up, if
+    /// it is, and arrange for it to be told when it stops being so.
+    ///
+    /// The target is worked out exactly as [`LazySlot::sync`] works it out.
+    /// With no live view it is the published position, which stands until
+    /// [`LazySlot::publish`]. With one it follows the executing runnable, and
+    /// the device stays at or past it until the runnable reaches the tick
+    /// that converts to the device's *next* one: `forward(e) <= k` exactly
+    /// when `e < backward(k + 1)`, both being the same rational rounded down
+    /// and up ([`Ratio`]). The runnable's cursor is told that tick
+    /// ([`TickCursor::quiet_until`]) and ends the stretch on reaching it.
+    ///
+    /// Not under contention: a second thread's access races the clearing,
+    /// and a dispatched round is not where an uncontended lock is the cost.
+    fn freshen(&self) {
+        let state = self.state.lock();
+        let Some(gate) = &state.gate else {
+            return;
+        };
+        if self.contended.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        let Some(device) = state.device.as_ref() else {
+            return;
+        };
+        let tick = device.current_tick();
+        if state.present > tick {
+            return;
+        }
+        if let Some(live) = &state.live {
+            let Some(done) = tick.checked_sub(live.base_tick) else {
+                return;
+            };
+            let until = live
+                .base_cursor
+                .saturating_add(live.ratio.backward(done.saturating_add(1)));
+            // Which also refuses a device that is behind its target: the
+            // runnable is then already at or past `until`.
+            if until.saturating_sub(live.cursor.get()) < QUIET_MIN {
+                return;
+            }
+            live.cursor.quiet_until(until, self.id);
+        }
+        gate.at.store(tick, AtomicOrdering::Relaxed);
+        gate.fresh.store(true, AtomicOrdering::Relaxed);
     }
 
     /// Brings the device up to date, from `present` or from the last published
@@ -2651,6 +2870,7 @@ impl LazySlot {
             let mut state = self.state.lock();
             if let Some(p) = present {
                 state.present = p;
+                state.stale();
             }
             // The executing runnable's live position, where there is one, is
             // ahead of what the forest has been told: the quantum has not ended
@@ -2731,7 +2951,9 @@ impl LazySlot {
 
     /// Arm the live view of the runnable that is about to execute.
     fn arm(&self, live: Live) {
-        self.state.lock().live = Some(live);
+        let mut state = self.state.lock();
+        state.live = Some(live);
+        state.stale();
     }
 
     /// The device's next event, expressed in the *running runnable's* ticks.
@@ -2754,7 +2976,9 @@ impl LazySlot {
 
     /// Drop it again, so a sync between quanta uses the published position.
     fn disarm(&self) {
-        self.state.lock().live = None;
+        let mut state = self.state.lock();
+        state.live = None;
+        state.stale();
     }
 
     /// Puts the device on a specific tick of its own domain.
@@ -2805,6 +3029,199 @@ impl LazySlot {
             .as_ref()
             .map(|d| d.current_tick())
             .ok_or(SchedError::LazyDeviceBusy(id))
+    }
+}
+
+/// A device's own end of its [`LazyHandle`]: where the handle is kept, and
+/// what lets an access that needs no catch-up find that out without a lock.
+///
+/// # What it replaces
+///
+/// A lazily-advanced device catches itself up before every guest access
+/// ([`LazyHandle::sync`]), and it is handed its handle after it is built
+/// ([`Device::attach_lazy`](crate::core::device::Device::attach_lazy)), so the
+/// handle lives in a `Mutex<Option<LazyHandle>>` and each access pays for
+/// that lock, a reference count up and down, the slot's own lock and a
+/// virtual call to ask the device where it stands — and then, because the
+/// access was noted ([`TickCursor::settle`]), for the slot's lock again when
+/// the core asks whether the device's next event moved. On a status register
+/// polled in a loop that is some three hundred host instructions an access to
+/// learn, nearly every time, that nothing has to happen: a 32 768 Hz device
+/// polled by a 64 MHz core has a new tick to reach on one access in several
+/// hundred.
+///
+/// So the link keeps two facts the scheduler maintains and the device reads
+/// with plain loads.
+///
+/// # *Caught up* — [`LazyLink::sync`]
+///
+/// Set after a catch-up that left the device at or past its target, and true
+/// until something moves the target past where the device stands. Everything
+/// that can is accounted for:
+///
+/// * the scheduler publishing a new position for the domain, which every
+///   advance of virtual time does;
+/// * a live view being armed or dropped around a runnable's `run` call;
+/// * the executing runnable *reaching the tick that converts to the device's
+///   next one* — worked out when the fact is set, and held by the runnable's
+///   cursor as a second deadline beside the devices' own events, so that
+///   publishing a position is still one comparison ([`TickCursor::set`]);
+/// * the device standing somewhere earlier than it did — a restored
+///   snapshot — which is why [`LazyLink::sync`] is given the device's tick.
+///
+/// A round that really runs two runnables at once never sets it.
+///
+/// # *Looked at* — [`LazyLink::settle`]
+///
+/// The core that made an access asks afterwards whether the device's next
+/// event moved, and is answered from the events of the devices marked as
+/// accessed. An event that has not changed since it was last looked at has
+/// nothing to add — that is the first thing the look itself checks — so the
+/// link remembers which event the stop view of the `run` call under way last
+/// read, and the device marks itself only when the event it has *after* the
+/// access is another one. A new `run` call has seen nothing, so the first
+/// access of each is marked as it always was.
+///
+/// # Using it
+///
+/// ```ignore
+/// fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+///     if !attrs.debug {
+///         self.lazy.sync(self.current_tick());
+///     }
+///     // ... the access ...
+///     if !attrs.debug {
+///         self.lazy.settle(self.next_event_tick());
+///     }
+///     Ok(())
+/// }
+/// ```
+///
+/// Both halves, on every path that used to call [`LazyHandle::sync`] with
+/// [`AccessKind::Guest`]: `sync` alone would lose the rule that a device armed
+/// in the middle of a round ends the round at its event. `settle` must be
+/// given exactly what the device's
+/// [`next_event_tick`](crate::core::device::Device::next_event_tick) answers.
+///
+/// Derived state, all of it: nothing here is in a snapshot.
+pub struct LazyLink {
+    handle: Mutex<Option<LazyHandle>>,
+    gate: Arc<LazyGate>,
+}
+
+impl fmt::Debug for LazyLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LazyLink")
+            .field("gate", &self.gate)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for LazyLink {
+    fn default() -> LazyLink {
+        LazyLink::new()
+    }
+}
+
+impl LazyLink {
+    /// A link with no handle yet: every [`LazyLink::sync`] is a no-op until
+    /// one is attached, as it is for a device on a machine that does not
+    /// advance it lazily.
+    #[must_use]
+    pub fn new() -> LazyLink {
+        LazyLink::with_rank(crate::core::sync::LockRank::LEAF)
+    }
+
+    /// The same, keeping the handle under a lock of `rank` — for a device
+    /// that takes the handle out while it holds another leaf.
+    #[must_use]
+    pub fn with_rank(rank: crate::core::sync::LockRank) -> LazyLink {
+        LazyLink {
+            handle: Mutex::with_rank(rank, None),
+            gate: Arc::new(LazyGate::default()),
+        }
+    }
+
+    /// Keep `handle`, and let its slot tell this link what it knows. What
+    /// [`Device::attach_lazy`](crate::core::device::Device::attach_lazy)
+    /// calls.
+    pub fn attach(&self, handle: LazyHandle) {
+        self.gate.fresh.store(false, AtomicOrdering::Relaxed);
+        self.gate.seen_valid.store(false, AtomicOrdering::Relaxed);
+        handle.slot.state.lock().gate = Some(Arc::clone(&self.gate));
+        *self.handle.lock() = Some(handle);
+    }
+
+    /// The handle, if one was attached: for everything that is not the
+    /// per-access catch-up.
+    #[must_use]
+    pub fn handle(&self) -> Option<LazyHandle> {
+        self.handle.lock().clone()
+    }
+
+    /// Whether a [`LazyHandle::sync`] now would advance nothing, for a
+    /// device standing at `tick`.
+    #[inline]
+    #[must_use]
+    pub fn caught_up(&self, tick: u64) -> bool {
+        self.gate.fresh.load(AtomicOrdering::Relaxed)
+            && tick >= self.gate.at.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Bring the device up to date before a guest access:
+    /// [`LazyHandle::sync`] with [`AccessKind::Guest`], skipped when it is
+    /// known to advance nothing. `tick` is where the device stands, its
+    /// [`current_tick`](crate::core::device::Device::current_tick).
+    ///
+    /// A refusal — catch-up for this device already running further up the
+    /// stack — is dropped, as every caller of the handle dropped it: the
+    /// access is answered from where the device stands.
+    ///
+    /// Follow the access with [`LazyLink::settle`].
+    #[inline]
+    pub fn sync(&self, tick: u64) {
+        if !self.caught_up(tick) {
+            self.sync_slow();
+        }
+    }
+
+    /// [`LazyLink::sync`] when the device may be behind.
+    #[cold]
+    #[inline(never)]
+    fn sync_slow(&self) {
+        let Some(handle) = self.handle() else {
+            return;
+        };
+        if handle.sync(AccessKind::Guest).is_ok() {
+            handle.slot.freshen();
+        }
+    }
+
+    /// After a guest access: say what the device's next event now is, so
+    /// that the runnable that made the access is asked to end its round
+    /// there if the event is new ([`TickCursor::settle`]).
+    ///
+    /// `event` is the device's
+    /// [`next_event_tick`](crate::core::device::Device::next_event_tick), as
+    /// it stands once the access is done.
+    #[inline]
+    pub fn settle(&self, event: Option<u64>) {
+        let event = event.unwrap_or(u64::MAX);
+        if self.gate.seen_valid.load(AtomicOrdering::Relaxed)
+            && self.gate.seen.load(AtomicOrdering::Relaxed) == event
+        {
+            return;
+        }
+        self.settle_slow();
+    }
+
+    /// [`LazyLink::settle`] when the event has not been looked at.
+    #[cold]
+    #[inline(never)]
+    fn settle_slow(&self) {
+        if let Some(handle) = self.handle() {
+            handle.event_moved();
+        }
     }
 }
 
@@ -3798,6 +4215,7 @@ impl Scheduler {
             id,
             domain,
             state: Mutex::new(LazyState {
+                gate: None,
                 device: Some(device),
                 live: None,
                 present,
@@ -5443,6 +5861,11 @@ impl Scheduler {
         target: GlobalTime,
         allowed: u64,
     ) -> Option<Arc<StopView>> {
+        // A new view has looked at nothing, whatever the last one saw
+        // ([`LazyLink::settle`]).
+        for slot in &self.lazy {
+            slot.unsee();
+        }
         // `arm_live_cursors` has run for this runnable, so the slice exists
         // whenever the machine has a lazily-advanced device at all.
         let slots = self.lazy_snapshot.clone()?;
@@ -8293,6 +8716,399 @@ mod tests {
             let b = m.positions[1].load(AtomicOrdering::Relaxed);
             assert!(a.abs_diff(b) <= 1, "starter {starter}: {a} against {b}");
         }
+    }
+
+    /// A device a core polls: its tick where the core can read it, a count
+    /// of how often the scheduler had to ask it where it stands, and a
+    /// periodic event once `armed` is given one.
+    #[derive(Debug)]
+    struct Polled {
+        tick: Arc<AtomicU64>,
+        asked: Arc<AtomicU64>,
+        armed: Arc<AtomicU64>,
+        period: u64,
+        fired: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl LazyDevice for Polled {
+        fn current_tick(&self) -> u64 {
+            self.asked.fetch_add(1, AtomicOrdering::Relaxed);
+            self.tick.load(AtomicOrdering::Relaxed)
+        }
+        fn advance_to(&mut self, tick: u64) {
+            self.tick.store(tick, AtomicOrdering::Relaxed);
+            let at = self.armed.load(AtomicOrdering::Relaxed);
+            if at <= tick {
+                self.fired.lock().push(tick);
+                self.armed.store(at + self.period, AtomicOrdering::Relaxed);
+            }
+        }
+        fn next_event_tick(&self) -> Option<u64> {
+            match self.armed.load(AtomicOrdering::Relaxed) {
+                u64::MAX => None,
+                at => Some(at),
+            }
+        }
+    }
+
+    /// A core of one-cycle instructions, each of which accesses the polled
+    /// device — through its [`LazyLink`] when `link` is set, through the
+    /// bare handle otherwise — and honours [`TickCursor::settle`]. It arms
+    /// the device's event on cycle `start` and, on cycle `rewind`, puts the
+    /// device's tick back the way a restored snapshot would.
+    #[derive(Debug)]
+    struct Poller {
+        cursor: Arc<Mutex<Option<TickCursor>>>,
+        handle: LazyHandle,
+        link: Option<Arc<LazyLink>>,
+        tick: Arc<AtomicU64>,
+        armed: Arc<AtomicU64>,
+        start: u64,
+        rewind: u64,
+        period: u64,
+        ticks: u64,
+        /// The device's tick as each access found it.
+        trace: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl Runnable for Poller {
+        fn run(&mut self, budget: Budget) -> Consumed {
+            let cursor = self.cursor.lock().clone().expect("wired");
+            let anchor = cursor.anchor();
+            let mut allowance = budget.ticks;
+            let mut used = 0;
+            while used < allowance {
+                used += 1;
+                self.ticks += 1;
+                cursor.set(anchor + used);
+                if self.ticks == self.rewind {
+                    let at = self.tick.load(AtomicOrdering::Relaxed);
+                    self.tick
+                        .store(at.saturating_sub(2), AtomicOrdering::Relaxed);
+                }
+                match &self.link {
+                    Some(link) => link.sync(self.tick.load(AtomicOrdering::Relaxed)),
+                    None => {
+                        let _ = self.handle.sync(AccessKind::Guest);
+                    }
+                }
+                let at = self.tick.load(AtomicOrdering::Relaxed);
+                self.trace.lock().push(at);
+                if self.ticks == self.start {
+                    self.armed.store(at + self.period, AtomicOrdering::Relaxed);
+                }
+                if let Some(link) = &self.link {
+                    link.settle(match self.armed.load(AtomicOrdering::Relaxed) {
+                        u64::MAX => None,
+                        at => Some(at),
+                    });
+                }
+                if let Some(stop) = cursor.settle(anchor + used) {
+                    allowance = allowance.min(stop - anchor);
+                }
+            }
+            Consumed::new(used)
+        }
+    }
+
+    /// Everything a polling run leaves behind that a guest could tell apart.
+    #[derive(Debug, PartialEq, Eq)]
+    struct PollRun {
+        /// Per core, the device's tick at each access.
+        traces: Vec<Vec<u64>>,
+        /// The device ticks its event was delivered on.
+        fired: Vec<u64>,
+        /// Every round: what each runnable consumed and why it ended.
+        rounds: Vec<(Vec<(RunnableId, u64)>, Ended)>,
+    }
+
+    /// Where the polled device's clock comes from.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PolledOn {
+        /// The cores' own crystal, a hundred core cycles a tick.
+        Slow,
+        /// The cores' own crystal, three ticks a core cycle.
+        Fast,
+        /// A 32 768 Hz crystal of its own.
+        Watch,
+        /// The same, with every core on a crystal of its own as well: the
+        /// one arrangement in which two cores each have a line to the
+        /// device, so each one's stop view has its own say about an event.
+        WatchApart,
+    }
+
+    /// Run `cores` polling cores for three milliseconds — three rounds at
+    /// the least — against one device, and
+    /// return what happened and how many times the scheduler asked the
+    /// device where it stood.
+    fn poll_run(
+        linked: bool,
+        cores: usize,
+        on: PolledOn,
+        start: u64,
+        rewind: u64,
+    ) -> (PollRun, u64) {
+        let mut forest = ClockForest::new();
+        let master = forest
+            .add_oscillator("master", Rational::new(236_250_000, 11).unwrap())
+            .unwrap();
+        let dev_domain = match on {
+            PolledOn::Slow => forest.add_domain("dev", master, 1, 1200).unwrap(),
+            PolledOn::Fast => forest.add_domain("dev", master, 1, 4).unwrap(),
+            PolledOn::Watch | PolledOn::WatchApart => {
+                let lse = forest
+                    .add_oscillator("lse", Rational::new(32_768, 1).unwrap())
+                    .unwrap();
+                forest.add_domain("dev", lse, 1, 1).unwrap()
+            }
+        };
+        let domains: Vec<DomainId> = (0..cores)
+            .map(|i| {
+                let osc = if on == PolledOn::WatchApart && i > 0 {
+                    forest
+                        .add_oscillator("other", Rational::new(236_250_000, 11).unwrap())
+                        .unwrap()
+                } else {
+                    master
+                };
+                forest.add_domain("cpu", osc, 1, 12).unwrap()
+            })
+            .collect();
+        let mut sched = Scheduler::new(forest, SchedulerConfig::default());
+        let tick = Arc::new(AtomicU64::new(0));
+        let asked = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicU64::new(u64::MAX));
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        let period = if on == PolledOn::Fast { 300 } else { 7 };
+        let dev = sched.add_lazy_device(
+            dev_domain,
+            Box::new(Polled {
+                tick: Arc::clone(&tick),
+                asked: Arc::clone(&asked),
+                armed: Arc::clone(&armed),
+                period,
+                fired: Arc::clone(&fired),
+            }),
+        );
+        let handle = sched.lazy_handle(dev).expect("just registered");
+        let link = linked.then(|| {
+            let link = Arc::new(LazyLink::new());
+            link.attach(handle.clone());
+            link
+        });
+        let mut traces = Vec::new();
+        for (i, domain) in domains.iter().enumerate() {
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let cursor = Arc::new(Mutex::new(None));
+            let id = sched.add_runnable(
+                *domain,
+                Box::new(Poller {
+                    cursor: Arc::clone(&cursor),
+                    handle: handle.clone(),
+                    link: link.clone(),
+                    tick: Arc::clone(&tick),
+                    armed: Arc::clone(&armed),
+                    // Only the first core writes; the others only poll.
+                    start: if i == 0 { start } else { 0 },
+                    rewind: if i == 0 { rewind } else { 0 },
+                    period,
+                    ticks: 0,
+                    trace: Arc::clone(&trace),
+                }),
+            );
+            let live = sched.runnable_cursor(id).expect("just registered");
+            live.stop_at_new_events();
+            *cursor.lock() = Some(live);
+            traces.push(trace);
+        }
+        let mut rounds = Vec::new();
+        let deadline = GlobalTime::from_nanos(3_000_000);
+        while sched.now() < deadline {
+            let report = sched.run_quantum_until(deadline).unwrap();
+            sched.sync_lazy_devices().unwrap();
+            rounds.push((report.consumed, report.ended));
+            assert!(rounds.len() < 10_000, "no progress");
+        }
+        let run = PollRun {
+            traces: traces.iter().map(|t| t.lock().clone()).collect(),
+            fired: fired.lock().clone(),
+            rounds,
+        };
+        (run, asked.load(AtomicOrdering::Relaxed))
+    }
+
+    /// A device reached through a [`LazyLink`] is caught up on exactly the
+    /// accesses it was caught up on through its bare handle, its events
+    /// land on the same ticks, and every round ends where it did — on a
+    /// crystal of the core's own, on one two cores share (where there is no
+    /// live view and the target only moves between rounds), and on a
+    /// crystal of the device's own.
+    ///
+    /// That is every way the link's *caught up* can go stale, each shown by
+    /// the trace: the runnable reaching the device's next tick (`Slow`,
+    /// `Watch`, one core), the scheduler publishing a new position (two
+    /// cores), a live view armed and dropped around each `run` call (every
+    /// round of the one-core rows), the device put back behind where it
+    /// stood (`rewind`). And *looked at*: the event armed on cycle 40 is new
+    /// to the stop view, ends the round, and bounds every round after it.
+    #[test]
+    fn a_linked_device_is_caught_up_and_stopped_at_exactly_where_a_bare_handle_is() {
+        for on in [
+            PolledOn::Slow,
+            PolledOn::Fast,
+            PolledOn::Watch,
+            PolledOn::WatchApart,
+        ] {
+            for cores in [1usize, 2] {
+                for (start, rewind) in [(0u64, 0u64), (40, 0), (40, 730), (0, 730)] {
+                    let label =
+                        alloc::format!("{on:?}, {cores} core(s), start {start}, rewind {rewind}");
+                    let (bare, bare_asked) = poll_run(false, cores, on, start, rewind);
+                    let (linked, linked_asked) = poll_run(true, cores, on, start, rewind);
+                    assert!(bare.traces[0].len() > 1_500, "{label}: it ran");
+                    assert!(
+                        bare.traces[0].last() > bare.traces[0].first(),
+                        "{label}: the device moved"
+                    );
+                    if start != 0 {
+                        assert!(bare.fired.len() >= 2, "{label}: {:?}", bare.fired);
+                        assert!(
+                            bare.rounds.iter().any(|(_, why)| *why == Ended::LAZY),
+                            "{label}: a round ended on the event"
+                        );
+                    }
+                    assert_eq!(linked, bare, "{label}");
+                    // And the point of it: the scheduler stopped asking. A
+                    // device ticking three times a core cycle is behind on
+                    // every access, so it is asked every time, as before.
+                    if on != PolledOn::Fast || cores == 2 {
+                        assert!(
+                            linked_asked * 4 < bare_asked,
+                            "{label}: asked {linked_asked} times against {bare_asked}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The two facts a link keeps, one at a time, with no core in the way.
+    #[test]
+    fn a_link_forgets_what_it_knew_when_what_it_knew_stops_being_true() {
+        let (mut sched, _cpu, ppu) = nes_scheduler();
+        let tick = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicU64::new(u64::MAX));
+        let dev = sched.add_lazy_device(
+            ppu,
+            Box::new(Polled {
+                tick: Arc::clone(&tick),
+                asked: Arc::new(AtomicU64::new(0)),
+                armed: Arc::clone(&armed),
+                period: 10,
+                fired: Arc::new(Mutex::new(Vec::new())),
+            }),
+        );
+        let handle = sched.lazy_handle(dev).unwrap();
+        let link = LazyLink::new();
+        let at = || tick.load(AtomicOrdering::Relaxed);
+
+        // No handle: nothing is known and nothing happens.
+        link.sync(0);
+        link.settle(None);
+        assert!(!link.caught_up(0));
+
+        link.attach(handle.clone());
+        assert!(!link.caught_up(at()), "attaching proves nothing");
+        link.sync(at());
+        assert!(link.caught_up(at()), "a catch-up that found nothing to do");
+
+        // The scheduler publishes a new position: the target moved.
+        handle.slot.publish(25);
+        assert!(!link.caught_up(at()));
+        link.sync(at());
+        assert_eq!(at(), 25);
+        assert!(link.caught_up(25));
+
+        // The device stands earlier than it did.
+        assert!(!link.caught_up(24));
+        tick.store(20, AtomicOrdering::Relaxed);
+        link.sync(at());
+        assert_eq!(at(), 25, "caught up again from where it was put");
+
+        // A live view armed, and dropped.
+        let cursor = TickCursor::new();
+        handle.slot.arm(Live {
+            cursor: cursor.clone(),
+            base_cursor: 0,
+            base_tick: 25,
+            ratio: Ratio { num: 1, den: 100 },
+        });
+        assert!(!link.caught_up(at()));
+        cursor.watch(Some(Arc::from(alloc::vec![Arc::clone(&handle.slot)])));
+        link.sync(at());
+        assert!(link.caught_up(at()));
+        // The runnable moves, short of the device's next tick: still true.
+        cursor.set(99);
+        assert!(link.caught_up(at()));
+        // And reaches it.
+        cursor.set(100);
+        assert!(!link.caught_up(at()));
+        link.sync(at());
+        assert_eq!(at(), 26);
+        assert!(link.caught_up(at()));
+        handle.slot.disarm();
+        assert!(!link.caught_up(at()));
+
+        // *Looked at*. Nothing has looked: the device marks itself.
+        let touched = || handle.slot.touched.load(AtomicOrdering::Relaxed);
+        handle.slot.touched.store(0, AtomicOrdering::Relaxed);
+        link.settle(None);
+        assert_ne!(touched(), 0);
+        // A stop view reads the event: the same event marks nothing, another
+        // one does.
+        handle.slot.touched.store(0, AtomicOrdering::Relaxed);
+        assert_eq!(handle.slot.next_event_seen(), None);
+        link.settle(None);
+        assert_eq!(touched(), 0);
+        armed.store(40, AtomicOrdering::Relaxed);
+        link.settle(Some(40));
+        assert_ne!(touched(), 0);
+        // And a new `run` call's view has seen nothing.
+        assert_eq!(handle.slot.next_event_seen(), Some(40));
+        handle.slot.touched.store(0, AtomicOrdering::Relaxed);
+        link.settle(Some(40));
+        assert_eq!(touched(), 0);
+        handle.slot.unsee();
+        link.settle(Some(40));
+        assert_ne!(touched(), 0);
+    }
+
+    /// Every `run` call's stop view starts having looked at nothing, so the
+    /// first access of the call marks the device whatever the last call's
+    /// view had read.
+    #[test]
+    fn a_new_stop_view_has_looked_at_no_linked_device() {
+        let (mut sched, cpu, ppu) = nes_scheduler();
+        let dev = sched.add_lazy_device(
+            ppu,
+            Box::new(Polled {
+                tick: Arc::new(AtomicU64::new(0)),
+                asked: Arc::new(AtomicU64::new(0)),
+                armed: Arc::new(AtomicU64::new(u64::MAX)),
+                period: 10,
+                fired: Arc::new(Mutex::new(Vec::new())),
+            }),
+        );
+        let handle = sched.lazy_handle(dev).unwrap();
+        let link = LazyLink::new();
+        link.attach(handle.clone());
+        sched.add_runnable(cpu, Box::new(Cpu::default()));
+        let seen = || link.gate.seen_valid.load(AtomicOrdering::Relaxed);
+
+        assert_eq!(handle.slot.next_event_seen(), None);
+        assert!(seen());
+        let _ = sched.stop_view(0, GlobalTime::from_nanos(1_000_000), 100);
+        assert!(!seen());
     }
 
     /// A run taken in pieces is the run taken whole, when a round ends early
