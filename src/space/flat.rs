@@ -207,13 +207,29 @@ impl FlatLeaf {
     /// out an offset to keep: here the offset is read at the access, under the
     /// view, exactly where the general path reads it.
     fn quick_perms(&self) -> Perms {
+        if self.period != 0 {
+            return Perms::NONE;
+        }
+        self.plain_perms()
+    }
+
+    /// [`quick_perms`](FlatLeaf::quick_perms) less its first condition: the
+    /// permissions under which an access is one plain store *provided it
+    /// stays inside one period* of a window that repeats. For a window that
+    /// does not, this is `quick_perms`.
+    ///
+    /// For the per-master caches, which keep a repeating window as one span
+    /// per period and so have that proviso by construction. The path under
+    /// the view does not use it: there the offset is a modulus per access,
+    /// and `quick` stays empty.
+    pub(super) fn plain_perms(&self) -> Perms {
         let c = &self.constraints;
         let permissive = c.min == Width::U8
             && c.max == Width::U64
             && !c.natural_alignment
             && !c.secure_only
             && !c.privileged_only;
-        if self.period != 0 || !permissive {
+        if !permissive {
             return Perms::NONE;
         }
         match &self.target {
@@ -1759,12 +1775,24 @@ fn resolve_region(
                 at: region.name().to_string(),
                 message: "a repeating window's target must be a leaf".to_string(),
             })?;
+            // A window that never reaches its own wrap does not repeat, and
+            // is flattened as the plain mapping it is: a mirror exactly one
+            // period long, which is how a machine says "this ROM, here" when
+            // the same statement would repeat a smaller one. With a period
+            // it would be refused by everything that keeps an offset — the
+            // quick path, a direct span, the software TLB, a hypervisor's
+            // memory slot — to guard against a wrap that cannot happen. The
+            // bytes are the same either way: `(fixed + rel) % period` is
+            // `fixed + rel` for every `rel` below `len`.
+            let fixed = off % period;
+            let wraps = fixed.checked_add(len).is_none_or(|end| end > period);
+            let period = if wraps { period } else { 0 };
             out.push(Piece {
                 start: 0,
                 len,
                 leaves: alloc::vec![LeafSpec {
                     target,
-                    fixed: off % period,
+                    fixed,
                     terms: Vec::new(),
                     period,
                     constraints,

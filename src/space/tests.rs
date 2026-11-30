@@ -3580,12 +3580,20 @@ fn an_access_cache_is_the_space_to_its_master() {
     let map = cache.map.as_deref().expect("the cache was used");
     let serves = |a: u64, width: Width, need: Perms| map.find(a, width, need).is_some();
     for a in [
-        0x000, 0x100, 0x200, 0x300, 0x400, 0x500, 0x900, 0xa00, 0x1100,
+        0x000, 0x100, 0x200, 0x300, 0x400, 0x500, 0x900, 0xa00, 0xb00, 0x1100,
     ] {
         assert!(serves(a, Width::U32, Perms::READ), "{a:#x} is a store");
     }
-    for a in [0x600, 0x700, 0x800, 0xb00, 0xc00, 0xd00, 0xe00, 0xf00] {
+    for a in [0x600, 0x700, 0x800, 0xc00, 0xd00, 0xe00, 0xf00] {
         assert!(!serves(a, Width::U32, Perms::READ), "{a:#x} is not");
+    }
+    // The repeating window is there a period at a time: served inside each
+    // sixteen bytes, and not across the wrap between two of them.
+    for a in [0xb00, 0xb0c, 0xb10, 0xb3c] {
+        assert!(serves(a, Width::U32, Perms::WRITE), "{a:#x}, in a period");
+    }
+    for a in [0xb0d, 0xb0f, 0xb2e, 0xb3d] {
+        assert!(!serves(a, Width::U32, Perms::READ), "{a:#x}, over a wrap");
     }
     assert!(!serves(0x400, Width::U16, Perms::EXEC), "r-- fetched");
     assert!(serves(0x500, Width::U16, Perms::EXEC), "r-x fetched");

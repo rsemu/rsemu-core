@@ -36,9 +36,10 @@
 //! the leaf, and makes the same final call they make
 //! (`RamStore::read_value` or `write_value`, at the leaf's offset plus the
 //! distance into the entry, in the leaf's byte order). Concretely an entry is
-//! in the map only if it is a single leaf that is RAM or ROM, whose window
-//! does not repeat, whose constraints accept every width at any alignment
-//! from any master, and — the one condition the in-space quick path does not
+//! in the map only if it is a single leaf that is RAM or ROM, whose
+//! constraints accept every width at any alignment from any master, whose
+//! window does not repeat — or does, and is then in the map as one span *per
+//! period*, each of which is a window that does not — and — the one condition the in-space quick path does not
 //! need — which is **not rebasable**: a bank switch slides a leaf's offset
 //! and deliberately bumps no generation (see the module docs of
 //! [`space`](super), "Two kinds of change"), so an offset copied out of one
@@ -280,32 +281,76 @@ pub(super) struct QuickMap {
 }
 
 impl QuickMap {
+    /// The most periods of one repeating window that are kept, as a span
+    /// each. A 128 KiB ROM answering through four megabytes is thirty-two; a
+    /// window that repeats more often than this is small memory seen many
+    /// times, and stays the space's.
+    const REPEATS: u64 = 64;
+
     /// The plain stores of `flat`.
+    ///
+    /// A window that **repeats** — a ROM smaller than the select that decodes
+    /// it, main memory with address lines left undecoded — is kept as one
+    /// span per period. Inside a period it is a plain store at a fixed
+    /// offset like any other; the one access it is not, the one that runs
+    /// across a wrap, lies in no single span and so goes to the space, which
+    /// is where a straddle goes anyway.
     pub(super) fn build(flat: &FlatView) -> QuickMap {
-        let spans: Vec<Span> = flat
-            .entries()
-            .iter()
-            .filter_map(|e| {
-                let leaf = e.leaf()?;
+        let mut spans: Vec<Span> = Vec::new();
+        for e in flat.entries() {
+            let Some(leaf) = e.leaf() else { continue };
+            if leaf.is_rebasable() {
+                continue;
+            }
+            let store = || match leaf.target() {
+                FlatTarget::Ram(s) => Some(Store::Ram(Arc::clone(s))),
+                FlatTarget::Rom { store, .. } => Some(Store::Rom(Arc::clone(store))),
+                FlatTarget::Io(..) => None,
+            };
+            let endian = leaf.constraints().endian;
+            let Some(period) = leaf.period() else {
                 let perms = leaf.quick();
-                if perms.is_none() || leaf.is_rebasable() {
-                    return None;
+                if perms.is_none() {
+                    continue;
                 }
-                let store = match leaf.target() {
-                    FlatTarget::Ram(s) => Store::Ram(Arc::clone(s)),
-                    FlatTarget::Rom { store, .. } => Store::Rom(Arc::clone(store)),
-                    FlatTarget::Io(..) => return None,
-                };
-                Some(Span {
+                let Some(store) = store() else { continue };
+                spans.push(Span {
                     start: e.start(),
                     len: e.len(),
                     offset: leaf.offset(),
                     perms,
-                    endian: leaf.constraints().endian,
+                    endian,
                     store,
-                })
-            })
-            .collect();
+                });
+                continue;
+            };
+            // What `quick` would have been but for the period, with the one
+            // thing the entry takes away from it: a write that belongs to
+            // another chip.
+            let mut perms = leaf.plain_perms();
+            if e.write_to().is_some() {
+                perms = perms.without(Perms::WRITE);
+            }
+            if perms.is_none() || e.len().div_ceil(period) > Self::REPEATS {
+                continue;
+            }
+            let mut rel = 0u64;
+            while rel < e.len() {
+                let offset = leaf.offset_of(rel);
+                // To the wrap, or to the end of the window.
+                let len = (period - offset).min(e.len() - rel);
+                let Some(store) = store() else { break };
+                spans.push(Span {
+                    start: e.start() + rel,
+                    len,
+                    offset,
+                    perms,
+                    endian,
+                    store,
+                });
+                rel += len;
+            }
+        }
         let buckets = Buckets::build(&spans);
         QuickMap { spans, buckets }
     }
@@ -1201,6 +1246,150 @@ mod tests {
         let empty = AddressSpace::new("empty", 32);
         assert!(cache.read(&empty, 0x10, Width::U8, AT).is_err());
         assert_eq!(gap(&cache), (0, 0));
+    }
+
+    /// A window that repeats, three ways, each held to the space at every
+    /// address and width — the accesses that straddle a wrap among them —
+    /// for loads, fetches and stores:
+    ///
+    /// * exactly one period long, which is not a repeat at all and is
+    ///   flattened as the plain mapping it is;
+    /// * four periods of RAM, which the map keeps as four spans;
+    /// * more periods than the map keeps, which stays the space's.
+    #[test]
+    fn a_repeating_window_is_served_a_period_at_a_time() {
+        let patterned = |len: u64, seed: u8| {
+            let store = Arc::new(RamStore::new(len));
+            for i in 0..len {
+                store
+                    .write_u8(i, seed ^ (i as u8).wrapping_mul(29))
+                    .unwrap();
+            }
+            store.clear_dirty();
+            store
+        };
+        let (one, four, many) = (patterned(0x100, 1), patterned(0x40, 2), patterned(8, 3));
+        let image: alloc::vec::Vec<u8> = (0..0x40u8).map(|i| i.wrapping_mul(13)).collect();
+        let build = || {
+            let space = AddressSpace::new("mem", 32);
+            let mut t = space.topology();
+            let mirror = |name: &'static str, store: &Arc<RamStore>, len: u64| {
+                Region::mirror(name, Region::ram("unit", Arc::clone(store)), len).unwrap()
+            };
+            t.map(mirror("one", &one, 0x100), 0x1000).unwrap();
+            t.map(mirror("four", &four, 0x100), 0x2000).unwrap();
+            t.map(mirror("many", &many, 0x400), 0x3000).unwrap();
+            let rom = Region::rom(
+                "rom",
+                Arc::new(RomStore::new(image.clone())),
+                RomWrite::Ignore,
+            );
+            t.map(Region::mirror("rom-twice", rom, 0x80).unwrap(), 0x4000)
+                .unwrap();
+            drop(t);
+            space
+        };
+        let space = build();
+
+        // What the flat view and the map made of them.
+        {
+            let view = space.view();
+            let period = |a: u64| {
+                let entry = view.flat_view().entry(view.locate(a).unwrap()).unwrap();
+                entry.leaf().unwrap().period()
+            };
+            assert_eq!(period(0x1000), None, "one period is no repeat");
+            assert_eq!(period(0x2000), Some(0x40));
+            assert_eq!(period(0x3000), Some(8));
+            assert_eq!(view.flat_view().len(), 4, "still one entry each");
+        }
+        let mut cache = AccessCache::new();
+        for _ in 0..2 {
+            agree(&mut cache, &space, 0x1000, 0x100);
+            agree(&mut cache, &space, 0x2000, 0x100);
+            agree(&mut cache, &space, 0x3000, 0x400);
+            agree(&mut cache, &space, 0x4000, 0x80);
+        }
+        let map = cache.map.as_deref().unwrap();
+        let spans: alloc::vec::Vec<(u64, u64, u64)> = map
+            .spans
+            .iter()
+            .map(|s| (s.start, s.len, s.offset))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (0x1000, 0x100, 0),
+                (0x2000, 0x40, 0),
+                (0x2040, 0x40, 0),
+                (0x2080, 0x40, 0),
+                (0x20c0, 0x40, 0),
+                (0x4000, 0x40, 0),
+                (0x4040, 0x40, 0),
+            ],
+            "one span, four, none for 128 periods, and two of ROM"
+        );
+        // Inside a period the map serves; across a wrap it does not.
+        assert!(map.find(0x203c, Width::U32, Perms::READ).is_some());
+        assert!(map.find(0x203d, Width::U32, Perms::READ).is_none());
+        assert!(map.find(0x207f, Width::U16, Perms::WRITE).is_none());
+        assert!(map.find(0x403e, Width::U32, Perms::EXEC).is_none());
+        assert!(map.find(0x4040, Width::U32, Perms::WRITE).is_none(), "ROM");
+
+        // A span handle stops at the wrap, not at the window.
+        let span = cache.span_at(&space, 0x2050, Perms::READ).unwrap();
+        assert_eq!(span.len(), 0x30);
+        assert_eq!(
+            span.read_value(0x2e, Width::U16),
+            space.read(0x207e, Width::U16, AT).ok()
+        );
+        assert_eq!(span.read_value(0x2f, Width::U16), None);
+
+        // Stores, against a twin written through the space: the same result,
+        // the same bytes everywhere the unit shows, the same dirty pages.
+        let (one2, four2, many2) = (patterned(0x100, 1), patterned(0x40, 2), patterned(8, 3));
+        let twin = {
+            let space = AddressSpace::new("mem", 32);
+            let mut t = space.topology();
+            let mirror = |name: &'static str, store: &Arc<RamStore>, len: u64| {
+                Region::mirror(name, Region::ram("unit", Arc::clone(store)), len).unwrap()
+            };
+            t.map(mirror("one", &one2, 0x100), 0x1000).unwrap();
+            t.map(mirror("four", &four2, 0x100), 0x2000).unwrap();
+            t.map(mirror("many", &many2, 0x400), 0x3000).unwrap();
+            drop(t);
+            space
+        };
+        let mut seq = 0u64;
+        for (base, len) in [(0x1000u64, 0x100u64), (0x2000, 0x100), (0x3000, 0x40)] {
+            for addr in base.saturating_sub(2)..base + len + 2 {
+                for width in [Width::U8, Width::U16, Width::U32, Width::U64] {
+                    seq += 1;
+                    let value = seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    assert_eq!(
+                        cache.write(&space, addr, width, value, AT),
+                        twin.write(addr, width, value, AT),
+                        "{width:?} at {addr:#x}"
+                    );
+                }
+            }
+            for (a, b) in [(&one, &one2), (&four, &four2), (&many, &many2)] {
+                for i in 0..a.len() {
+                    assert_eq!(a.read_u8(i), b.read_u8(i), "byte {i:#x} after {base:#x}");
+                }
+                assert_eq!(a.dirty_page_count(), b.dirty_page_count());
+            }
+        }
+        // And what was stored through one copy is read through another.
+        cache
+            .write(&space, 0x2044, Width::U32, 0xdead_beef, AT)
+            .unwrap();
+        assert_eq!(cache.read(&space, 0x20c4, Width::U32, AT), Ok(0xdead_beef));
+        assert_eq!(space.read(0x2004, Width::U32, AT), Ok(0xdead_beef));
+        assert_eq!(
+            four.read_value(4, Width::U32, Endian::Little),
+            Ok(0xdead_beef)
+        );
     }
 
     /// A memo is per kind and is filled only by an access of its kind that
