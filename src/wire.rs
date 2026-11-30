@@ -891,6 +891,28 @@ pub trait LocalController: Send + Sync + fmt::Debug {
     /// lock held on its side, so an implementation is free to take its own.
     fn take_startup(&self) -> Startup;
 
+    /// Promise to raise `notice` whenever [`take_startup`]'s answer may have
+    /// changed, so the processor can stop asking at every boundary.
+    ///
+    /// Returning `true` is the promise: from now on, every write to anything
+    /// `take_startup` reports — an INIT accepted, the INIT line moving in
+    /// *either* direction, a Start-Up latched, a reset, a snapshot load —
+    /// raises `notice` **before the critical section that made the change is
+    /// left**. A processor that finds the notice clear may then keep the last
+    /// answer it was given, because an ask could only repeat it. Raising it
+    /// when nothing changed is always allowed; it costs one ask.
+    ///
+    /// The default makes no promise and keeps nothing, and the processor goes
+    /// on asking once per instruction, which is always correct.
+    ///
+    /// The notice is the processor's and holds no reference to anything, so a
+    /// controller keeping it closes no cycle.
+    ///
+    /// [`take_startup`]: LocalController::take_startup
+    fn watch(&self, _notice: &Arc<Notice>) -> bool {
+        false
+    }
+
     /// The controller's own base and enable register, as the processor reads
     /// it — `IA32_APIC_BASE` on an x86.
     ///
@@ -942,6 +964,75 @@ impl Startup {
     #[must_use]
     pub const fn is_none(self) -> bool {
         !self.init && !self.held && self.page.is_none()
+    }
+}
+
+/// One bit that says *ask again*: the lock-free half of a seam whose other
+/// half takes a lock.
+///
+/// A processor asks its [`LocalController`] a question at every instruction
+/// boundary whose answer changes a handful of times in a machine's life, and
+/// the ask is a critical section in the controller. This is how the controller
+/// says "nothing you were told has changed" without being asked: it
+/// [`raise`](Notice::raise)s the notice when the answer may have moved, and a
+/// processor that finds it clear skips the ask.
+///
+/// # Why this loses nothing
+///
+/// The writer raises **inside** the critical section that changes the answer;
+/// the reader [`take`](Notice::take)s **before** it asks. So for any change,
+/// either the reader's take saw the raise and its ask — which waits for that
+/// critical section — sees the change, or the raise came after the take and is
+/// still standing at the reader's next look. An ask the notice provoked for
+/// nothing is harmless by the contract of what is asked: a question whose
+/// answer has not changed gives the answer the reader already holds.
+///
+/// It is **derived state**: never serialized, raised at construction, and
+/// raised again by everything that restores either side — so the first look
+/// after a load asks, whatever order the two sides were restored in.
+#[derive(Debug)]
+pub struct Notice {
+    raised: AtomicBool,
+}
+
+impl Notice {
+    /// A notice already raised: nothing has been asked yet, so the first look
+    /// must ask.
+    #[must_use]
+    pub const fn new() -> Notice {
+        Notice {
+            raised: AtomicBool::new(true),
+        }
+    }
+
+    /// Say that the answer may have changed.
+    #[inline]
+    pub fn raise(&self) {
+        self.raised.store(true, SeqCst);
+    }
+
+    /// Whether it is raised, without lowering it.
+    #[inline]
+    #[must_use]
+    pub fn is_raised(&self) -> bool {
+        self.raised.load(SeqCst)
+    }
+
+    /// Lower it, reporting whether it was raised. The caller asks *after*
+    /// this returns `true`, never before.
+    ///
+    /// Loaded before it is swapped, so a look that finds it clear is a plain
+    /// read rather than a write to a line the raiser's thread also holds.
+    #[inline]
+    #[must_use]
+    pub fn take(&self) -> bool {
+        self.raised.load(SeqCst) && self.raised.swap(false, SeqCst)
+    }
+}
+
+impl Default for Notice {
+    fn default() -> Notice {
+        Notice::new()
     }
 }
 
@@ -3109,6 +3200,50 @@ mod tests {
             IntAckResponse::Vector(8)
         );
         assert_eq!(pic.asked(), 1);
+    }
+
+    #[test]
+    fn a_notice_starts_raised_and_is_lowered_only_by_being_taken() {
+        let notice = Notice::new();
+        assert!(notice.is_raised(), "nothing has been asked yet");
+        assert!(notice.is_raised(), "and looking does not lower it");
+        assert!(notice.take(), "the first look asks");
+        assert!(!notice.is_raised());
+        assert!(!notice.take(), "and it is taken once");
+        notice.raise();
+        notice.raise();
+        assert!(notice.take(), "two raises are one ask");
+        assert!(!notice.take());
+        assert!(Notice::default().is_raised(), "the default is the same one");
+    }
+
+    #[test]
+    fn a_raise_that_lands_after_the_take_is_still_standing_at_the_next_look() {
+        // The order the type's documentation argues from, acted out: the
+        // reader takes, the writer changes its answer and raises, the reader
+        // asks. Whether or not that ask saw the change, the next look asks
+        // again -- which is what makes an ask that raced the change harmless.
+        let notice = Notice::new();
+        assert!(notice.take());
+        notice.raise();
+        assert!(notice.is_raised());
+        assert!(notice.take());
+    }
+
+    #[test]
+    fn a_controller_that_makes_no_promise_keeps_no_notice() {
+        #[derive(Debug)]
+        struct Silent;
+        impl LocalController for Silent {
+            fn take_startup(&self) -> Startup {
+                Startup::NONE
+            }
+        }
+        let notice = Arc::new(Notice::new());
+        assert!(notice.take());
+        assert!(!Silent.watch(&notice), "the default promises nothing");
+        assert!(!notice.is_raised(), "and touches nothing");
+        assert_eq!(Arc::strong_count(&notice), 1, "and keeps nothing");
     }
 
     #[test]
