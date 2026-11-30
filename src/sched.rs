@@ -2687,6 +2687,10 @@ struct LazyGate {
     seen_valid: AtomicBool,
     /// That event, `u64::MAX` for none.
     seen: AtomicU64,
+    /// How many [`LazyLink::sync`] calls have not had their
+    /// [`LazyLink::settle`] yet. A count rather than a flag: an access to a
+    /// device can reach the same device again before it returns.
+    owed: AtomicU32,
 }
 
 /// The shortest stretch, in the executing runnable's ticks, a device is worth
@@ -2809,36 +2813,35 @@ impl LazySlot {
         event
     }
 
-    /// After a catch-up: tell the device's [`LazyLink`] it is caught up, if
-    /// it is, and arrange for it to be told when it stops being so.
+    /// After a catch-up that left the device at `tick`: tell the device's
+    /// [`LazyLink`] it is caught up, if it is, and arrange for it to be told
+    /// when it stops being so. `state` is this slot's, held by the caller.
     ///
-    /// The target is worked out exactly as [`LazySlot::sync`] works it out.
-    /// With no live view it is the published position, which stands until
-    /// [`LazySlot::publish`]. With one it follows the executing runnable, and
-    /// the device stays at or past it until the runnable reaches the tick
-    /// that converts to the device's *next* one: `forward(e) <= k` exactly
-    /// when `e < backward(k + 1)`, both being the same rational rounded down
-    /// and up ([`Ratio`]). The runnable's cursor is told that tick
-    /// ([`TickCursor::quiet_until`]) and ends the stretch on reaching it.
+    /// The target is worked out exactly as [`LazySlot::sync_as`] works it
+    /// out. With no live view it is the published position, which stands
+    /// until [`LazySlot::publish`]. With one it follows the executing
+    /// runnable, and the device stays at or past it until the runnable
+    /// reaches the tick that converts to the device's *next* one:
+    /// `forward(e) <= k` exactly when `e < backward(k + 1)`, both being the
+    /// same rational rounded down and up ([`Ratio`]). The runnable's cursor
+    /// is told that tick ([`TickCursor::quiet_until`]) and ends the stretch
+    /// on reaching it.
     ///
     /// Not under contention: a second thread's access races the clearing,
     /// and a dispatched round is not where an uncontended lock is the cost.
-    fn freshen(&self) {
-        let state = self.state.lock();
+    fn freshen(&self, state: &LazyState, tick: u64) {
         let Some(gate) = &state.gate else {
             return;
         };
-        if self.contended.load(AtomicOrdering::Relaxed) {
-            return;
-        }
-        let Some(device) = state.device.as_ref() else {
-            return;
-        };
-        let tick = device.current_tick();
-        if state.present > tick {
+        if state.present > tick || self.contended.load(AtomicOrdering::Relaxed) {
             return;
         }
         if let Some(live) = &state.live {
+            // One of the device's ticks lasts `den / num` of the runnable's:
+            // a device that fast is refused before the division below.
+            if live.ratio.den < live.ratio.num.saturating_mul(QUIET_MIN) {
+                return;
+            }
             let Some(done) = tick.checked_sub(live.base_tick) else {
                 return;
             };
@@ -2865,6 +2868,27 @@ impl LazySlot {
     /// §4.7's re-entrancy contract satisfied by construction rather than by
     /// good intentions.
     fn sync(&self, id: LazyId, present: Option<u64>, kind: AccessKind) -> SchedResult<u64> {
+        self.sync_as::<false>(id, present, kind)
+    }
+
+    /// [`LazySlot::sync`] for a guest access from a device with a
+    /// [`LazyLink`], which is told whether the catch-up left it caught up
+    /// ([`LazySlot::freshen`]) inside the critical sections the catch-up
+    /// takes anyway.
+    fn sync_linked(&self, id: LazyId) -> SchedResult<u64> {
+        self.sync_as::<true>(id, None, AccessKind::Guest)
+    }
+
+    /// The body of both. A constant rather than an argument so that the
+    /// path every bus access of a machine without links takes is compiled
+    /// without the question.
+    #[inline(always)]
+    fn sync_as<const LINKED: bool>(
+        &self,
+        id: LazyId,
+        present: Option<u64>,
+        kind: AccessKind,
+    ) -> SchedResult<u64> {
         let mut spins = 0u32;
         let (mut device, from, target) = loop {
             let mut state = self.state.lock();
@@ -2889,6 +2913,9 @@ impl LazySlot {
                 return Ok(from);
             }
             if target <= from {
+                if LINKED {
+                    self.freshen(&state, from);
+                }
                 return Ok(from);
             }
             let device = state.device.take().expect("borrowed successfully above");
@@ -2914,7 +2941,13 @@ impl LazySlot {
             }
             to = reached;
         }
-        self.state.lock().device = Some(device);
+        {
+            let mut state = self.state.lock();
+            state.device = Some(device);
+            if LINKED {
+                self.freshen(&state, to);
+            }
+        }
         if to < from {
             return Err(SchedError::NonMonotonicDevice {
                 device: id,
@@ -3086,22 +3119,28 @@ impl LazySlot {
 ///
 /// ```ignore
 /// fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+///     let res = self.read_register(offset, dst, attrs);
+///     self.lazy.settle(self.next_event_tick());
+///     res
+/// }
+///
+/// fn read_register(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+///     // ... what is refused before the device is looked at ...
 ///     if !attrs.debug {
 ///         self.lazy.sync(self.current_tick());
 ///     }
 ///     // ... the access ...
-///     if !attrs.debug {
-///         self.lazy.settle(self.next_event_tick());
-///     }
-///     Ok(())
 /// }
 /// ```
 ///
-/// Both halves, on every path that used to call [`LazyHandle::sync`] with
-/// [`AccessKind::Guest`]: `sync` alone would lose the rule that a device armed
-/// in the middle of a round ends the round at its event. `settle` must be
-/// given exactly what the device's
-/// [`next_event_tick`](crate::core::device::Device::next_event_tick) answers.
+/// Both halves, for every guest access that used to call
+/// [`LazyHandle::sync`]: `sync` alone would lose the rule that a device armed
+/// in the middle of a round ends the round at its event. `settle` does
+/// nothing unless a `sync` is owed one, so it goes at the end of the access
+/// whichever way the access went, and it must be given exactly what the
+/// device's [`next_event_tick`](crate::core::device::Device::next_event_tick)
+/// answers. A catch-up that is not an access with an end — a wire's sink —
+/// is [`LazyLink::sync_marked`], which is the handle's own `sync`.
 ///
 /// Derived state, all of it: nothing here is in a snapshot.
 pub struct LazyLink {
@@ -3146,6 +3185,7 @@ impl LazyLink {
     /// [`Device::attach_lazy`](crate::core::device::Device::attach_lazy)
     /// calls.
     pub fn attach(&self, handle: LazyHandle) {
+        self.gate.owed.store(0, AtomicOrdering::Relaxed);
         self.gate.fresh.store(false, AtomicOrdering::Relaxed);
         self.gate.seen_valid.store(false, AtomicOrdering::Relaxed);
         handle.slot.state.lock().gate = Some(Arc::clone(&self.gate));
@@ -3177,9 +3217,15 @@ impl LazyLink {
     /// stack — is dropped, as every caller of the handle dropped it: the
     /// access is answered from where the device stands.
     ///
-    /// Follow the access with [`LazyLink::settle`].
+    /// Follow the access with [`LazyLink::settle`], once per call of this:
+    /// that is what notes the access, and until it is called the access is
+    /// owed a note.
     #[inline]
     pub fn sync(&self, tick: u64) {
+        let owed = self.gate.owed.load(AtomicOrdering::Relaxed);
+        self.gate
+            .owed
+            .store(owed.saturating_add(1), AtomicOrdering::Relaxed);
         if !self.caught_up(tick) {
             self.sync_slow();
         }
@@ -3189,11 +3235,23 @@ impl LazyLink {
     #[cold]
     #[inline(never)]
     fn sync_slow(&self) {
+        if let Some(handle) = self.handle() {
+            let _ = handle.slot.sync_linked(handle.id);
+        }
+    }
+
+    /// [`LazyHandle::sync`] with [`AccessKind::Guest`], whole: the catch-up,
+    /// skipped when it is known to advance nothing, **and** the note that
+    /// the device was reached. For a caller that is not an access with an
+    /// end to call [`LazyLink::settle`] at — a wire's sink catching the
+    /// device up before it applies a new level.
+    pub fn sync_marked(&self, tick: u64) {
         let Some(handle) = self.handle() else {
             return;
         };
-        if handle.sync(AccessKind::Guest).is_ok() {
-            handle.slot.freshen();
+        handle.slot.touch();
+        if !self.caught_up(tick) {
+            let _ = handle.slot.sync_linked(handle.id);
         }
     }
 
@@ -3204,8 +3262,18 @@ impl LazyLink {
     /// `event` is the device's
     /// [`next_event_tick`](crate::core::device::Device::next_event_tick), as
     /// it stands once the access is done.
+    ///
+    /// Does nothing unless a [`LazyLink::sync`] is owed one, so it may be
+    /// called at the end of an access whichever way the access went: an
+    /// access refused before it caught the device up notes nothing, as it
+    /// never did.
     #[inline]
     pub fn settle(&self, event: Option<u64>) {
+        let owed = self.gate.owed.load(AtomicOrdering::Relaxed);
+        if owed == 0 {
+            return;
+        }
+        self.gate.owed.store(owed - 1, AtomicOrdering::Relaxed);
         let event = event.unwrap_or(u64::MAX);
         if self.gate.seen_valid.load(AtomicOrdering::Relaxed)
             && self.gate.seen.load(AtomicOrdering::Relaxed) == event
@@ -9081,6 +9149,30 @@ mod tests {
         handle.slot.unsee();
         link.settle(Some(40));
         assert_ne!(touched(), 0);
+
+        // Every catch-up above has had its note. With none owed, the end of
+        // an access that never caught the device up notes nothing, whatever
+        // the event is; one that did is owed exactly one.
+        handle.slot.touched.store(0, AtomicOrdering::Relaxed);
+        link.settle(Some(41));
+        assert_eq!(touched(), 0);
+        link.sync(at());
+        link.settle(Some(41));
+        assert_ne!(touched(), 0);
+        handle.slot.touched.store(0, AtomicOrdering::Relaxed);
+        link.settle(Some(42));
+        assert_eq!(touched(), 0);
+
+        // A catch-up with no end to settle at is the handle's own: it
+        // catches up, and it notes the device there and then.
+        handle.slot.publish(30);
+        link.sync_marked(at());
+        assert_eq!(at(), 30);
+        assert_ne!(touched(), 0);
+        assert!(link.caught_up(at()));
+        handle.slot.touched.store(0, AtomicOrdering::Relaxed);
+        link.sync_marked(at());
+        assert_ne!(touched(), 0, "noted even when there is nothing to catch up");
     }
 
     /// Every `run` call's stop view starts having looked at nothing, so the
