@@ -226,6 +226,43 @@ impl Last {
     }
 }
 
+/// Where the last access the map could not serve landed, when that was
+/// between two of its spans: the whole stretch of addresses no span covers.
+///
+/// An access that starts in such a stretch is the space's whatever its kind,
+/// width or permission — a device, a hole, a region with rules — so the
+/// next one that starts there need not look the map up to find that out
+/// again. A device's registers are read in a loop far more often than once,
+/// and a machine's devices sit together between its memories: without this
+/// every one of those reads paid the table lookup and the scan on its way to
+/// the same answer.
+///
+/// Dropped with the map, like the memos it sits beside.
+#[derive(Debug, Clone, Copy)]
+struct Gap {
+    /// First address of the stretch.
+    start: u64,
+    /// How many addresses. Zero for "none remembered".
+    len: u64,
+}
+
+impl Gap {
+    /// Nothing remembered.
+    const NONE: Gap = Gap { start: 0, len: 0 };
+
+    /// Whether `addr` is in the stretch.
+    #[inline(always)]
+    fn holds(&self, addr: u64) -> bool {
+        addr.wrapping_sub(self.start) < self.len
+    }
+}
+
+impl Default for Gap {
+    fn default() -> Gap {
+        Gap::NONE
+    }
+}
+
 /// The plain stores of one space at one topology generation.
 ///
 /// Derived state (`CLAUDE.md`, *Devices*): rebuilt from the flat view on every
@@ -290,6 +327,38 @@ impl QuickMap {
             return None;
         }
         Some(Last::of(span, index))
+    }
+
+    /// The stretch of addresses around `addr` that no span covers, or
+    /// [`Gap::NONE`] if a span does cover it — in which case whatever turned
+    /// the access away was about that access (its width, its permission) and
+    /// says nothing about the next.
+    ///
+    /// Out of line and unhurried: a binary search, made when an access goes
+    /// to the space from an address the last such access did not share a
+    /// stretch with.
+    #[inline(never)]
+    fn gap_at(&self, addr: u64) -> Gap {
+        let next = self.spans.partition_point(|s| s.start <= addr);
+        let start = match next.checked_sub(1).and_then(|i| self.spans.get(i)) {
+            Some(prev) if addr.wrapping_sub(prev.start) < prev.len => return Gap::NONE,
+            // A span that reaches the top of the address space has nothing
+            // above it, so `addr` was inside it and this is not reached; the
+            // check is for the arithmetic, not the case.
+            Some(prev) => match prev.start.checked_add(prev.len) {
+                Some(end) => end,
+                None => return Gap::NONE,
+            },
+            None => 0,
+        };
+        // Up to the next span, or to the top: `0 - start` is the count of
+        // addresses from `start` through `u64::MAX`, and is zero — nothing
+        // remembered — only for a map with no spans at all.
+        let end = self.spans.get(next).map_or(0, |s| s.start);
+        Gap {
+            start,
+            len: end.wrapping_sub(start),
+        }
     }
 }
 
@@ -434,6 +503,9 @@ pub struct AccessCache {
     /// The same for the last store: a span of RAM that grants
     /// [`Perms::WRITE`].
     stores: Last,
+    /// Where the last access `map` could not serve landed, if that was
+    /// outside every span.
+    gap: Gap,
 }
 
 impl Clone for AccessCache {
@@ -454,6 +526,7 @@ impl AccessCache {
             loads: [Last::NONE; 2],
             fetches: Last::NONE,
             stores: Last::NONE,
+            gap: Gap::NONE,
         }
     }
 
@@ -661,9 +734,21 @@ impl AccessCache {
     /// device — every one of which comes through here first — went from 377
     /// host instructions to 401, the price of handing a five-word memo back
     /// through memory. A firmware's idle loop is a poll of a status register.
+    ///
+    /// An address in the stretch the last such miss fell in is answered
+    /// without the lookup ([`Gap`]), and a miss outside every span remembers
+    /// its stretch.
     #[inline(always)]
-    fn find(&self, addr: u64, width: Width, need: Perms) -> Option<Last> {
-        self.map.as_deref()?.find(addr, width, need)
+    fn find(&mut self, addr: u64, width: Width, need: Perms) -> Option<Last> {
+        if self.gap.holds(addr) {
+            return None;
+        }
+        let map = self.map.as_deref()?;
+        let found = map.find(addr, width, need);
+        if found.is_none() {
+            self.gap = map.gap_at(addr);
+        }
+        found
     }
 
     /// Make the map — and so every memo — the current one of `space`: a
@@ -869,6 +954,7 @@ mod tests {
             for last in [&c.loads[0], &c.loads[1], &c.fetches, &c.stores] {
                 assert_eq!(last.reach, 0, "a memo survived");
             }
+            assert_eq!(c.gap.len, 0, "a gap survived");
         }
     }
 
@@ -1033,6 +1119,88 @@ mod tests {
         space.topology().unmap(id).unwrap();
         assert!(cache.span_at(&space, 0x1010, Perms::READ).is_none());
         assert!(cache.span_at(&space, 0x1010, Perms::EXEC).is_none());
+    }
+
+    /// The stretch between spans is remembered exactly: from the end of one
+    /// span to the start of the next, to the bottom and to the top; never
+    /// for an address a span covers; and it goes with the map, so memory
+    /// mapped into what was a gap is found.
+    #[test]
+    fn a_gap_is_the_stretch_between_two_spans_and_goes_with_the_map() {
+        let space = AddressSpace::new("mem", 64);
+        {
+            let mut t = space.topology();
+            t.map(Region::ram("a", filled(0x100, 0x11)), 0x1000)
+                .unwrap();
+            t.map(Region::io("dev", 0x100, Arc::new(Dev)), 0x1800)
+                .unwrap();
+            t.map_with_perms(Region::ram("ro", filled(0x100, 0x22)), 0x2000, Perms::READ)
+                .unwrap();
+        }
+        let mut cache = AccessCache::new();
+        let gap = |cache: &AccessCache| (cache.gap.start, cache.gap.len);
+
+        // Below the first span.
+        assert_eq!(
+            cache.read(&space, 0x800, Width::U8, AT),
+            Err(BusError::Unassigned)
+        );
+        assert_eq!(gap(&cache), (0, 0x1000));
+        // Between the two, where a device is: one stretch, device and holes.
+        assert_eq!(cache.read(&space, 0x1800, Width::U8, AT), Ok(0x5a));
+        assert_eq!(gap(&cache), (0x1100, 0xf00));
+        assert!(cache.gap.holds(0x1100) && cache.gap.holds(0x1fff));
+        assert!(!cache.gap.holds(0x10ff) && !cache.gap.holds(0x2000));
+        // Above the last, to the top of the address space.
+        assert_eq!(
+            cache.write(&space, u64::MAX, Width::U8, 0, AT),
+            Err(BusError::Unassigned)
+        );
+        assert_eq!(gap(&cache), (0x2100, 0u64.wrapping_sub(0x2100)));
+        assert!(cache.gap.holds(u64::MAX) && !cache.gap.holds(0x20ff));
+
+        // Turned away *inside* a span — a store to read-only memory, a
+        // straddle off its end — is about that access, and remembers nothing.
+        assert_eq!(
+            cache.write(&space, 0x2010, Width::U8, 0, AT),
+            Err(BusError::Protected)
+        );
+        assert_eq!(gap(&cache), (0, 0));
+        assert_eq!(cache.read(&space, 0x2010, Width::U8, AT), Ok(0x22));
+        assert!(cache.read(&space, 0x20fe, Width::U32, AT).is_err());
+        assert_eq!(gap(&cache), (0, 0));
+
+        // Every address around every edge, with the gap warm from each side.
+        for _ in 0..2 {
+            agree(&mut cache, &space, 0x1000, 0x100);
+            agree(&mut cache, &space, 0x1800, 0x100);
+            agree(&mut cache, &space, 0x2000, 0x100);
+        }
+
+        // Memory mapped into the stretch the gap is on.
+        assert_eq!(
+            cache.read(&space, 0x1400, Width::U8, AT),
+            Err(BusError::Unassigned)
+        );
+        assert!(cache.gap.holds(0x1400));
+        let new = filled(0x100, 0x33);
+        space
+            .topology()
+            .map(Region::ram("new", new.clone()), 0x1400)
+            .unwrap();
+        assert_eq!(cache.read(&space, 0x1400, Width::U8, AT), Ok(0x33));
+        cache.write(&space, 0x1401, Width::U8, 0x44, AT).unwrap();
+        assert_eq!(new.read_u8(1), Ok(0x44));
+        assert_eq!(cache.read(&space, 0x1800, Width::U8, AT), Ok(0x5a));
+        assert_eq!(gap(&cache), (0x1500, 0xb00));
+
+        // A map with no span at all has no stretch to remember, and a clear
+        // forgets the one there was.
+        cache.clear();
+        assert_eq!(gap(&cache), (0, 0));
+        let empty = AddressSpace::new("empty", 32);
+        assert!(cache.read(&empty, 0x10, Width::U8, AT).is_err());
+        assert_eq!(gap(&cache), (0, 0));
     }
 
     /// A memo is per kind and is filled only by an access of its kind that
