@@ -3942,6 +3942,14 @@ impl Drop for Scheduler {
             let device = slot.state.lock().device.take();
             drop(device);
         }
+        // The second cycle, with no device in it: a slot holds the readers'
+        // registry, the registry holds every runnable's cursor, and a cursor
+        // holds the slots it catches up, stops at and asks for events
+        // (`CursorInner::slots`, `every`, `stop_view`). Emptying the registry
+        // opens it. Taken out under the lock and dropped outside it, because
+        // dropping a cursor can drop a slot.
+        let cursors = core::mem::take(&mut *self.readers.cursors.lock());
+        drop(cursors);
     }
 }
 
@@ -7782,6 +7790,36 @@ mod tests {
     /// runnable tick `t` is `t / 100`, except past the end of a budget, where
     /// the runnable is finishing a step it began inside it and the read is
     /// held at the round's end — the value the next round starts from.
+    /// A scheduler that has run frees its lazy slots when it is dropped.
+    ///
+    /// A slot holds the readers' registry, which holds every cursor, which
+    /// holds the slots: nothing but the scheduler's `Drop` opens that, and a
+    /// board realized and dropped per fuzz input leaked every slot, cursor
+    /// and safe-point world it had.
+    #[test]
+    fn dropping_a_scheduler_that_ran_frees_its_lazy_slots() {
+        for mode in [ThreadingMode::Deterministic, ThreadingMode::Parallel] {
+            let (mut sched, seen, _, _) = two_harts_and_a_can(mode);
+            sched.run_quantum().unwrap();
+            sched.sync_lazy_devices().unwrap();
+            assert!(!seen.lock().is_empty(), "{mode:?}: nothing read the device");
+            let slots: Vec<_> = sched.lazy.iter().map(Arc::downgrade).collect();
+            let readers = Arc::downgrade(&sched.readers);
+            assert!(!slots.is_empty());
+            drop(sched);
+            for slot in &slots {
+                assert!(
+                    slot.upgrade().is_none(),
+                    "{mode:?}: a lazy slot outlived the scheduler"
+                );
+            }
+            assert!(
+                readers.upgrade().is_none(),
+                "{mode:?}: the registry outlived the scheduler"
+            );
+        }
+    }
+
     #[test]
     fn a_counter_is_read_at_each_readers_own_position_on_a_shared_crystal() {
         for mode in [ThreadingMode::Deterministic, ThreadingMode::Parallel] {
