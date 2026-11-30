@@ -63,6 +63,11 @@
 //! `an_aligned_store_is_never_seen_in_pieces` at the bottom of this file is
 //! the gate, and it is an equality rather than a printed count.
 //!
+//! That is with the **`ram-wide`** feature, which the binary's defaults turn
+//! on and the library's baseline leaves off. Without it every access is the
+//! byte loop: no `unsafe` anywhere in this file, and an aligned store may be
+//! seen in pieces by another host thread, as before the wide path existed.
+//!
 //! "Naturally aligned" is decided on the **host address**, by testing it. The
 //! allocation is [`HOST_PAGE`] aligned (below), so an offset into the store is
 //! aligned exactly when its host address is, and a region mapped at an aligned
@@ -382,6 +387,17 @@ const fn align_gap(addr: usize) -> usize {
 /// `jit::arm64` have always made the same pair, from generated code, against
 /// these same cells. The module documentation's "The `unsafe` question" has
 /// the argument both ways.
+///
+/// # The `ram-wide` feature
+///
+/// All of the above is behind the Cargo feature `ram-wide`, which is in the
+/// binary's defaults and out of the library's baseline. Without it this
+/// module is the safe stand-in below: every view answers "not aligned", every
+/// run is all head, and each caller takes the byte loop it already has for
+/// those answers — so the store contains no `unsafe` at all, costs what the
+/// byte loop costs, and keeps the byte loop's guarantee and no more (an
+/// aligned store may be seen in pieces by another host thread).
+#[cfg(feature = "ram-wide")]
 #[allow(unsafe_code)]
 mod wide {
     use core::mem::{align_of, size_of};
@@ -471,6 +487,41 @@ mod wide {
         // interior-mutable and only ever touched by atomic operations, as in
         // the reborrow above. Upheld here; a caller cannot break it.
         unsafe { cells.align_to::<AtomicUsize>() }
+    }
+}
+
+/// The safe stand-in for the wide views, when `ram-wide` is off.
+///
+/// Same four functions, same signatures, no `unsafe`: no chunk is ever viewed
+/// as a wider atomic and no run has a middle, which are answers every caller
+/// already handles — they are what the real module gives for an unaligned
+/// chunk and for a run shorter than a word.
+#[cfg(not(feature = "ram-wide"))]
+mod wide {
+    use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
+
+    #[inline(always)]
+    pub(super) fn u16(_cells: &[AtomicU8; 2]) -> Option<&AtomicU16> {
+        None
+    }
+
+    #[inline(always)]
+    pub(super) fn u32(_cells: &[AtomicU8; 4]) -> Option<&AtomicU32> {
+        None
+    }
+
+    #[cfg_attr(
+        not(any(target_pointer_width = "64", target_arch = "wasm32")),
+        allow(dead_code)
+    )]
+    #[inline(always)]
+    pub(super) fn u64(_cells: &[AtomicU8; 8]) -> Option<&AtomicU64> {
+        None
+    }
+
+    #[inline]
+    pub(super) fn words(cells: &[AtomicU8]) -> (&[AtomicU8], &[AtomicUsize], &[AtomicU8]) {
+        (cells, &[], &[])
     }
 }
 
@@ -1969,7 +2020,7 @@ mod tests {
     /// An equality rather than a printed count, because it is not a property
     /// of the host's scheduler: a host that never overlaps the two threads
     /// passes for the wrong reason, and no host can fail for one.
-    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    #[cfg(all(feature = "std", feature = "ram-wide", not(target_family = "wasm")))]
     #[test]
     fn an_aligned_store_is_never_seen_in_pieces() {
         use core::sync::atomic::AtomicBool;
