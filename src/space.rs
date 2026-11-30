@@ -1014,6 +1014,121 @@ impl AddressSpace {
         })
     }
 
+    /// [`read`](AddressSpace::read) for a master that remembers which flat
+    /// entry its last such access landed in: the same read, without the
+    /// search for the entry.
+    ///
+    /// `seat` names an entry by index, and the index is looked up **under
+    /// the guard**, in the flat view as it then stands. Nothing checks that
+    /// it is the entry the master meant, because nothing needs to: flat
+    /// entries do not overlap, so if the entry found holds the access it is
+    /// the entry a search for `addr` would have found, and if it does not —
+    /// the topology has moved on, the seat was never true — every test on
+    /// the way declines it and the read is made as `read` makes it
+    /// ([`Access::read_seated`]). A stale seat costs the shortcut.
+    ///
+    /// Everything `read` does is done: the topology guard is held across the
+    /// device's method, which is what keeps a retopology out of a handler
+    /// and what the lock order is stated against, and
+    /// [`BusError::Retry`] is answered while a retopology holds the space.
+    ///
+    /// Out of line: the caller is an [`AccessCache`] written into a core's
+    /// own load, and this is the part of it that is a call anyway.
+    #[inline(never)]
+    fn read_in(
+        &self,
+        seat: &cache::Seat,
+        addr: u64,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> MemResult<u64> {
+        let topo = self.topo.try_read().ok_or(BusError::Retry)?;
+        let access = Access {
+            space: self,
+            topo: &topo,
+        };
+        if let Some(e) = topo.flat.entry(seat.index) {
+            return access.read_seated(e, addr, width, attrs);
+        }
+        access.read_unseated(addr, width, attrs)
+    }
+
+    /// [`read`](AddressSpace::read), also leaving in `seat` the entry the
+    /// access landed in — if it landed in one — for
+    /// [`read_in`](AddressSpace::read_in) to start from next time. One guard
+    /// and one search for both.
+    #[inline(never)]
+    fn read_seating(
+        &self,
+        seat: &mut cache::Seat,
+        addr: u64,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> MemResult<u64> {
+        let topo = self.topo.try_read().ok_or(BusError::Retry)?;
+        let access = Access {
+            space: self,
+            topo: &topo,
+        };
+        if let Some(i) = topo.locate(addr)
+            && let Some(e) = topo.flat.entry(i)
+        {
+            *seat = cache::Seat::of(e, i);
+            return access.read_seated(e, addr, width, attrs);
+        }
+        access.read_straddling(addr, width, attrs)
+    }
+
+    /// [`write`](AddressSpace::write) from a remembered entry, as
+    /// [`read_in`](AddressSpace::read_in) is `read` from one, and under the
+    /// same checks. The exclusive monitor hears of the store on both sides,
+    /// and of a debug store not at all, exactly as from `write`.
+    #[inline(never)]
+    fn write_in(
+        &self,
+        seat: &cache::Seat,
+        addr: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        let topo = self.topo.try_read().ok_or(BusError::Retry)?;
+        let access = Access {
+            space: self,
+            topo: &topo,
+        };
+        if let Some(e) = topo.flat.entry(seat.index) {
+            return access.write_seated(e, addr, width, value, attrs);
+        }
+        access.write_unseated(addr, width, value, attrs)
+    }
+
+    /// [`write`](AddressSpace::write), also leaving in `seat` the entry the
+    /// access landed in, as [`read_seating`](AddressSpace::read_seating)
+    /// does for a read.
+    #[inline(never)]
+    fn write_seating(
+        &self,
+        seat: &mut cache::Seat,
+        addr: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        let topo = self.topo.try_read().ok_or(BusError::Retry)?;
+        let access = Access {
+            space: self,
+            topo: &topo,
+        };
+        if let Some(i) = topo.locate(addr)
+            && let Some(e) = topo.flat.entry(i)
+        {
+            *seat = cache::Seat::of(e, i);
+            return access.write_seated(e, addr, width, value, attrs);
+        }
+        access.write_straddling(None, addr, width, value, attrs)
+    }
+
     /// The plain stores of this space as they stand, and the generation they
     /// stand under — what an [`AccessCache`] keeps. `None` while a retopology
     /// holds the space, when there is nothing consistent to hand out.
@@ -1693,6 +1808,63 @@ impl Access<'_> {
         self.read_straddling(addr, width, attrs)
     }
 
+    /// [`read`](Access::read) for a caller that has `e` in hand and believes
+    /// `addr` is in it: [`AddressSpace::read_in`], which was told so by a
+    /// seat, and [`AddressSpace::read_seating`], which has just found it.
+    ///
+    /// The device's read first, written in ([`FlatEntry::device_load`]) —
+    /// a caller that comes here with a seat comes for that — and everything
+    /// else a call away, so that the function around this keeps two values
+    /// across the device's method and saves registers for those alone.
+    ///
+    /// Nothing here trusts `addr` to be inside `e`. An address outside it is
+    /// a distance past the entry's length or wrapped far beyond it, which no
+    /// access of any width fits in: `device_load` declines it, and so does
+    /// each test in [`read_general`](Access::read_general) until the span
+    /// loop, which looks the address up for itself.
+    #[inline(always)]
+    fn read_seated(
+        self,
+        e: &FlatEntry,
+        addr: u64,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> MemResult<u64> {
+        let rel = addr.wrapping_sub(e.start());
+        if let Some(res) = e.device_load(rel, width, attrs) {
+            return res;
+        }
+        self.read_general(e, addr, width, attrs)
+    }
+
+    /// [`read`](Access::read) from its entry on, for an entry that is not
+    /// one plain device or an access that does not fit it: the same three
+    /// outcomes in the same order.
+    #[inline(never)]
+    fn read_general(
+        self,
+        e: &FlatEntry,
+        addr: u64,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> MemResult<u64> {
+        let rel = addr.wrapping_sub(e.start());
+        if let Some(res) = e.quick_load(rel, width, attrs) {
+            return res;
+        }
+        if e.read_run_len(rel) >= width.bytes() {
+            return e.read_value(rel, width, attrs);
+        }
+        self.read_straddling(addr, width, attrs)
+    }
+
+    /// [`read`](Access::read), out of line: for a seat whose index names no
+    /// entry at all.
+    #[inline(never)]
+    fn read_unseated(self, addr: u64, width: Width, attrs: MemAttrs) -> MemResult<u64> {
+        self.read(addr, width, attrs)
+    }
+
     /// The rest of [`read`](Access::read): nothing is mapped at `addr`, or
     /// the access straddles two entries. Out of line because it is the span
     /// loop, which is most of the code and none of the traffic.
@@ -1771,6 +1943,59 @@ impl Access<'_> {
         if !attrs.debug {
             self.space.monitor.note_store(addr, total);
         }
+    }
+
+    /// [`write`](Access::write) for a caller that has `e` in hand, as
+    /// [`read_seated`](Access::read_seated) is `read` for one: the device's
+    /// write first, bracketed for the monitor, and everything else a call
+    /// away. As there, an `addr` outside `e` is declined by every test on
+    /// the way to the span loop.
+    #[inline(always)]
+    fn write_seated(
+        self,
+        e: &FlatEntry,
+        addr: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        let rel = addr.wrapping_sub(e.start());
+        if let Some((leaf, ops, id, off)) = e.device_store(rel, width) {
+            self.note_store(addr, width.bytes(), attrs);
+            let res = leaf.device_write(ops, id, off, width, value, attrs);
+            self.note_store(addr, width.bytes(), attrs);
+            return res;
+        }
+        self.write_mapped(e, addr, width, value, attrs)
+    }
+
+    /// [`write`](Access::write) from its entry on, for an entry that is not
+    /// one plain device: plain RAM bracketed and stored into, or
+    /// [`write_general`](Access::write_general).
+    #[inline(never)]
+    fn write_mapped(
+        self,
+        e: &FlatEntry,
+        addr: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        let rel = addr.wrapping_sub(e.start());
+        let Some((store, off, endian)) = e.quick_store(rel, width) else {
+            return self.write_general(e, addr, width, value, attrs);
+        };
+        self.note_store(addr, width.bytes(), attrs);
+        let res = store.write_value(off, width, value, endian);
+        self.note_store(addr, width.bytes(), attrs);
+        res
+    }
+
+    /// [`write`](Access::write), out of line, for
+    /// [`read_unseated`](Access::read_unseated)'s caller's other half.
+    #[inline(never)]
+    fn write_unseated(self, addr: u64, width: Width, value: u64, attrs: MemAttrs) -> MemResult {
+        self.write(addr, width, value, attrs)
     }
 
     /// The rest of [`write`](Access::write) for an address that is mapped

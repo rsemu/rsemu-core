@@ -551,6 +551,18 @@ impl AccessConstraints {
     /// splitting: a 32-bit-only register must *reject* a byte write.
     #[inline]
     pub fn check(&self, offset: u64, width: Width, attrs: MemAttrs) -> MemResult {
+        self.check_here(offset, width, attrs)
+    }
+
+    /// [`check`](AccessConstraints::check), written into its caller.
+    ///
+    /// For the one caller that is a device access and nothing else
+    /// (`FlatLeaf::device_read` and `device_write`). `check` is `#[inline]`
+    /// and has enough callers that it is a call from there all the same: 15
+    /// host instructions of its own, the attributes handed over by copy and
+    /// a result to test, for a dozen compares.
+    #[inline(always)]
+    pub(super) fn check_here(&self, offset: u64, width: Width, attrs: MemAttrs) -> MemResult {
         self.check_attrs(attrs)?;
         if width < self.min || width > self.max {
             return Err(BusError::BadAccess);

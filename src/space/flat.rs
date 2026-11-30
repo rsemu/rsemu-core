@@ -480,6 +480,29 @@ impl FlatLeaf {
         }
     }
 
+    /// [`read_value`](FlatLeaf::read_value) for a leaf already known to be
+    /// the device `ops`, at the store offset `off` already worked out: every
+    /// check that function makes, in its order, and its device arm.
+    #[inline(always)]
+    fn device_read(
+        &self,
+        ops: &Arc<dyn MemOps>,
+        id: RegionId,
+        off: u64,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> MemResult<u64> {
+        if !self.perms.contains(attrs.read_perm()) {
+            return Err(BusError::Protected);
+        }
+        self.constraints.check_here(off, width, attrs)?;
+        crate::core::trace::mmio(id.0, false);
+        let n = width.bytes() as usize;
+        let mut buf = [0u8; 8];
+        ops.read(off, &mut buf[..n], attrs)?;
+        Ok(value_of(&buf, width, self.constraints.endian))
+    }
+
     /// [`write_value`](FlatLeaf::write_value) for a leaf already known to be
     /// the device `ops`, at the store offset `off` already worked out — what
     /// [`FlatEntry::device_store`] resolved.
@@ -496,7 +519,7 @@ impl FlatLeaf {
         if !self.perms.contains(Perms::WRITE) {
             return Err(BusError::Protected);
         }
-        self.constraints.check(off, width, attrs)?;
+        self.constraints.check_here(off, width, attrs)?;
         crate::core::trace::mmio(id.0, true);
         let buf = Bytes::of(value, self.constraints.endian);
         ops.write(off, buf.of_width(width), attrs)
@@ -876,11 +899,54 @@ impl FlatEntry {
         Some((s, l.offset().wrapping_add(rel), l.constraints.endian))
     }
 
+    /// [`read_value`](FlatEntry::read_value) for the access that is one call
+    /// into one device: `width` bytes, `rel` bytes into an entry that is a
+    /// single device leaf whose window does not repeat, and all of them
+    /// inside it. `None` for everything else — a combined entry, a store
+    /// with rules, a repeating window, an access that runs off the end —
+    /// which is then made as it always was.
+    ///
+    /// # Why it is the same read
+    ///
+    /// The general path asks [`read_run_len`](FlatEntry::read_run_len)
+    /// whether the access fits and then calls
+    /// [`FlatLeaf::read_value`]. For this shape the run length is the
+    /// entry's remaining length (no period to wrap at), which is the test
+    /// made here, and `FlatLeaf::read_value` is `device_read` at
+    /// `offset_of(rel)`, which without a period is the plain sum handed over
+    /// here: the permission, the constraints, the counting hook and the call,
+    /// in that order, so a refusal is the same refusal. A device is never
+    /// [quick](FlatEntry::quick_load), so asking this first skips nothing
+    /// that would have answered.
+    ///
+    /// For an access that arrives already knowing its entry
+    /// (`AddressSpace::read_in`). The path that has to find the entry does
+    /// not use it: there it was measured, and came to two host instructions
+    /// more for a device and three more for RAM.
+    #[inline(always)]
+    pub(super) fn device_load(
+        &self,
+        rel: u64,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> Option<MemResult<u64>> {
+        let EntryKind::Single(l) = &self.kind else {
+            return None;
+        };
+        let FlatTarget::Io(ops, id) = &l.target else {
+            return None;
+        };
+        if l.period != 0 || self.len.saturating_sub(rel) < width.bytes() {
+            return None;
+        }
+        Some(l.device_read(ops, *id, l.offset().wrapping_add(rel), width, attrs))
+    }
+
     /// The device a `width`-byte write `rel` bytes into this entry lands in
     /// whole, as the leaf that carries its rules, its handler, its trace id
-    /// and the offset to hand it. `None` for everything else — a
-    /// combined entry, a store, a repeating window, an access that runs off
-    /// the end — which is then made as it always was. An entry with a separate write side answers with that side, as
+    /// and the offset to hand it — the write counterpart of
+    /// [`device_load`](FlatEntry::device_load), and `None` under the same
+    /// rule. An entry with a separate write side answers with that side, as
     /// [`write_value`](FlatEntry::write_value) does.
     ///
     /// It resolves the target instead of performing the write for

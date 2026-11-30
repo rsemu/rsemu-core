@@ -88,6 +88,38 @@
 //! generation compare every access makes first. It can therefore be wrong
 //! only as the map can, which is the next section.
 //!
+//! # The entry the space answered for last
+//!
+//! Everything the map does not hold is the space's: a device above all. The
+//! cache cannot make that access — it holds no device and takes no guard —
+//! but it can spare the space the search for it. A firmware polls one status
+//! register in a loop, and each of those reads used to walk the cache's
+//! memos, fail a lookup in the map, and then have the space find the same
+//! flat entry it found the time before: on a microcontroller's map, with
+//! forty register blocks crowded into a few buckets, 53 host instructions of
+//! the search alone.
+//!
+//! So the space is asked to say where an access landed
+//! (`AddressSpace::read_seating`), and the cache keeps the answer: a
+//! [`Seat`], **per kind of access** as the memos are and for their reason —
+//! code that is itself fetched through a device model polls a peripheral, and
+//! one seat for both would be wrong every time. Loads and stores get two
+//! each, for the two register blocks a loop reads by turns. The next access
+//! of that kind that starts in the seat's entry is handed to the space with
+//! the entry's index (`AddressSpace::read_in`), and the space, under its
+//! guard as ever, makes the access there.
+//!
+//! A seat is consulted after the memos, so plain memory never pays for it,
+//! and taken only at an address outside every span of the map, so it never
+//! stands in front of memory the map serves. What it is worth is in
+//! `benches/space_access.rs`, the `access cache: mmio` cases.
+//!
+//! Still the access the space would have made: it is the space that makes
+//! it, with the attributes it was given — the permission, the region's own
+//! rules, the counting hook, the device's method under the topology guard,
+//! the monitor on both sides of a store. [`Seat`] says why one that has
+//! outlived its topology changes none of that.
+//!
 //! # No `unsafe`
 //!
 //! Stores are reached by offset through their own bounds-checked accessors,
@@ -114,7 +146,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::flat::{Buckets, Spanned};
-use super::{AddressSpace, FlatTarget, FlatView, MemAttrs, MemResult, Perms, RamStore, RomStore};
+use super::{
+    AddressSpace, FlatEntry, FlatTarget, FlatView, MemAttrs, MemResult, Perms, RamStore, RomStore,
+};
 use crate::core::value::{Endian, Width};
 
 /// The memory behind one [`Span`].
@@ -261,6 +295,76 @@ impl Gap {
 impl Default for Gap {
     fn default() -> Gap {
         Gap::NONE
+    }
+}
+
+/// Where the last access of one kind that the map could not serve landed,
+/// when that was in a flat entry: which entry, and what it covers.
+///
+/// Three numbers and nothing else. It does not hold the device — a cache
+/// that did would keep every [`MemOps`](super::MemOps) it had touched alive
+/// from inside a CPU, and a device that holds its CPU would be a cycle — and
+/// it does not let an access skip the topology guard: the space takes the
+/// guard and looks at the entry `index` names *in the flat view it is then
+/// reading* (`AddressSpace::read_in`). What it saves is the search.
+///
+/// # Why a stale one is harmless
+///
+/// Dropped with the map, like the memos it sits beside, on the generation
+/// compare every access makes first. And believed by the space only as far
+/// as it can be checked: flat entries do not overlap, so whatever entry
+/// `index` names under the guard, the access is made there only if it lies
+/// inside it — and then that entry *is* the one a search would have found.
+/// An index that names some other entry, or none, costs the shortcut.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Seat {
+    /// First guest address of the entry.
+    start: u64,
+    /// How many addresses it covers. Zero for "none remembered".
+    len: u64,
+    /// Which entry of the flat view.
+    pub(super) index: usize,
+}
+
+impl Seat {
+    /// Nothing remembered.
+    pub(super) const NONE: Seat = Seat {
+        start: 0,
+        len: 0,
+        index: 0,
+    };
+
+    /// Entry number `index` of a flat view.
+    #[inline(always)]
+    pub(super) fn of(entry: &FlatEntry, index: usize) -> Seat {
+        Seat {
+            start: entry.start(),
+            len: entry.len(),
+            index,
+        }
+    }
+
+    /// Whether an access that starts at `addr` starts in the entry. One that
+    /// runs off its end is the space's to split, and the space does.
+    #[inline(always)]
+    fn holds(&self, addr: u64) -> bool {
+        addr.wrapping_sub(self.start) < self.len
+    }
+
+    /// Make `seat` the newer of `seats`, keeping the one it displaces unless
+    /// that is the same entry.
+    #[inline(always)]
+    fn keep(seats: &mut [Seat; 2], seat: Seat) {
+        if seat.start != seats[0].start {
+            seats[1] = seats[0];
+        }
+        seats[0] = seat;
+    }
+}
+
+impl Default for Seat {
+    fn default() -> Seat {
+        Seat::NONE
     }
 }
 
@@ -508,9 +612,10 @@ impl AccessSpan<'_> {
 /// header of `core/space/cache.rs` argues — for a master that issues many of
 /// them: a CPU core's fetches, loads and stores. What a hit skips is the
 /// topology guard.
-/// What a miss costs is the generation compare, a memo that does not match
-/// and one failed lookup before the space is asked exactly as it would have
-/// been. [`load`](AccessCache::load), [`fetch`](AccessCache::fetch),
+/// What an access to anything else costs is the generation compare and the
+/// memos that do not match; after the first of its kind to a given device,
+/// the space is then told which entry to make it in rather than left to find
+/// it. [`load`](AccessCache::load), [`fetch`](AccessCache::fetch),
 /// [`fetch_span`](AccessCache::fetch_span) and
 /// [`load_span`](AccessCache::load_span) are the same accesses for a caller
 /// that knows the kind when it is compiled.
@@ -554,6 +659,13 @@ pub struct AccessCache {
     /// Where the last access `map` could not serve landed, if that was
     /// outside every span.
     gap: Gap,
+    /// The flat entry the last fetch the space had to make landed in.
+    fetch_seat: Seat,
+    /// The same for the last two loads that landed in different entries,
+    /// the more recently found first.
+    load_seats: [Seat; 2],
+    /// The same for the last two stores.
+    store_seats: [Seat; 2],
     /// The span [`span_at`](AccessCache::span_at) last found for a
     /// permission that is neither exactly a load's nor exactly a fetch's.
     /// Never consulted as a memo: it is somewhere for that answer to live
@@ -580,6 +692,9 @@ impl AccessCache {
             fetches: Last::NONE,
             stores: Last::NONE,
             gap: Gap::NONE,
+            fetch_seat: Seat::NONE,
+            load_seats: [Seat::NONE; 2],
+            store_seats: [Seat::NONE; 2],
             other: Last::NONE,
         }
     }
@@ -708,8 +823,27 @@ impl AccessCache {
         } else if !fetch && self.loads[1].holds(addr) {
             &self.loads[1]
         } else {
+            // Not where plain memory was last found. Where the space last
+            // answered an access of this kind, then: one compare, and the
+            // space is handed the entry instead of being asked to find it.
+            //
+            // The newer seat of the kind and then, for a load, the older: two
+            // calls in the text so that the first is one compare away. One
+            // call fed by a choice of seat was eight instructions more on
+            // every access to a device.
+            let seat = if fetch {
+                &self.fetch_seat
+            } else {
+                &self.load_seats[0]
+            };
+            if seat.holds(addr) {
+                return space.read_in(seat, addr, width, attrs);
+            }
+            if !fetch && self.load_seats[1].holds(addr) {
+                return space.read_in(&self.load_seats[1], addr, width, attrs);
+            }
             let Some(found) = self.find(addr, width, need) else {
-                return space.read(addr, width, attrs);
+                return self.read_missed(space, addr, width, attrs, fetch);
             };
             Self::remember(&mut self.fetches, &mut self.loads, found, need)
         };
@@ -721,6 +855,54 @@ impl AccessCache {
             // rather than asserted: the space is always right.
             None => space.read(addr, width, attrs),
         }
+    }
+
+    /// Whether a seat for reads of this kind holds `addr` — which says the
+    /// address is in an entry the map does not have.
+    #[inline(always)]
+    fn seated(&self, addr: u64, fetch: bool) -> bool {
+        if fetch {
+            self.fetch_seat.holds(addr)
+        } else {
+            self.load_seats[0].holds(addr) || self.load_seats[1].holds(addr)
+        }
+    }
+
+    /// A read the map did not serve and no seat held: make it through the
+    /// space, and remember the entry it lands in.
+    ///
+    /// Only for an address **outside every span of the map**, which is what
+    /// [`find`](AccessCache::find) has just left in `gap`. One the map
+    /// covers was turned away for something about that access — its width
+    /// at the end of a region, a permission — and a seat on that entry
+    /// would send the accesses the map *does* serve there round by the
+    /// space.
+    ///
+    /// Out of line: the first access to a device, not the ones after it.
+    #[inline(never)]
+    fn read_missed(
+        &mut self,
+        space: &AddressSpace,
+        addr: u64,
+        width: Width,
+        attrs: MemAttrs,
+        fetch: bool,
+    ) -> MemResult<u64> {
+        if !self.gap.holds(addr) {
+            return space.read(addr, width, attrs);
+        }
+        let mut seat = Seat::NONE;
+        let res = space.read_seating(&mut seat, addr, width, attrs);
+        // Nothing landed on: a hole, or a space in the middle of a
+        // retopology.
+        if seat.len != 0 {
+            if fetch {
+                self.fetch_seat = seat;
+            } else {
+                Seat::keep(&mut self.load_seats, seat);
+            }
+        }
+        res
     }
 
     /// The plain memory at `addr`, for reads checked against `need`, from
@@ -795,6 +977,11 @@ impl AccessCache {
         } else if load && self.loads[1].holds(addr) {
             &self.loads[1]
         } else {
+            // An entry the space has had to answer for is not in the map,
+            // whatever is asked of it.
+            if self.seated(addr, fetch) {
+                return None;
+            }
             let found = self.find(addr, Width::U8, need)?;
             if fetch || load {
                 Self::remember(&mut self.fetches, &mut self.loads, found, need)
@@ -864,8 +1051,14 @@ impl AccessCache {
         self.validate(space);
         let total = width.bytes();
         if !self.stores.holds(addr) {
+            if self.store_seats[0].holds(addr) {
+                return space.write_in(&self.store_seats[0], addr, width, value, attrs);
+            }
+            if self.store_seats[1].holds(addr) {
+                return space.write_in(&self.store_seats[1], addr, width, value, attrs);
+            }
             let Some(found) = self.find(addr, width, Perms::WRITE) else {
-                return space.write(addr, width, value, attrs);
+                return self.write_missed(space, addr, width, value, attrs);
             };
             self.stores = found;
         }
@@ -882,6 +1075,29 @@ impl AccessCache {
         space.monitor().note_store(addr, total);
         let res = store.write_value(off, width, value, last.endian);
         space.monitor().note_store(addr, total);
+        res
+    }
+
+    /// A store the map did not serve and no seat held, as
+    /// [`read_missed`](AccessCache::read_missed) is a read: through the
+    /// space, remembering the entry if the address is outside the map.
+    #[inline(never)]
+    fn write_missed(
+        &mut self,
+        space: &AddressSpace,
+        addr: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        if !self.gap.holds(addr) {
+            return space.write(addr, width, value, attrs);
+        }
+        let mut seat = Seat::NONE;
+        let res = space.write_seating(&mut seat, addr, width, value, attrs);
+        if seat.len != 0 {
+            Seat::keep(&mut self.store_seats, seat);
+        }
         res
     }
 
@@ -1018,6 +1234,388 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A register block that counts what reaches it and keeps the last
+    /// bytes written, and honours a debug access.
+    #[derive(Debug, Default)]
+    struct Counted {
+        reads: core::sync::atomic::AtomicU32,
+        writes: core::sync::atomic::AtomicU32,
+        last: core::sync::atomic::AtomicU64,
+    }
+
+    impl Counted {
+        fn reads(&self) -> u32 {
+            self.reads.load(core::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn writes(&self) -> u32 {
+            self.writes.load(core::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn last(&self) -> u64 {
+            self.last.load(core::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl MemOps for Counted {
+        fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+            use core::sync::atomic::Ordering::Relaxed;
+            if !attrs.debug {
+                self.reads.fetch_add(1, Relaxed);
+            }
+            for (i, b) in dst.iter_mut().enumerate() {
+                *b = (offset as u8).wrapping_add(i as u8);
+            }
+            Ok(())
+        }
+
+        fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+            use core::sync::atomic::Ordering::Relaxed;
+            if !attrs.debug {
+                self.writes.fetch_add(1, Relaxed);
+                let mut v = offset << 32;
+                for (i, b) in src.iter().enumerate().take(4) {
+                    v |= u64::from(*b) << (8 * i);
+                }
+                self.last.store(v, Relaxed);
+            }
+            Ok(())
+        }
+    }
+
+    /// RAM at `0x1000`, three devices at `0x2000`, `0x3000` and `0x4000`,
+    /// and RAM again at `0x5000`, each `0x100` bytes.
+    fn seated() -> (
+        Arc<AddressSpace>,
+        [Arc<Counted>; 3],
+        super::super::MappingId,
+    ) {
+        let space = Arc::new(AddressSpace::new("mem", 32));
+        let devs = [
+            Arc::new(Counted::default()),
+            Arc::new(Counted::default()),
+            Arc::new(Counted::default()),
+        ];
+        let first = {
+            let mut t = space.topology();
+            t.map(Region::ram("low", filled(0x100, 0x11)), 0x1000)
+                .unwrap();
+            let first = t
+                .map(Region::io("a", 0x100, devs[0].clone()), 0x2000)
+                .unwrap();
+            t.map(Region::io("b", 0x100, devs[1].clone()), 0x3000)
+                .unwrap();
+            t.map(Region::io("c", 0x100, devs[2].clone()), 0x4000)
+                .unwrap();
+            t.map(Region::ram("high", filled(0x100, 0x22)), 0x5000)
+                .unwrap();
+            first
+        };
+        (space, devs, first)
+    }
+
+    /// What a seat is for: the second access of a kind to a device goes
+    /// straight to its entry, and is the access the space would have made —
+    /// the device sees each one once, a debug access not at all, and a kind
+    /// of access has its own seats.
+    #[test]
+    fn a_seat_takes_an_access_to_its_device_and_each_kind_has_its_own() {
+        let (space, devs, _) = seated();
+        let mut cache = AccessCache::new();
+
+        // Nothing seated until the space has answered.
+        assert!(!cache.load_seats[0].holds(0x2000));
+        for k in 0..3u32 {
+            assert_eq!(cache.read(&space, 0x2010, Width::U16, AT), Ok(0x1110));
+            assert_eq!(devs[0].reads(), k + 1);
+        }
+        let seat = cache.load_seats[0];
+        assert_eq!((seat.start, seat.len), (0x2000, 0x100));
+        assert_eq!(space.locate(0x2000), Some(seat.index));
+        assert!(seat.holds(0x2000) && seat.holds(0x20ff));
+        assert!(!seat.holds(0x1fff) && !seat.holds(0x2100));
+
+        // A debug access through the seat is still a debug access.
+        assert_eq!(
+            cache.read(&space, 0x2010, Width::U16, MemAttrs::DEBUG),
+            Ok(0x1110)
+        );
+        assert_eq!(devs[0].reads(), 3);
+
+        // A fetch and a store are seated on their own, and move no other
+        // kind's seat.
+        assert!(!cache.fetch_seat.holds(0x3000) && !cache.store_seats[0].holds(0x4000));
+        for _ in 0..2 {
+            assert_eq!(cache.read(&space, 0x3004, Width::U8, fetch()), Ok(4));
+            cache
+                .write(&space, 0x4008, Width::U32, 0xdead_beef, AT)
+                .unwrap();
+        }
+        assert_eq!((devs[1].reads(), devs[2].writes()), (2, 2));
+        assert_eq!(devs[2].last(), (8 << 32) | 0xdead_beef);
+        assert!(cache.fetch_seat.holds(0x3000) && cache.store_seats[0].holds(0x4000));
+        assert!(cache.load_seats[0].holds(0x2000) && !cache.load_seats[0].holds(0x3000));
+        assert_eq!(cache.load_seats[1].len, 0);
+        assert_eq!(cache.store_seats[1].len, 0);
+
+        // The typed entry points use the same seats.
+        assert_eq!(cache.load(&space, 0x2010, Width::U16, AT), Ok(0x1110));
+        assert_eq!(cache.fetch(&space, 0x3004, Width::U8, fetch()), Ok(4));
+        assert_eq!((devs[0].reads(), devs[1].reads()), (4, 3));
+
+        // Two devices by turns settle in the two seats and neither moves; a
+        // third pushes the older one out.
+        for _ in 0..3 {
+            cache.read(&space, 0x2000, Width::U8, AT).unwrap();
+            cache.read(&space, 0x3000, Width::U8, AT).unwrap();
+        }
+        assert!(cache.load_seats[0].holds(0x3000) && cache.load_seats[1].holds(0x2000));
+        cache.read(&space, 0x4000, Width::U8, AT).unwrap();
+        assert!(cache.load_seats[0].holds(0x4000) && cache.load_seats[1].holds(0x3000));
+        for _ in 0..3 {
+            cache.write(&space, 0x2000, Width::U8, 1, AT).unwrap();
+            cache.write(&space, 0x4000, Width::U8, 2, AT).unwrap();
+        }
+        assert!(cache.store_seats[0].holds(0x2000) && cache.store_seats[1].holds(0x4000));
+
+        // A span is not offered where a seat says a device is, and plain
+        // memory is unaffected by any of it.
+        assert!(cache.fetch_span(&space, 0x3000).is_none());
+        assert!(cache.load_span(&space, 0x4000).is_none());
+        assert!(cache.span_at(&space, 0x4000, Perms::RX).is_none());
+        assert!(cache.load_span(&space, 0x1000).is_some());
+        for base in [0x1000, 0x2000, 0x3000, 0x4000, 0x5000] {
+            agree(&mut cache, &space, base, 0x100);
+        }
+    }
+
+    /// A seat's invalidation, both halves of it. It goes with the map, on
+    /// the generation compare every access makes first; and the space
+    /// believes one only under its own guard, so a seat that outlived its
+    /// topology — or was never true — costs the shortcut and nothing else.
+    #[test]
+    fn a_seat_does_not_outlive_the_topology_it_indexes() {
+        let (space, devs, first) = seated();
+        let mut cache = AccessCache::new();
+        for _ in 0..2 {
+            cache.read(&space, 0x2000, Width::U8, AT).unwrap();
+            cache.read(&space, 0x2000, Width::U8, fetch()).unwrap();
+            cache.write(&space, 0x2000, Width::U8, 0, AT).unwrap();
+        }
+        let stale = cache.load_seats[0];
+        assert!(stale.holds(0x2000) && cache.fetch_seat.holds(0x2000));
+        assert!(cache.store_seats[0].holds(0x2000));
+        let seen = (devs[0].reads(), devs[0].writes());
+
+        // While a retopology holds the space the seat answers what the space
+        // answers, and the device is not reached.
+        {
+            let _open = space.topology();
+            assert_eq!(
+                cache.read(&space, 0x2000, Width::U8, AT),
+                Err(BusError::Retry)
+            );
+            assert_eq!(
+                cache.write(&space, 0x2000, Width::U8, 0, AT),
+                Err(BusError::Retry)
+            );
+            assert_eq!(
+                space.read_in(&stale, 0x2000, Width::U8, AT),
+                Err(BusError::Retry)
+            );
+        }
+        assert_eq!((devs[0].reads(), devs[0].writes()), seen);
+
+        // RAM where the device was: every index after it has moved, and the
+        // seat's own now names something else.
+        let ram = filled(0x100, 0x77);
+        {
+            let mut t = space.topology();
+            t.unmap(first).unwrap();
+            t.map(Region::ram("was-a-device", ram.clone()), 0x2000)
+                .unwrap();
+            t.map(Region::ram("below", filled(0x100, 0x66)), 0x800)
+                .unwrap();
+        }
+        assert_ne!(space.locate(0x2000), Some(stale.index));
+        assert_eq!(cache.read(&space, 0x2000, Width::U8, AT), Ok(0x77));
+        assert_eq!(cache.read(&space, 0x2000, Width::U8, fetch()), Ok(0x77));
+        cache.write(&space, 0x2001, Width::U8, 0x78, AT).unwrap();
+        assert_eq!(ram.read_u8(1), Ok(0x78));
+        assert_eq!((devs[0].reads(), devs[0].writes()), seen);
+        // Dropped, not merely unused.
+        assert_eq!(cache.load_seats[0].len, 0);
+        assert_eq!(cache.fetch_seat.len, 0);
+        assert_eq!(cache.store_seats[0].len, 0);
+
+        // Handed to the space all the same, the stale seat is the plain
+        // access: the entry it names does not hold the address.
+        assert_eq!(space.read_in(&stale, 0x2000, Width::U8, AT), Ok(0x77));
+        space.write_in(&stale, 0x2002, Width::U8, 0x79, AT).unwrap();
+        assert_eq!(ram.read_u8(2), Ok(0x79));
+        assert_eq!((devs[0].reads(), devs[0].writes()), seen);
+
+        // So is a seat on any entry at all, for any address: nothing along
+        // the way trusts the address to be in the entry it was handed.
+        let view = space.view();
+        for wrong in 0..view.flat_view().len() {
+            let entry = view.flat_view().entry(wrong).unwrap();
+            let forged = Seat::of(entry, wrong);
+            for addr in [0x0fff, 0x1000, 0x2000, 0x3000, 0x30ff, 0x5000, 0x9000] {
+                for width in [Width::U8, Width::U32] {
+                    assert_eq!(
+                        space.read_in(&forged, addr, width, MemAttrs::DEBUG),
+                        space.read(addr, width, MemAttrs::DEBUG),
+                        "entry {wrong} for {addr:#x}"
+                    );
+                    // A store, to whichever of the devices and RAMs it is,
+                    // read back through the space.
+                    let wrote = space.write_in(&forged, addr, width, wrong as u64 + 1, AT);
+                    assert_eq!(wrote.is_ok(), space.read(addr, width, AT).is_ok());
+                    if (0x1000..0x1100).contains(&addr) || (0x5000..0x5100).contains(&addr) {
+                        assert_eq!(space.read(addr, width, AT), Ok(wrong as u64 + 1));
+                    }
+                }
+            }
+        }
+        drop(view);
+        assert_eq!(devs[1].writes(), 4 * view_len(&space));
+        let forged = Seat {
+            index: usize::MAX,
+            ..cache.load_seats[0]
+        };
+        assert_eq!(space.read_in(&forged, 0x3000, Width::U8, AT), Ok(0));
+        let before = devs[1].writes();
+        space.write_in(&forged, 0x3000, Width::U8, 5, AT).unwrap();
+        assert_eq!(devs[1].writes(), before + 1);
+    }
+
+    fn view_len(space: &AddressSpace) -> u32 {
+        space.view().flat_view().len() as u32
+    }
+
+    /// A seat is taken only where the map has nothing: an access the map
+    /// turned away for its own reasons — it runs off the end of a region,
+    /// the mapping withholds the permission — must not send the accesses
+    /// the map does serve there round by the space.
+    #[test]
+    fn a_seat_is_not_taken_on_memory_the_map_serves() {
+        let space = AddressSpace::new("mem", 32);
+        let dev = Arc::new(Counted::default());
+        {
+            let mut t = space.topology();
+            t.map(Region::ram("ram", filled(0x100, 0x11)), 0x1000)
+                .unwrap();
+            t.map(Region::io("dev", 0x100, dev.clone()), 0x1100)
+                .unwrap();
+            t.map_with_perms(Region::ram("ro", filled(0x100, 0x22)), 0x2000, Perms::READ)
+                .unwrap();
+        }
+        let mut cache = AccessCache::new();
+        // Out of RAM into the device: the space splits it, and it starts in
+        // a span.
+        assert_eq!(
+            cache.read(&space, 0x10fe, Width::U32, AT),
+            space.read(0x10fe, Width::U32, AT)
+        );
+        assert!(cache.read(&space, 0x10fe, Width::U32, AT).is_ok());
+        // A store and a fetch the mapping refuses.
+        assert_eq!(
+            cache.write(&space, 0x2000, Width::U8, 0, AT),
+            Err(BusError::Protected)
+        );
+        assert_eq!(
+            cache.read(&space, 0x2000, Width::U8, fetch()),
+            Err(BusError::Protected)
+        );
+        for seat in [
+            &cache.fetch_seat,
+            &cache.load_seats[0],
+            &cache.load_seats[1],
+            &cache.store_seats[0],
+            &cache.store_seats[1],
+        ] {
+            assert_eq!(seat.len, 0, "{seat:?}");
+        }
+        // The device proper is seated, and an access that starts in it and
+        // runs off its end into nothing is the space's refusal.
+        cache.read(&space, 0x1100, Width::U8, AT).unwrap();
+        assert!(cache.load_seats[0].holds(0x11ff));
+        assert_eq!(
+            cache.read(&space, 0x11fe, Width::U32, AT),
+            space.read(0x11fe, Width::U32, AT)
+        );
+        assert!(cache.read(&space, 0x11fe, Width::U32, AT).is_err());
+        for base in [0x1000, 0x1100, 0x2000] {
+            agree(&mut cache, &space, base, 0x100);
+        }
+    }
+
+    /// A bank-switched window is not in the map — its offset moves without
+    /// a new generation — so it is seated, and a seat must see every rebase:
+    /// the offset is read under the guard at each access, never copied out.
+    #[test]
+    fn a_seat_on_a_banked_window_follows_every_rebase() {
+        use crate::core::space::RegionRef;
+        let bytes: alloc::vec::Vec<u8> = (0..4u8)
+            .flat_map(|bank| core::iter::repeat_n(bank, 0x100))
+            .collect();
+        let rom: RegionRef =
+            Region::rom("prg", Arc::new(RomStore::new(bytes)), RomWrite::Ignore).into();
+        let window: RegionRef = Region::alias("bank", rom, 0, 0x100).unwrap().into();
+        let ram: RegionRef = Region::ram("banked-ram", Arc::new(RamStore::new(0x400))).into();
+        let ram_window: RegionRef = Region::alias("ram-bank", ram, 0, 0x100).unwrap().into();
+        let space = AddressSpace::new("cpu", 16);
+        {
+            let mut t = space.topology();
+            t.map(Region::ram("zp", filled(0x100, 0xee)), 0).unwrap();
+            t.map(window.clone(), 0x8000).unwrap();
+            t.map(ram_window.clone(), 0x9000).unwrap();
+        }
+        let mut cache = AccessCache::new();
+        let generation = space.generation();
+        for round in 0..3u64 {
+            for bank in 0..4u64 {
+                space.rebase(&window, bank * 0x100).unwrap();
+                space.rebase(&ram_window, bank * 0x100).unwrap();
+                assert_eq!(cache.read(&space, 0x8010, Width::U8, AT), Ok(bank));
+                assert_eq!(cache.read(&space, 0x8010, Width::U8, fetch()), Ok(bank));
+                let value = round * 4 + bank + 1;
+                cache.write(&space, 0x9020, Width::U8, value, AT).unwrap();
+                assert_eq!(cache.read(&space, 0x9020, Width::U8, AT), Ok(value));
+                assert_eq!(space.read(0x9020, Width::U8, AT), Ok(value));
+            }
+        }
+        assert_eq!(space.generation(), generation);
+        assert!(cache.fetch_seat.holds(0x8010) && cache.store_seats[0].holds(0x9020));
+        assert!(cache.load_seats.iter().any(|s| s.holds(0x8010)));
+    }
+
+    /// A store through a seat tells the exclusive monitor what a store
+    /// through the space tells it: a reservation over the bytes is gone
+    /// afterwards, and a debug store leaves it alone.
+    #[test]
+    fn a_store_through_a_seat_breaks_a_reservation_and_a_debug_one_does_not() {
+        use crate::core::space::MonitorSlot;
+        let (space, devs, _) = seated();
+        let slot = MonitorSlot::new(Arc::clone(&space), 4).unwrap();
+        let mut cache = AccessCache::new();
+        cache.write(&space, 0x2000, Width::U32, 1, AT).unwrap();
+        assert!(cache.store_seats[0].holds(0x2000));
+
+        slot.reserve(0x2040);
+        cache
+            .write(&space, 0x2040, Width::U32, 2, MemAttrs::DEBUG)
+            .unwrap();
+        assert!(slot.holds(), "a debug store dropped a reservation");
+        assert_eq!(devs[0].writes(), 1);
+        cache.write(&space, 0x2080, Width::U32, 3, AT).unwrap();
+        assert!(slot.holds(), "a store elsewhere dropped a reservation");
+        cache.write(&space, 0x2040, Width::U32, 4, AT).unwrap();
+        assert!(!slot.holds(), "a store over a reservation kept it");
+        assert_eq!(devs[0].writes(), 3);
     }
 
     /// The invalidation a memo has: it goes with the map, on the generation
