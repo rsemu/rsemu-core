@@ -2667,6 +2667,17 @@ impl LazyState {
     fn stale(&self) {
         if let Some(gate) = &self.gate {
             gate.fresh.store(false, AtomicOrdering::Relaxed);
+            gate.aimed.store(false, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// The device is leaving the slot, for a catch-up or for good: what its
+    /// link copied out of this state ([`LazyLink::target`]) says nothing
+    /// about a slot with nobody in it, where an access is refused.
+    #[inline]
+    fn vacate(&self) {
+        if let Some(gate) = &self.gate {
+            gate.aimed.store(false, AtomicOrdering::Relaxed);
         }
     }
 }
@@ -2691,6 +2702,11 @@ struct LazyGate {
     /// [`LazyLink::settle`] yet. A count rather than a flag: an access to a
     /// device can reach the same device again before it returns.
     owed: AtomicU32,
+    /// The link's copy of what a catch-up takes its target from
+    /// ([`LazyLink::target`]) is the slot's own: nothing has published a
+    /// position, armed or dropped a live view, or taken the device out since
+    /// it was copied.
+    aimed: AtomicBool,
 }
 
 /// The shortest stretch, in the executing runnable's ticks, a device is worth
@@ -2918,6 +2934,7 @@ impl LazySlot {
                 }
                 return Ok(from);
             }
+            state.vacate();
             let device = state.device.take().expect("borrowed successfully above");
             break (device, from, target);
         };
@@ -3028,6 +3045,7 @@ impl LazySlot {
             if tick <= from {
                 return Ok(from);
             }
+            state.vacate();
             let device = state.device.take().expect("borrowed successfully above");
             break (device, from);
         };
@@ -3142,10 +3160,59 @@ impl LazySlot {
 /// answers. A catch-up that is not an access with an end — a wire's sink —
 /// is [`LazyLink::sync_marked`], which is the handle's own `sync`.
 ///
+/// # A device that can take itself there — [`LazyLink::sync_with`]
+///
+/// *Caught up* is no use to a device whose tick is about as long as the
+/// runnable's: a timer on the core's own clock has a new tick to reach on
+/// every access, so it is never told it is caught up and pays for the slot
+/// every time. But such a device usually knows that nothing happens between
+/// where it stands and its next event, and can put itself on any tick short
+/// of that by arithmetic. All it lacks is the tick.
+///
+/// [`LazyLink::target`] is that tick: where a catch-up now would aim, worked
+/// out from a copy of what the slot works it out from — the published
+/// position, and the live view with the executing runnable's cursor — which
+/// the link takes once and keeps until the slot says it has changed. And
+/// [`LazyLink::sync_with`] is [`LazyLink::sync`] for a device with a way of
+/// its own to get there: it hands the target to the device and goes to the
+/// slot only when the device declines.
+///
 /// Derived state, all of it: nothing here is in a snapshot.
 pub struct LazyLink {
     handle: Mutex<Option<LazyHandle>>,
     gate: Arc<LazyGate>,
+    /// What [`LazySlot::sync_as`] takes its target from, as the slot had it
+    /// when [`LazyGate::aimed`] was last set. Meaningless while that is clear.
+    aim: Mutex<Option<Aim>>,
+}
+
+/// A link's copy of the two things a slot's catch-up target is made of.
+#[derive(Debug, Clone)]
+struct Aim {
+    present: u64,
+    live: Option<Live>,
+}
+
+impl Aim {
+    /// The target, exactly as [`LazySlot::sync_as`] computes it.
+    #[inline]
+    fn target(&self) -> u64 {
+        match &self.live {
+            Some(live) => self.present.max(live.present()),
+            None => self.present,
+        }
+    }
+
+    /// Whether a device found standing at its target could be told it is
+    /// *caught up* for a while ([`LazySlot::freshen`]): always between
+    /// rounds, and inside one when its tick lasts long enough.
+    #[inline]
+    fn rests(&self) -> bool {
+        match &self.live {
+            Some(live) => live.ratio.den >= live.ratio.num.saturating_mul(QUIET_MIN),
+            None => true,
+        }
+    }
 }
 
 impl fmt::Debug for LazyLink {
@@ -3178,6 +3245,7 @@ impl LazyLink {
         LazyLink {
             handle: Mutex::with_rank(rank, None),
             gate: Arc::new(LazyGate::default()),
+            aim: Mutex::with_rank(rank, None),
         }
     }
 
@@ -3187,6 +3255,7 @@ impl LazyLink {
     pub fn attach(&self, handle: LazyHandle) {
         self.gate.owed.store(0, AtomicOrdering::Relaxed);
         self.gate.fresh.store(false, AtomicOrdering::Relaxed);
+        self.gate.aimed.store(false, AtomicOrdering::Relaxed);
         self.gate.seen_valid.store(false, AtomicOrdering::Relaxed);
         handle.slot.state.lock().gate = Some(Arc::clone(&self.gate));
         *self.handle.lock() = Some(handle);
@@ -3238,6 +3307,113 @@ impl LazyLink {
         if let Some(handle) = self.handle() {
             let _ = handle.slot.sync_linked(handle.id);
         }
+    }
+
+    /// The tick a [`LazyLink::sync`] now would bring a device that is behind
+    /// it to — the scheduler's published position for the device's domain,
+    /// or where the executing runnable stands in it when that is further —
+    /// **without bringing it there** and, after the first call since the
+    /// slot's own numbers changed, without the slot's lock.
+    ///
+    /// `None` when nothing can say: no handle is attached, the round is one
+    /// that runs two runnables at once, or the device is out of its slot
+    /// because its own catch-up is running further up the stack — the case
+    /// in which [`LazyLink::sync`] is refused and the access is answered
+    /// from where the device stands.
+    ///
+    /// The answer is good for this instant only: the runnable moves.
+    #[inline]
+    #[must_use]
+    pub fn target(&self) -> Option<u64> {
+        self.aimed().map(|(target, _)| target)
+    }
+
+    /// [`LazyLink::target`], and whether a device already there could be
+    /// told so ([`Aim::rests`]).
+    #[inline]
+    fn aimed(&self) -> Option<(u64, bool)> {
+        if !self.gate.aimed.load(AtomicOrdering::Relaxed) {
+            return self.take_aim();
+        }
+        let aim = self.aim.lock();
+        aim.as_ref().map(|aim| (aim.target(), aim.rests()))
+    }
+
+    /// Copy the slot's numbers, when the copy held is not known to be them.
+    #[cold]
+    #[inline(never)]
+    fn take_aim(&self) -> Option<(u64, bool)> {
+        let handle = self.handle()?;
+        // Not where two runnables execute at once: the copy would be read
+        // while another thread's access replaced it. As [`LazySlot::freshen`].
+        if handle.slot.contended.load(AtomicOrdering::Relaxed) {
+            return None;
+        }
+        let aim = {
+            let state = handle.slot.state.lock();
+            state.device.as_ref()?;
+            // Under the slot's lock, so that whatever changes the numbers
+            // next clears it after this has set it.
+            self.gate.aimed.store(true, AtomicOrdering::Relaxed);
+            Aim {
+                present: state.present,
+                live: state.live.clone(),
+            }
+        };
+        let answer = (aim.target(), aim.rests());
+        // The old copy is dropped outside the lock: it holds a cursor.
+        let old = self.aim.lock().replace(aim);
+        drop(old);
+        Some(answer)
+    }
+
+    /// [`LazyLink::sync`] for a device that can bring itself up to date
+    /// between two of its own events. `tick` is where it stands.
+    ///
+    /// When the device is behind, `coast` is handed the tick a catch-up
+    /// would bring it to ([`LazyLink::target`]). It either puts the device
+    /// on **exactly** that tick, in exactly the state
+    /// [`advance_to`](crate::core::device::Device::advance_to) would have
+    /// left it in, and returns `true` — or changes nothing and returns
+    /// `false`, and the device is caught up through its slot as
+    /// [`LazyLink::sync`] always did it. A device declines whenever
+    /// something lies between it and the target that the slot's walk would
+    /// have stopped at: its own next event, above all.
+    ///
+    /// Nothing else differs. The access is owed its [`LazyLink::settle`],
+    /// the device's events are still delivered by the slot — the runnable's
+    /// cursor catches every device up when it reaches one — and a device
+    /// whose catch-up is already running further up the stack is left where
+    /// it stands.
+    ///
+    /// `coast` is called with no lock of the link's held, and a `true` from
+    /// it is the last thing that happens here: a device may come back from
+    /// it holding the lock it coasted under, for the access that follows. A
+    /// `false` is followed by the slot's catch-up, which calls into the
+    /// device, so that one must have let go.
+    #[inline]
+    pub fn sync_with(&self, tick: u64, coast: impl FnOnce(u64) -> bool) {
+        let owed = self.gate.owed.load(AtomicOrdering::Relaxed);
+        self.gate
+            .owed
+            .store(owed.saturating_add(1), AtomicOrdering::Relaxed);
+        if self.caught_up(tick) {
+            return;
+        }
+        if let Some((target, rests)) = self.aimed() {
+            if target <= tick {
+                if rests {
+                    // Nothing to advance, and the slot can say for how
+                    // long: the accesses after this one are two loads.
+                    self.sync_slow();
+                }
+                return;
+            }
+            if coast(target) {
+                return;
+            }
+        }
+        self.sync_slow();
     }
 
     /// [`LazyHandle::sync`] with [`AccessKind::Guest`], whole: the catch-up,
@@ -3939,7 +4115,11 @@ impl Drop for Scheduler {
         for slot in &self.lazy {
             // Taken under the lock and dropped outside it: a device's own
             // `Drop` may take locks of any rank.
-            let device = slot.state.lock().device.take();
+            let device = {
+                let mut state = slot.state.lock();
+                state.vacate();
+                state.device.take()
+            };
             drop(device);
         }
         // The second cycle, with no device in it: a slot holds the readers'
@@ -4034,6 +4214,8 @@ impl Scheduler {
         let contended = self.contended();
         for slot in &self.lazy {
             slot.contended.store(contended, AtomicOrdering::Relaxed);
+            // What a link was told while the answer was the other one.
+            slot.state.lock().stale();
         }
     }
 
@@ -8862,11 +9044,15 @@ mod tests {
     /// bare handle otherwise — and honours [`TickCursor::settle`]. It arms
     /// the device's event on cycle `start` and, on cycle `rewind`, puts the
     /// device's tick back the way a restored snapshot would.
+    ///
+    /// With `coast` the access is a [`LazyLink::sync_with`], and the device
+    /// takes itself to any tick short of its event.
     #[derive(Debug)]
     struct Poller {
         cursor: Arc<Mutex<Option<TickCursor>>>,
         handle: LazyHandle,
         link: Option<Arc<LazyLink>>,
+        coast: bool,
         tick: Arc<AtomicU64>,
         armed: Arc<AtomicU64>,
         start: u64,
@@ -8893,6 +9079,18 @@ mod tests {
                         .store(at.saturating_sub(2), AtomicOrdering::Relaxed);
                 }
                 match &self.link {
+                    Some(link) if self.coast => {
+                        let (tick, armed) = (&self.tick, &self.armed);
+                        link.sync_with(tick.load(AtomicOrdering::Relaxed), |target| {
+                            // All `Polled::advance_to` does short of its
+                            // event is move its tick.
+                            let short = target < armed.load(AtomicOrdering::Relaxed);
+                            if short {
+                                tick.store(target, AtomicOrdering::Relaxed);
+                            }
+                            short
+                        });
+                    }
                     Some(link) => link.sync(self.tick.load(AtomicOrdering::Relaxed)),
                     None => {
                         let _ = self.handle.sync(AccessKind::Guest);
@@ -8943,12 +9141,23 @@ mod tests {
         WatchApart,
     }
 
+    /// How a polling core reaches the device.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reach {
+        /// [`LazyHandle::sync`].
+        Bare,
+        /// [`LazyLink::sync`].
+        Linked,
+        /// [`LazyLink::sync_with`].
+        Coasting,
+    }
+
     /// Run `cores` polling cores for three milliseconds — three rounds at
     /// the least — against one device, and
     /// return what happened and how many times the scheduler asked the
     /// device where it stood.
     fn poll_run(
-        linked: bool,
+        reach: Reach,
         cores: usize,
         on: PolledOn,
         start: u64,
@@ -8997,7 +9206,7 @@ mod tests {
             }),
         );
         let handle = sched.lazy_handle(dev).expect("just registered");
-        let link = linked.then(|| {
+        let link = (reach != Reach::Bare).then(|| {
             let link = Arc::new(LazyLink::new());
             link.attach(handle.clone());
             link
@@ -9012,6 +9221,7 @@ mod tests {
                     cursor: Arc::clone(&cursor),
                     handle: handle.clone(),
                     link: link.clone(),
+                    coast: reach == Reach::Coasting,
                     tick: Arc::clone(&tick),
                     armed: Arc::clone(&armed),
                     // Only the first core writes; the others only poll.
@@ -9069,8 +9279,8 @@ mod tests {
                 for (start, rewind) in [(0u64, 0u64), (40, 0), (40, 730), (0, 730)] {
                     let label =
                         alloc::format!("{on:?}, {cores} core(s), start {start}, rewind {rewind}");
-                    let (bare, bare_asked) = poll_run(false, cores, on, start, rewind);
-                    let (linked, linked_asked) = poll_run(true, cores, on, start, rewind);
+                    let (bare, bare_asked) = poll_run(Reach::Bare, cores, on, start, rewind);
+                    let (linked, linked_asked) = poll_run(Reach::Linked, cores, on, start, rewind);
                     assert!(bare.traces[0].len() > 1_500, "{label}: it ran");
                     assert!(
                         bare.traces[0].last() > bare.traces[0].first(),
@@ -9095,6 +9305,323 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A device that takes itself to the tick its link names
+    /// ([`LazyLink::sync_with`]) stands, at every access, exactly where its
+    /// slot would have put it; its events land on the same ticks and every
+    /// round ends where it did. On every arrangement the plain link is held
+    /// to, and with the device put back behind itself part way through.
+    ///
+    /// The `Fast` rows with one core are the ones it exists for: three device
+    /// ticks a core cycle, never *caught up*, and no longer a walk through
+    /// the slot on each access.
+    #[test]
+    fn a_device_that_coasts_is_found_exactly_where_its_slot_would_have_put_it() {
+        for on in [
+            PolledOn::Slow,
+            PolledOn::Fast,
+            PolledOn::Watch,
+            PolledOn::WatchApart,
+        ] {
+            for cores in [1usize, 2] {
+                for (start, rewind) in [(0u64, 0u64), (40, 0), (40, 730), (0, 730)] {
+                    let label =
+                        alloc::format!("{on:?}, {cores} core(s), start {start}, rewind {rewind}");
+                    let (bare, bare_asked) = poll_run(Reach::Bare, cores, on, start, rewind);
+                    let (coasting, asked) = poll_run(Reach::Coasting, cores, on, start, rewind);
+                    assert!(bare.traces[0].len() > 1_500, "{label}: it ran");
+                    if start != 0 {
+                        assert!(bare.fired.len() >= 2, "{label}: {:?}", bare.fired);
+                    }
+                    assert_eq!(coasting, bare, "{label}");
+                    assert!(
+                        asked * 4 < bare_asked,
+                        "{label}: asked {asked} times against {bare_asked}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Where a link aims is where its slot would, and it stops saying so the
+    /// moment the slot's numbers are no longer the ones it copied.
+    #[test]
+    fn a_link_aims_where_its_slot_does_and_looks_again_when_the_slot_moves() {
+        let (mut sched, _cpu, ppu) = nes_scheduler();
+        let tick = Arc::new(AtomicU64::new(0));
+        let asked = Arc::new(AtomicU64::new(0));
+        let dev = sched.add_lazy_device(
+            ppu,
+            Box::new(Polled {
+                tick: Arc::clone(&tick),
+                asked: Arc::clone(&asked),
+                armed: Arc::new(AtomicU64::new(u64::MAX)),
+                period: 10,
+                fired: Arc::new(Mutex::new(Vec::new())),
+            }),
+        );
+        let handle = sched.lazy_handle(dev).unwrap();
+        let link = LazyLink::new();
+        let at = || tick.load(AtomicOrdering::Relaxed);
+        let aimed = || link.gate.aimed.load(AtomicOrdering::Relaxed);
+        // What the slot itself would reach, read off a second device-less
+        // route: catch the device up and look.
+        let slot_target = |link: &LazyLink| {
+            let before = at();
+            let _ = handle.sync(AccessKind::Guest);
+            let reached = at();
+            tick.store(before, AtomicOrdering::Relaxed);
+            // The catch-up took the device out of its slot.
+            assert!(!link.gate.aimed.load(AtomicOrdering::Relaxed));
+            reached
+        };
+
+        assert_eq!(link.target(), None, "no handle");
+        link.attach(handle.clone());
+        assert!(!aimed());
+        assert_eq!(link.target(), Some(0));
+        assert!(aimed(), "copied, and good until the slot says otherwise");
+
+        // The scheduler publishes a position.
+        handle.slot.publish(25);
+        assert!(!aimed());
+        assert_eq!(link.target(), Some(25));
+        assert_eq!(at(), 0, "asking moved nothing");
+        assert_eq!(slot_target(&link), 25);
+
+        // A live view: three device ticks a runnable tick, from 25.
+        let cursor = TickCursor::new();
+        handle.slot.arm(Live {
+            cursor: cursor.clone(),
+            base_cursor: 100,
+            base_tick: 25,
+            ratio: Ratio { num: 3, den: 1 },
+        });
+        assert!(!aimed());
+        cursor.set(100);
+        assert_eq!(link.target(), Some(25));
+        assert!(aimed());
+        // The runnable moves and the copy follows it: the cursor is shared.
+        for (ticks, want) in [(101u64, 28u64), (104, 37), (150, 175)] {
+            cursor.set(ticks);
+            assert!(aimed());
+            assert_eq!(link.target(), Some(want));
+            assert_eq!(slot_target(&link), want);
+            assert_eq!(link.target(), Some(want), "and again, from a new copy");
+        }
+        // Never below the published position.
+        handle.slot.publish(200);
+        assert_eq!(link.target(), Some(200));
+        assert_eq!(slot_target(&link), 200);
+
+        // The view is dropped: the published position is all there is.
+        cursor.set(400);
+        assert_eq!(link.target(), Some(925));
+        handle.slot.disarm();
+        assert!(!aimed());
+        assert_eq!(link.target(), Some(200));
+
+        // A round that runs two runnables at once is not aimed at.
+        handle.slot.contended.store(true, AtomicOrdering::Relaxed);
+        handle.slot.state.lock().stale();
+        assert_eq!(link.target(), None);
+        assert!(!aimed());
+        handle.slot.contended.store(false, AtomicOrdering::Relaxed);
+        assert_eq!(link.target(), Some(200));
+        // And the scheduler says so itself when the answer may have changed.
+        assert!(aimed());
+        sched.republish_contention();
+        assert!(!aimed());
+
+        // `sync_with`. Behind, and the device takes the tick it is offered:
+        // the slot is not asked, and the access is still owed its note.
+        let touched = || handle.slot.touched.load(AtomicOrdering::Relaxed);
+        handle.slot.touched.store(0, AtomicOrdering::Relaxed);
+        let was_asked = asked.load(AtomicOrdering::Relaxed);
+        let mut offered = None;
+        link.sync_with(at(), |target| {
+            offered = Some(target);
+            tick.store(target, AtomicOrdering::Relaxed);
+            true
+        });
+        assert_eq!(offered, Some(200));
+        assert_eq!(at(), 200);
+        assert_eq!(
+            asked.load(AtomicOrdering::Relaxed),
+            was_asked,
+            "taken once, the aim needs no slot"
+        );
+        assert_eq!(touched(), 0, "nothing is noted before the access ends");
+        link.settle(None);
+        assert_ne!(touched(), 0);
+
+        // Behind, and the device declines: the slot does it.
+        handle.slot.publish(230);
+        let mut offered = None;
+        link.sync_with(at(), |target| {
+            offered = Some(target);
+            false
+        });
+        link.settle(None);
+        assert_eq!(offered, Some(230));
+        assert_eq!(at(), 230, "the slot's own catch-up");
+        assert!(link.caught_up(at()));
+
+        // Not behind: the device is not asked to go anywhere, and with no
+        // live view the slot can say it is caught up until a position is
+        // published.
+        handle.slot.publish(230);
+        assert!(!link.caught_up(at()));
+        link.sync_with(at(), |_| panic!("there is nowhere to coast to"));
+        link.settle(None);
+        assert!(link.caught_up(at()));
+        link.sync_with(at(), |_| panic!("caught up"));
+        link.settle(None);
+
+        // Inside a round, a device this fast is not told it is caught up,
+        // and is not walked through its slot to find that out either.
+        handle.slot.arm(Live {
+            cursor: cursor.clone(),
+            base_cursor: 400,
+            base_tick: 230,
+            ratio: Ratio { num: 3, den: 1 },
+        });
+        assert_eq!(link.target(), Some(230));
+        let was_asked = asked.load(AtomicOrdering::Relaxed);
+        link.sync_with(at(), |_| panic!("there is nowhere to coast to"));
+        link.settle(None);
+        assert!(!link.caught_up(at()));
+        assert_eq!(asked.load(AtomicOrdering::Relaxed), was_asked);
+        handle.slot.disarm();
+    }
+
+    /// A device whose catch-up reaches back into its own link.
+    struct Inward {
+        tick: u64,
+        link: Arc<LazyLink>,
+        seen: Arc<Mutex<Vec<Option<u64>>>>,
+    }
+
+    impl LazyDevice for Inward {
+        fn current_tick(&self) -> u64 {
+            self.tick
+        }
+        fn advance_to(&mut self, tick: u64) {
+            // What a pin this device drives may come back as: an access to
+            // the device, from inside its own catch-up.
+            let target = self.link.target();
+            self.seen.lock().push(target);
+            self.link
+                .sync_with(self.tick, |_| panic!("coasting inside its own catch-up"));
+            self.link.settle(None);
+            self.tick = tick;
+        }
+    }
+
+    /// While a device's catch-up is running it is out of its slot, a second
+    /// catch-up is refused, and its link has no target to offer: the access
+    /// is answered from where the device stands, as it always was.
+    #[test]
+    fn a_device_inside_its_own_catch_up_is_offered_no_target() {
+        let (mut sched, _cpu, ppu) = nes_scheduler();
+        let link = Arc::new(LazyLink::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dev = sched.add_lazy_device(
+            ppu,
+            Box::new(Inward {
+                tick: 0,
+                link: Arc::clone(&link),
+                seen: Arc::clone(&seen),
+            }),
+        );
+        let handle = sched.lazy_handle(dev).unwrap();
+        link.attach(handle.clone());
+        handle.slot.publish(10);
+        assert_eq!(link.target(), Some(10), "aimed, before the catch-up starts");
+        link.sync(0);
+        link.settle(None);
+        assert_eq!(*seen.lock(), [None]);
+        assert_eq!(handle.current_tick().unwrap(), 10);
+        assert_eq!(link.target(), Some(10), "and back in its slot");
+
+        // The other way a device leaves its slot: for a tick of its own.
+        handle.sync_to_tick(15).unwrap();
+        assert_eq!(*seen.lock(), [None, None]);
+    }
+
+    /// A link that has taken aim holds the executing runnable's cursor, and
+    /// a cursor holds every slot: dropping the scheduler still frees the
+    /// device, and with it the slots.
+    #[test]
+    fn dropping_the_scheduler_frees_a_device_whose_link_has_taken_aim() {
+        struct Aimer {
+            _link: Arc<LazyLink>,
+            _alive: Arc<()>,
+        }
+        impl LazyDevice for Aimer {
+            fn current_tick(&self) -> u64 {
+                0
+            }
+            fn advance_to(&mut self, _tick: u64) {}
+        }
+        /// A core that asks the device's link where to aim, mid-round.
+        #[derive(Debug)]
+        struct Asker {
+            link: Arc<LazyLink>,
+            got: Arc<Mutex<Vec<Option<u64>>>>,
+        }
+        impl Runnable for Asker {
+            fn run(&mut self, budget: Budget) -> Consumed {
+                let target = self.link.target();
+                self.got.lock().push(target);
+                Consumed::new(budget.ticks)
+            }
+        }
+
+        let (mut sched, cpu, ppu) = nes_scheduler();
+        let link = Arc::new(LazyLink::new());
+        let alive = Arc::new(());
+        let gone = Arc::downgrade(&alive);
+        let dev = sched.add_lazy_device(
+            ppu,
+            Box::new(Aimer {
+                _link: Arc::clone(&link),
+                _alive: alive,
+            }),
+        );
+        link.attach(sched.lazy_handle(dev).unwrap());
+        let got = Arc::new(Mutex::new(Vec::new()));
+        sched.add_runnable(
+            cpu,
+            Box::new(Asker {
+                link: Arc::clone(&link),
+                got: Arc::clone(&got),
+            }),
+        );
+        sched.run_quantum().unwrap();
+        sched.sync_lazy_devices().unwrap();
+        assert!(matches!(got.lock()[..], [Some(_)]), "it took aim: {got:?}");
+        assert!(
+            link.aim
+                .lock()
+                .as_ref()
+                .is_some_and(|aim| aim.live.is_some()),
+            "at a live view, whose cursor the copy still holds"
+        );
+        let slots: Vec<_> = sched.lazy.iter().map(Arc::downgrade).collect();
+        // The test's own reference to the link is not the device's.
+        drop(link);
+        assert!(gone.upgrade().is_some(), "the scheduler keeps it alive");
+
+        drop(sched);
+        assert!(
+            gone.upgrade().is_none(),
+            "the device outlived its scheduler"
+        );
+        for slot in &slots {
+            assert!(slot.upgrade().is_none(), "a slot outlived the device");
         }
     }
 
