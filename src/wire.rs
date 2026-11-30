@@ -887,8 +887,10 @@ pub trait LocalController: Send + Sync + fmt::Debug {
     /// **Consuming**: a [`Startup::page`] reported once is not reported again,
     /// which is what makes a Start-Up a one-shot event rather than a level.
     ///
-    /// Called from the processor's execution path once per instruction with no
-    /// lock held on its side, so an implementation is free to take its own.
+    /// Called from the processor's execution path at an instruction boundary
+    /// — every one, unless the controller [watches](LocalController::watch) —
+    /// with no lock held on its side, so an implementation is free to take
+    /// its own.
     fn take_startup(&self) -> Startup;
 
     /// Promise to raise `notice` whenever [`take_startup`]'s answer may have
