@@ -1356,6 +1356,34 @@ impl RamStore {
     /// Three rounds have now found this line — as a fence nobody asked for, as
     /// a cost nobody had priced, and as a guarantee nobody had checked — so the
     /// whole argument is written here rather than rediscovered a fourth time.
+    ///
+    /// # A fourth: remembering the page, measured and not adopted
+    ///
+    /// What is left of marking is sixteen host instructions of a store's
+    /// thirty: two shifts by the page size and a compare to find that the
+    /// store stays in one page, a shift and a bounds check to find the word,
+    /// a load and a bit test. None of it can go while the answer is a bit in
+    /// a shared table.
+    ///
+    /// So the answer was moved: each master's
+    /// [`AccessCache`](super::AccessCache) remembered the page its last store
+    /// had marked, and this store counted its clears — an epoch every clear
+    /// moved — so that a store to the same page under the same epoch could
+    /// skip the mark, soundly, on the safe-point argument above. Six
+    /// instructions in place of sixteen when it hit; sixteen and ten more to
+    /// move the memo when it missed. `benches/space_access.rs` has both ends
+    /// (`access cache: store, one page` 104 to 95, `access cache: ram store`
+    /// over eight pages 107 to 120) and a whole interpreter decides between
+    /// them: `benches/arm32_dispatch.rs`, host instructions for the same
+    /// guest run, `mem` −0.32%, `mmu-v5` and `mmu-v7` +0.28% and +0.27%,
+    /// every other row within 0.06%. A push and a pop hit; a loop striding
+    /// over pages never does; and a real program is some of each. It bought
+    /// nothing and it cost an invariant — *whatever clears a bit moves the
+    /// epoch* — so it is not here. The mark stays in the store, where every
+    /// path makes it, and the audit stands: no production reader, so the
+    /// cheap version of this is not a cleverer mark but a store that is told
+    /// nobody is reading, which is a decision for whoever assembles the
+    /// machine.
     pub fn mark_dirty(&self, offset: u64, len: u64) {
         if len == 0 {
             return;
