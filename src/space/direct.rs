@@ -197,22 +197,25 @@ impl Slot {
 /// What a hit skips is the topology read guard, the dispatch table, the flat
 /// entry and the checks, which is most of what a load from RAM costs.
 ///
-/// # Where it stops paying
+/// # The table
 ///
-/// One access pattern evicts a slot on every access, and it is ordinary:
-/// **two hot pages with one index.** The table is direct-mapped on the low
-/// six bits of the page number. A microcontroller's flash and RAM both start
-/// on a large power-of-two boundary, so its program counter and its stack
-/// are in pages that differ only above those bits.
+/// [`ReadCache::SLOTS`] slots in sets of two, the set chosen by the low bits
+/// of the page number, and a slot keyed on the page alone. Both halves of
+/// that are the repair of a pattern that used to make this cache several
+/// times dearer than not having one — a refill is a guarded probe of the
+/// space, 290 host instructions against 70 for a hit and 170 for a plain
+/// [`AddressSpace::read`] — and both patterns are ordinary:
 ///
-/// Each refill is a guarded probe of the space, so the cache is then several
-/// times dearer than not having one: 290 host instructions an access against
-/// 70 for a hit and 170 for a plain [`AddressSpace::read`].
-///
-/// There used to be a second: a fetch and a load of the same page, which a
-/// literal pool beside the code that reads it does all day. A slot was
-/// filled for one permission; it now records what the mapping grants and
-/// serves either.
+/// * **Two hot pages with one index.** A microcontroller's flash and RAM
+///   both start on a large power-of-two boundary, so its program counter and
+///   its stack are in pages that differ only above the index bits. Direct
+///   mapped, each evicted the other on every access; with two ways they sit
+///   side by side. A third such page takes the place of the one found
+///   longest ago.
+/// * **A fetch and a load of the same page.** A literal pool is *loaded*
+///   from the page the code beside it is *fetched* from. A slot used to be
+///   filled for one permission; it now records what the mapping grants and
+///   serves either.
 ///
 /// [`AccessCache`](super::AccessCache) keeps whole regions rather than pages,
 /// so it has no table to collide in at all, and it also stores; it is what a
@@ -253,6 +256,9 @@ impl ReadCache {
     /// How many pages are remembered. A power of two, because the index is a
     /// mask.
     pub const SLOTS: usize = 64;
+
+    /// How many sets the slots are in: two slots each.
+    const SETS: usize = Self::SLOTS / 2;
 
     /// An empty cache.
     #[must_use]
@@ -320,16 +326,21 @@ impl ReadCache {
     #[inline(always)]
     pub fn span_at(&mut self, space: &AddressSpace, addr: u64, need: Perms) -> Option<&DirectSpan> {
         let page = addr & !(Self::PAGE - 1);
-        let index = (page >> 12) as usize & (Self::SLOTS - 1);
+        let set = ((page >> 12) as usize & (Self::SETS - 1)) * 2;
         let generation = space.generation();
-        let fresh = self
-            .slots
-            .get(index)
-            .is_some_and(|s| s.page == page && s.generation == generation);
-        if !fresh {
-            self.fill(space, index, page, generation);
-        }
-        let slot = self.slots.get(index)?;
+        let fresh = |s: &Slot| s.page == page && s.generation == generation;
+        // The slot found most recently is the set's first, and a hit on the
+        // second leaves both where they are: two pages used by turns stay
+        // put, which is the case two ways exist for.
+        let way = if self.slots.get(set).is_some_and(fresh) {
+            set
+        } else if self.slots.get(set + 1).is_some_and(fresh) {
+            set + 1
+        } else {
+            self.fill(space, set, page, generation);
+            set
+        };
+        let slot = self.slots.get(way)?;
         // A page with no span grants nothing, so this is also the test that
         // there is one.
         if slot.grants.contains(need) {
@@ -341,8 +352,11 @@ impl ReadCache {
 
     /// Out of line on purpose: this is the miss, and its probe of the flat
     /// view has no business in the hit's code.
+    ///
+    /// The new answer goes in the set's first slot and what was there moves
+    /// to the second, so the page evicted is the one found longest ago.
     #[inline(never)]
-    fn fill(&mut self, space: &AddressSpace, index: usize, page: u64, generation: u64) {
+    fn fill(&mut self, space: &AddressSpace, set: usize, page: u64, generation: u64) {
         if self.slots.is_empty() {
             self.slots.resize_with(Self::SLOTS, || Slot {
                 page: Slot::EMPTY,
@@ -358,7 +372,10 @@ impl ReadCache {
         let found = space
             .try_view()
             .and_then(|view| view.direct_resolve(page, Self::PAGE));
-        let Some(slot) = self.slots.get_mut(index) else {
+        if set + 1 < self.slots.len() {
+            self.slots.swap(set, set + 1);
+        }
+        let Some(slot) = self.slots.get_mut(set) else {
             return;
         };
         // The span's own generation where there is one: it was read under the
@@ -670,6 +687,7 @@ mod tests {
     /// Every address the cache is asked about, at every width, against the
     /// space itself — values and errors both.
     fn agree(cache: &mut ReadCache, space: &AddressSpace) {
+        // Several of these share a set: pages 0, 32, 64 and 128.
         let bases = [
             0, PAGE, 0x1_0000, 0x2_0000, 0x3_0000, 0x4_0000, 0x5_0000, 0x8_0000,
         ];
@@ -737,10 +755,11 @@ mod tests {
         agree(&mut cache, &space);
     }
 
-    /// A fetch and a load of one page used to refill its slot by turns, and
-    /// now fill it once.
+    /// The two patterns that used to refill a slot on every access, and no
+    /// longer fill one at all once the pages are in: a fetch and a load of
+    /// one page, and two pages that share an index.
     #[test]
-    fn a_page_is_filled_once_for_fetches_and_loads() {
+    fn a_page_is_filled_once_for_fetches_and_loads_and_two_share_a_set() {
         let (space, _) = mixed();
         let fetch = MemAttrs::DEFAULT.with_purpose(crate::core::space::AccessPurpose::FETCH);
         let load = MemAttrs::DEFAULT;
@@ -769,6 +788,21 @@ mod tests {
         assert!(space.read(0x5_0010, Width::U32, fetch).is_err());
         assert_eq!(cache.fills, 2);
 
+        // Pages 0, 32 and 64 index one set. Two of them by turns stay put...
+        for _ in 0..8 {
+            same(&mut cache, 0x10, fetch);
+            same(&mut cache, 0x2_0010, load);
+        }
+        assert_eq!(cache.fills, 3, "page 32 came in beside page 0");
+        // ...and a third takes the place of the one found longest ago, which
+        // is page 0: page 32 is still there, and page 0 has to come back.
+        same(&mut cache, 0x4_0010, load);
+        assert_eq!(cache.fills, 4);
+        same(&mut cache, 0x2_0010, load);
+        assert_eq!(cache.fills, 4, "the newer of the two was kept");
+        same(&mut cache, 0x10, fetch);
+        assert_eq!(cache.fills, 5, "the older was the one evicted");
+
         // A span is never handed out for a request that includes a write,
         // whatever the mapping grants.
         assert!(cache.span_at(&space, 0x10, Perms::READ).is_some());
@@ -777,6 +811,43 @@ mod tests {
         assert!(cache.span_at(&space, 0x10, Perms::WRITE).is_none());
         assert!(cache.span_at(&space, 0x5_0010, Perms::EXEC).is_none());
         assert!(cache.span_at(&space, 0x3_0010, Perms::READ).is_none());
+    }
+
+    /// Both ways of a set are checked against the generation, so a remap is
+    /// seen by a page in the second as by one in the first.
+    #[test]
+    fn a_remap_is_seen_by_both_ways_of_a_set() {
+        let space = space();
+        let fill = |byte: u8| {
+            let ram = Arc::new(RamStore::new(PAGE));
+            ram.fill(0, PAGE, byte).unwrap();
+            ram
+        };
+        let ids: Vec<_> = {
+            let mut t = space.topology();
+            [(0u64, 0x11u8), (0x2_0000, 0x22)]
+                .into_iter()
+                .map(|(at, byte)| t.map(Region::ram("ram", fill(byte)), at).unwrap())
+                .collect()
+        };
+        let at = MemAttrs::DEFAULT;
+        let mut cache = ReadCache::new();
+        assert_eq!(cache.read(&space, 0, Width::U8, at), Ok(0x11));
+        assert_eq!(cache.read(&space, 0x2_0000, Width::U8, at), Ok(0x22));
+        assert_eq!(cache.fills, 2);
+        // Swap the stores behind both pages in one retopology.
+        {
+            let mut t = space.topology();
+            for id in ids {
+                t.unmap(id).unwrap();
+            }
+            t.map(Region::ram("ram", fill(0x33)), 0).unwrap();
+            t.map(Region::ram("ram", fill(0x44)), 0x2_0000).unwrap();
+        }
+        // Second way first: it is the one a one-way check would have missed.
+        assert_eq!(cache.read(&space, 0, Width::U8, at), Ok(0x33));
+        assert_eq!(cache.read(&space, 0x2_0000, Width::U8, at), Ok(0x44));
+        assert_eq!(cache.fills, 4);
     }
 
     #[test]
