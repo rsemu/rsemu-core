@@ -294,13 +294,19 @@
 //! * [`AccessCache`] — the space's plain stores, as of one generation, held by
 //!   one master. `cache.read(space, ..)` and `cache.write(space, ..)` are
 //!   [`AddressSpace::read`] and [`AddressSpace::write`], result for result and
-//!   effect for effect, at 3.9 ns a fetch and 5.6 a store; anything that is
-//!   not a plain store is handed to the space unchanged. **A CPU core should
-//!   hold one.** `cache`'s module docs have the argument for why it is the
-//!   same access and what "current" means for it.
+//!   effect for effect, at 2.4 ns a fetch, 2.6 a load and 3.5 a store where
+//!   the space's own are 11.5, 11.6 and 11.1; anything that is not a plain
+//!   store is handed to the space unchanged, for about a nanosecond.
+//!   **A CPU core should hold one, and one is enough**: it remembers where
+//!   each kind of access landed last, so fetches, loads and stores do not
+//!   disturb one another, and [`AccessCache::span_at`] hands out the region
+//!   itself ([`AccessSpan`]) to a holder that will read several values of it.
+//!   `cache`'s module docs have the argument for why it is the same access
+//!   and what "current" means for it.
 //! * [`ReadCache`] — the older, page-granular, read-only form, for a holder
-//!   that wants a [`DirectSpan`] to index. Its docs say where it stops
-//!   paying.
+//!   that wants a [`DirectSpan`] to keep. A hit costs what an `AccessCache`'s
+//!   does; what it adds is a table that three hot pages can still collide
+//!   in, which its docs describe.
 //! * [`SpaceView`] — one guard held across a burst (a DMA transfer, a dump):
 //!   4.1 ns a fetch with the guard amortised away.
 //!
