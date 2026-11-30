@@ -26,8 +26,9 @@
 //!   deliberately bumps no generation (see the module docs of
 //!   [`space`](super), "Two kinds of change"), so an offset taken from one
 //!   would go stale with nothing to notice it.
-//! * The leaf does not **repeat**: a mirrored window wraps its offset partway
-//!   through, and one offset cannot express that.
+//! * The span does not cross a **wrap**: a mirrored window starts its offset
+//!   again every period, and one offset cannot express that. A span that
+//!   lies inside one period is the plain memory it looks like.
 //! * The mapping grants the permission asked for.
 //! * The constraints are permissive — every width, any alignment, no
 //!   secure-only or privileged-only rule — so there is no check left that
@@ -434,7 +435,7 @@ impl SpaceView<'_> {
         let EntryKind::Single(leaf) = entry.kind() else {
             return None;
         };
-        if leaf.is_rebasable() || leaf.period().is_some() {
+        if leaf.is_rebasable() {
             return None;
         }
         let c = leaf.constraints();
@@ -447,6 +448,14 @@ impl SpaceView<'_> {
             return None;
         }
         let offset = leaf.offset_of(addr - entry.start());
+        // A window that repeats wraps its offset every period, and one
+        // offset cannot say that — but a span that ends at or before the
+        // wrap never meets it. `offset` is already reduced into the period.
+        if let Some(period) = leaf.period()
+            && offset.checked_add(len).is_none_or(|end| end > period)
+        {
+            return None;
+        }
         let (backing, store_len) = match leaf.target() {
             FlatTarget::Ram(s) => (Backing::Ram(Arc::clone(s)), s.len()),
             FlatTarget::Rom { store, .. } => (Backing::Rom(Arc::clone(store)), store.len()),
@@ -634,8 +643,40 @@ mod tests {
         assert!(space.direct_span(0x8_0000, PAGE, Perms::READ).is_none());
         // A bank-switched window slides without moving the generation.
         assert!(space.direct_span(0x1_0000, PAGE, Perms::READ).is_none());
-        // A mirror wraps its offset partway through.
-        assert!(space.direct_span(0x2_0000, PAGE, Perms::READ).is_none());
+        // A mirror wraps its offset every period — two pages here, four
+        // pages of window — and a span that crosses a wrap is refused. One
+        // that lies inside a period is plain memory, and reads as the space.
+        assert!(
+            space
+                .direct_span(0x2_0000 + PAGE, 2 * PAGE, Perms::READ)
+                .is_none()
+        );
+        assert!(space.direct_span(0x2_0000, 4 * PAGE, Perms::READ).is_none());
+        for (at, len) in [
+            (0, PAGE),
+            (PAGE, PAGE),
+            (2 * PAGE, 2 * PAGE),
+            (3 * PAGE, PAGE),
+        ] {
+            let span = space
+                .direct_span(0x2_0000 + at, len, Perms::READ)
+                .unwrap_or_else(|| panic!("{len:#x} at {at:#x} is inside one period"));
+            for off in [0, 1, 0x7fd, len - 8, len - 1] {
+                assert_eq!(
+                    span.read_u8(off).map(u64::from),
+                    space
+                        .read(0x2_0000 + at + off, Width::U8, MemAttrs::DEFAULT)
+                        .ok(),
+                    "byte {off:#x} of the span at {at:#x}"
+                );
+            }
+            assert_eq!(
+                span.read_value(len - 8, Width::U64),
+                space
+                    .read(0x2_0000 + at + len - 8, Width::U64, MemAttrs::DEFAULT)
+                    .ok()
+            );
+        }
         // A device is a call, every time.
         assert!(space.direct_span(0x3_0000, PAGE, Perms::READ).is_none());
         // A mapping that does not grant the direction.
