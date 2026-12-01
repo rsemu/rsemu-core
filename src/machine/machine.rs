@@ -282,6 +282,10 @@ impl Runnable for RunAdapter {
     fn idle(&self) -> bool {
         self.inner.run_idle()
     }
+
+    fn parked(&self) -> Option<u64> {
+        self.inner.run_parked()
+    }
 }
 
 /// The [`LazyDevice`] the scheduler sees, wrapping the device the machine owns.

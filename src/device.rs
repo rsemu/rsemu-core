@@ -1009,6 +1009,17 @@ pub trait Device: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether this runnable device is asleep, and for how many of its own
+    /// ticks it is certain to stay so unless one of its inputs changes —
+    /// see [`Runnable::parked`](crate::core::sched::Runnable::parked), which
+    /// is where the contract is and what this answers for.
+    ///
+    /// Asked only of a device that coupled its cursor
+    /// ([`TickCursor::couple`]). `None` is always a correct answer.
+    fn run_parked(&self) -> Option<u64> {
+        None
+    }
+
     /// Told where to publish its own tick counter as it runs.
     ///
     /// A core that is sampled mid-budget — every CPU on a machine with a

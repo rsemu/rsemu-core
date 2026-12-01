@@ -1199,6 +1199,23 @@ struct CursorInner {
     /// scheduler only while the runnable is not executing, and read only from
     /// the runnable's own execution, so the lock is never contended.
     stop_view: Mutex<Option<Arc<StopView>>>,
+    /// The round's turn-taking state, shared by every cursor on the machine.
+    turns: Arc<Turns>,
+    /// Zero, or the slice this runnable asked to be coupled at
+    /// ([`TickCursor::couple`]). Set at realize and never cleared.
+    slice: AtomicU64,
+    /// A deterministic round is under way and this coupled runnable has not
+    /// started its turn in it: an input another runnable changes now is one
+    /// it must not see before it has executed up to that instant.
+    waiting: AtomicBool,
+    /// It was asleep when that round began ([`Runnable::parked`]), so it
+    /// stays asleep, executing nothing, until an input changes in a way
+    /// that wakes it.
+    asleep: AtomicBool,
+    /// This runnable held an input back during the round under way.
+    holding: AtomicBool,
+    /// How it lets them go.
+    release: Mutex<Option<Release>>,
 }
 
 impl TickCursor {
@@ -1218,18 +1235,21 @@ impl TickCursor {
             exit,
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
+            Arc::new(Turns::default()),
         )
     }
 
     /// The same, reading the free-running counter `counter` rather than one of
     /// its own — which is what makes two runnables on one crystal share it
-    /// ([`TickCursor::shared_counter`]) — and looking for accesses in
-    /// `touched`, the machine's own mark ([`TickCursor::settle`]).
+    /// ([`TickCursor::shared_counter`]) — looking for accesses in
+    /// `touched`, the machine's own mark ([`TickCursor::settle`]), and taking
+    /// turns by `turns`, the machine's own too.
     #[must_use]
-    pub(crate) fn with_exit_on(
+    fn with_exit_on(
         exit: ExitFlag,
         counter: Arc<AtomicU64>,
         touched: Arc<AtomicU64>,
+        turns: Arc<Turns>,
     ) -> TickCursor {
         TickCursor {
             inner: Arc::new(CursorInner {
@@ -1249,6 +1269,12 @@ impl TickCursor {
                 touched,
                 stops: AtomicBool::new(false),
                 stop_view: Mutex::new(None),
+                turns,
+                slice: AtomicU64::new(0),
+                waiting: AtomicBool::new(false),
+                asleep: AtomicBool::new(false),
+                holding: AtomicBool::new(false),
+                release: Mutex::new(None),
             }),
         }
     }
@@ -1511,13 +1537,13 @@ impl TickCursor {
         while who != 0 {
             let bit = who.trailing_zeros() as usize;
             who &= who - 1;
-            if bit < 63 {
+            if bit < SHARED_TOUCH {
                 if let Some(slot) = slots.get(bit) {
                     slot.stale();
                 }
             } else {
-                // The bit every device past the sixty-third shares.
-                for slot in slots.iter().skip(63) {
+                // The bit every device past the sixty-second shares.
+                for slot in slots.iter().skip(SHARED_TOUCH) {
                     slot.stale();
                 }
             }
@@ -1621,7 +1647,158 @@ impl TickCursor {
         Some(Stops {
             touched: Arc::clone(&self.inner.touched),
             view,
+            turns: Arc::clone(&self.inner.turns),
+            coupled: self.slice() != 0,
         })
+    }
+
+    /// Ask for this runnable to be **coupled** to the others on its machine
+    /// that ask the same: an input one of them changes reaches another at
+    /// the instant it changed, and not at whichever end of a scheduling
+    /// round the order of their turns happens to put it.
+    ///
+    /// # What it is for
+    ///
+    /// The deterministic round runs each runnable once, one after another,
+    /// each from its own position to the round's target. So when processor A
+    /// raises an interrupt line of processor B a third of the way through a
+    /// round, B either has not run yet — and finds the line raised from the
+    /// first instruction of *its* turn, a third of a round **before** A
+    /// raised it — or has already run to the round's end and finds it there,
+    /// two thirds of a round **late**. Which of the two depends on whose
+    /// turn came first, and that alternates. A round is a millisecond by
+    /// default; on the hardware the line is seen within a few cycles.
+    /// Firmware built on two cores handing work to each other — an
+    /// inter-core FIFO, a `SEV` after an unlock, a lock holder waking a
+    /// waiter — measures every hand-off.
+    ///
+    /// # What a coupled runnable gets
+    ///
+    /// Four rules, all in the deterministic round and nowhere else:
+    ///
+    /// 1. **An input changed by another runnable's turn is held back** until
+    ///    the round closes ([`TickCursor::hold_input`]), when this runnable
+    ///    has not had its turn yet — and the runnable that changed it is
+    ///    told to **end its turn at that instruction**, which ends the round
+    ///    there. This one then executes up to that instant without the
+    ///    change, and finds it at the first instruction after: where the
+    ///    hardware would have shown it.
+    /// 2. **A runnable that is asleep takes its turn last**
+    ///    ([`Runnable::parked`]). It does nothing until an input changes, so
+    ///    with rule 1 every change reaches it at its own instant, whoever
+    ///    made it; and a sleeper's own next wake-up — a core timer — bounds
+    ///    the round, so it is asleep for the whole of any round it was
+    ///    asleep at the top of.
+    /// 3. **A runnable that goes to sleep while another coupled, awake one
+    ///    is still waiting for its turn ends the round there**
+    ///    ([`Stops::park`]). Otherwise it would sleep on to the round's
+    ///    target, ahead of the runnable that is about to wake it.
+    /// 4. **While two coupled runnables on one crystal are both awake, a
+    ///    round is at most `slice` of this runnable's ticks.** Two
+    ///    processors both executing cannot be given each other's signals
+    ///    exactly without running them in lock-step — and they see each
+    ///    other's *memory* too, which no input rule reaches — so their
+    ///    turns are interleaved finely enough instead: a hand-off from the
+    ///    one that ran second to the one that ran first is at most a slice
+    ///    late, and one the other way is exact by rule 1.
+    ///
+    /// `release` is called, with no lock of the scheduler's held, when the
+    /// round closes after this runnable held something back: it makes the
+    /// held inputs visible.
+    ///
+    /// # What it costs
+    ///
+    /// A round for every hand-off, and the rounds rule 4 adds while two
+    /// coupled processors are both awake. Nothing while all but one are
+    /// asleep and nobody signals, which is most of most firmware's life.
+    ///
+    /// Opt-in, asked at realize like [`TickCursor::stop_at_new_events`], and
+    /// a machine none of whose runnables asks is scheduled exactly as it
+    /// was. A `slice` of zero asks for nothing.
+    /// [`ThreadingMode::Parallel`] ignores it: its runnables are in flight
+    /// together, and what one does to another's inputs lands when the host
+    /// says.
+    pub fn couple(&self, slice: u64, release: Arc<dyn Fn() + Send + Sync>) {
+        *self.inner.release.lock() = Some(Release(release));
+        self.inner.slice.store(slice, AtomicOrdering::Relaxed);
+    }
+
+    /// The slice this runnable asked to be coupled at, or zero.
+    fn slice(&self) -> u64 {
+        self.inner.slice.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Whether an input of this runnable that is changing **now** must be
+    /// held back rather than shown to it: asked by the runnable's own input
+    /// pins, from whatever is driving them, before they apply a change.
+    ///
+    /// `true` only for a coupled runnable ([`TickCursor::couple`]) that is
+    /// waiting for its turn in a deterministic round, which means the change
+    /// comes out of another runnable's turn, at an instant this one has not
+    /// executed up to. The caller keeps the change aside and applies it when
+    /// its `release` is called, at the round's close. The first such change
+    /// of a round also tells the runnable that made it to end its turn, so
+    /// the close comes at the instant of the change.
+    ///
+    /// `wakes` says whether the change could end this runnable's sleep —
+    /// the caller's own judgement, from what it told [`Runnable::parked`]
+    /// it would wake on. A change that cannot, to a runnable that is asleep
+    /// for this round, is held back **without** ending anybody's turn: the
+    /// sleeper executes nothing until something does wake it, that
+    /// something ends the round, and every held input is let go together
+    /// there — so the sleeper wakes to exactly the inputs it would have
+    /// had. An interrupt line a core has not enabled is the case: on a
+    /// board that wires each peripheral's interrupt to both cores, the core
+    /// that does not handle it sees every one rise and fall, and a round
+    /// for each would be most of what the board spent its time on. For a
+    /// runnable that is awake `wakes` is not consulted: it is executing,
+    /// and any input is one it may look at.
+    ///
+    /// `false` — apply it now — everywhere else: outside a round, in this
+    /// runnable's own turn or after it, and when the runnable that is
+    /// executing cannot be told to stop (it took no stop view), in which
+    /// case the change lands as it always did.
+    ///
+    /// One relaxed load when the answer is `false` for the first reason,
+    /// which is every input of every runnable on a machine that couples
+    /// nothing.
+    #[inline]
+    #[must_use]
+    pub fn hold_input(&self, wakes: bool) -> bool {
+        if !self.inner.waiting.load(AtomicOrdering::Relaxed) {
+            return false;
+        }
+        self.hold_waiting(wakes)
+    }
+
+    /// The rest of [`TickCursor::hold_input`], for a runnable that is
+    /// waiting for its turn.
+    #[cold]
+    fn hold_waiting(&self, wakes: bool) -> bool {
+        let inner = &*self.inner;
+        let turns = &*inner.turns;
+        // Loads and stores throughout, as `LazySlot::touch` and for its
+        // reason: only the deterministic round sets `waiting`, and it runs
+        // one runnable at a time.
+        if !turns.yielded.load(AtomicOrdering::Relaxed) {
+            if !turns.can_yield.load(AtomicOrdering::Relaxed) {
+                return false;
+            }
+            if !wakes && inner.asleep.load(AtomicOrdering::Relaxed) {
+                inner.holding.store(true, AtomicOrdering::Relaxed);
+                turns.held.store(true, AtomicOrdering::Relaxed);
+                return true;
+            }
+            turns.yielded.store(true, AtomicOrdering::Relaxed);
+            turns.yield_now.store(true, AtomicOrdering::Relaxed);
+            let mark = inner.touched.load(AtomicOrdering::Relaxed);
+            inner
+                .touched
+                .store(mark | YIELD_TOUCH, AtomicOrdering::Relaxed);
+        }
+        inner.holding.store(true, AtomicOrdering::Relaxed);
+        turns.held.store(true, AtomicOrdering::Relaxed);
+        true
     }
 
     /// Whether this runnable asked for [`TickCursor::settle`] to answer.
@@ -1994,6 +2171,15 @@ struct StopView {
 }
 
 impl StopView {
+    /// The tick a turn told to end *now* stops at: `now`, but never the
+    /// tick the call began on — a turn that consumed nothing would end a
+    /// round of no length, which a caller cannot tell from a machine that
+    /// has stopped — and `u64::MAX`, no stop, at or past the budget's end.
+    fn here(&self, now: u64) -> u64 {
+        let at = now.max(self.base_cursor.saturating_add(1));
+        if at < self.limit { at } else { u64::MAX }
+    }
+
     /// Look at one touched slot: lower `stop` to where its next event falls
     /// in the runnable's ticks, if that is inside the budget.
     fn look(&self, index: usize, now: u64, stop: &mut u64) {
@@ -2032,6 +2218,10 @@ pub struct Stops {
     /// is two loads away.
     touched: Arc<AtomicU64>,
     view: Arc<StopView>,
+    /// The round's turn-taking state ([`TickCursor::couple`]).
+    turns: Arc<Turns>,
+    /// Whether this runnable is coupled.
+    coupled: bool,
 }
 
 impl Stops {
@@ -2069,14 +2259,26 @@ impl Stops {
         let view = &*self.view;
         let before = view.stop.load(AtomicOrdering::Relaxed);
         let mut stop = before;
+        if touched & YIELD_TOUCH != 0 {
+            touched &= !YIELD_TOUCH;
+            // An input of a coupled runnable that has yet to take its turn
+            // changed because of something this one did
+            // ([`TickCursor::hold_input`]): the round ends here, so that the
+            // other executes up to this instant before it is shown the
+            // change.
+            if self.turns.yield_now.load(AtomicOrdering::Relaxed) {
+                self.turns.yield_now.store(false, AtomicOrdering::Relaxed);
+                stop = stop.min(view.here(now));
+            }
+        }
         while touched != 0 {
             let bit = touched.trailing_zeros() as usize;
             touched &= touched - 1;
-            if bit < 63 {
+            if bit < SHARED_TOUCH {
                 view.look(bit, now, &mut stop);
             } else {
-                // The bit every device past the sixty-third shares.
-                for index in 63..view.slots.len() {
+                // The bit every device past the sixty-second shares.
+                for index in SHARED_TOUCH..view.slots.len() {
                     view.look(index, now, &mut stop);
                 }
             }
@@ -2088,6 +2290,34 @@ impl Stops {
             None
         }
     }
+
+    /// The runnable has just gone to sleep at `now`, in its own ticks:
+    /// whether its turn has to end there, and at which tick if so.
+    ///
+    /// It does when the runnable is coupled ([`TickCursor::couple`]) and
+    /// another coupled runnable that was awake when the round began has not
+    /// had its turn. That one is the only thing in this round that can wake
+    /// this one, and it would do so from an instant this one, sleeping on to
+    /// the round's target, had already passed. Ending the round here puts
+    /// the sleeper where every later round runs it last
+    /// ([`Runnable::parked`]), so the wake reaches it on its own tick.
+    ///
+    /// The answer is acted on as [`Stops::settle`]'s is: the core lowers its
+    /// allowance to it. `None` for a runnable that is not coupled, with one
+    /// load for one that is and has nobody waiting.
+    #[must_use]
+    pub fn park(&self, now: u64) -> Option<u64> {
+        if !self.coupled || self.turns.awake_waiting.load(AtomicOrdering::Relaxed) == 0 {
+            return None;
+        }
+        let view = &*self.view;
+        let at = view.here(now);
+        if at >= view.stop.load(AtomicOrdering::Relaxed) {
+            return None;
+        }
+        view.stop.store(at, AtomicOrdering::Relaxed);
+        Some(at)
+    }
 }
 
 /// The bit a runnable has in a round's idle set, or none past the
@@ -2098,11 +2328,55 @@ fn runnable_bit(index: usize) -> u64 {
 }
 
 /// The bit a lazily-advanced device has in the machine's touch mark. Every
-/// device past the sixty-third shares the last one, which costs a board with
-/// that many a few needless looks and nothing else.
+/// device past the sixty-second shares the last one of them, which costs a
+/// board with that many a few needless looks and nothing else.
 #[inline]
 fn touch_bit(id: LazyId) -> u64 {
-    1 << id.0.min(63)
+    1 << (id.0 as usize).min(SHARED_TOUCH)
+}
+
+/// The touch-mark bit every lazily-advanced device past the sixty-second
+/// shares.
+const SHARED_TOUCH: usize = 62;
+
+/// The touch-mark bit that is no device's: *the running runnable is asked to
+/// end its turn here* ([`TickCursor::hold_input`]). In the mark, rather than
+/// beside it, so that a core which asks after every access
+/// ([`Stops::settle`]) pays nothing for the question it almost never gets.
+const YIELD_TOUCH: u64 = 1 << 63;
+
+/// What the runnables of one machine share about the round under way, for
+/// the ones that asked to be **coupled** ([`TickCursor::couple`]).
+///
+/// Derived state, like the touch mark: it means something only inside a
+/// deterministic round, every flag is back at rest when the round closes,
+/// and none of it is in a snapshot.
+#[derive(Debug, Default)]
+struct Turns {
+    /// The runnable executing now took a stop view, so it can be told to end
+    /// its turn ([`Stops::settle`]).
+    can_yield: AtomicBool,
+    /// It has been told to, and has not yet looked.
+    yield_now: AtomicBool,
+    /// Some runnable was told to during this round. The round then ends
+    /// where that one stopped, and nothing later moves it in again on an
+    /// input's account: inputs held after this are let go at the same close.
+    yielded: AtomicBool,
+    /// How many coupled runnables that were awake when the round began have
+    /// not started their turn yet ([`Stops::park`]).
+    awake_waiting: AtomicU32,
+    /// Some runnable is holding inputs back ([`TickCursor::hold_input`]).
+    held: AtomicBool,
+}
+
+/// What a coupled runnable does when the scheduler lets go of the inputs it
+/// held back: a closure, wrapped so that a cursor can still derive `Debug`.
+struct Release(Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for Release {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Release")
+    }
 }
 
 /// Every line one runnable carries for one `run` call, indexed by [`LazyId`].
@@ -2228,6 +2502,50 @@ pub trait Runnable: Send + Sync {
     fn idle(&self) -> bool {
         false
     }
+
+    /// Whether this runnable is **asleep** — a processor in a wait-for-
+    /// interrupt state with nothing pending — and if so for how many of its
+    /// own ticks, counted from where its domain stands, it is certain to
+    /// stay so *unless one of its inputs changes*: `u64::MAX` when nothing
+    /// of its own will ever wake it, the ticks to a core timer's expiry when
+    /// one will. `None` when it is awake, or cannot say.
+    ///
+    /// Asked only of a runnable that asked to be coupled
+    /// ([`TickCursor::couple`]), once per deterministic round and before
+    /// anything executes. A runnable that answers `Some` takes its turn
+    /// after every one that did not, and the round ends no later than the
+    /// tick it named. Both follow from what the answer promises: such a
+    /// runnable executes nothing in the round, so it changes nobody's
+    /// inputs, and running it last means every change to its own comes from
+    /// a turn that is over — the scheduler holds each back and ends the
+    /// round at it, so the sleeper is woken at the instant of the change
+    /// rather than at the end of a round it had already slept through.
+    ///
+    /// Unlike [`Runnable::idle`] the runnable **is still run**: time passes
+    /// in a sleeping processor, and its counters count it.
+    ///
+    /// The answer must be a pure function of the runnable's own state and of
+    /// its inputs as they stand, must not change either, and must not depend
+    /// on how the runnable would get through the sleep — a core that steps
+    /// over it in one go and one that counts it a cycle at a time answer
+    /// alike, or the two would be scheduled differently and end in
+    /// different states. Answering `None` is always safe.
+    fn parked(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// What a deterministic round found when it asked its coupled runnables how
+/// they stand ([`TickCursor::couple`]): one bit per runnable, in
+/// registration order.
+#[derive(Debug, Clone, Copy, Default)]
+struct Coupled {
+    /// Every coupled runnable.
+    all: u64,
+    /// The ones awake, and running, as the round begins.
+    awake: u64,
+    /// The ones asleep ([`Runnable::parked`]), which take their turns last.
+    parked: u64,
 }
 
 /// A device that is advanced only when somebody looks at it.
@@ -4312,6 +4630,10 @@ pub struct Scheduler {
     /// runnable's cursor (which reads it in [`TickCursor::settle`]). Derived
     /// state: meaningful only inside a `run` call, and in no snapshot.
     touched: Arc<AtomicU64>,
+    /// The turn-taking state of the round under way, shared with every
+    /// runnable's cursor ([`TickCursor::couple`]). Derived state, as the
+    /// touch mark is.
+    turns: Arc<Turns>,
 }
 
 /// Break the reference cycle every lazily-advanced device is part of.
@@ -4400,6 +4722,7 @@ impl Scheduler {
             clocks: Arc::new(ClockControl::new()),
             readers: Arc::new(Readers::default()),
             touched: Arc::new(AtomicU64::new(0)),
+            turns: Arc::new(Turns::default()),
         }
     }
 
@@ -4670,7 +4993,12 @@ impl Scheduler {
             .iter()
             .find(|slot| self.ticks_alike(slot.domain, domain))
             .map_or_else(|| Arc::new(AtomicU64::new(0)), |slot| slot.cursor.counter());
-        let cursor = TickCursor::with_exit_on(self.safe.flag(), counter, Arc::clone(&self.touched));
+        let cursor = TickCursor::with_exit_on(
+            self.safe.flag(),
+            counter,
+            Arc::clone(&self.touched),
+            Arc::clone(&self.turns),
+        );
         self.readers.cursors.lock().push(cursor.clone());
         self.runnables.push(RunnableSlot {
             domain,
@@ -5237,7 +5565,14 @@ impl Scheduler {
         cut: Cut,
     ) -> SchedResult<QuantumReport> {
         let from = self.now;
-        let (natural, mut why) = self.natural_target();
+        let (mut natural, mut why) = self.natural_target();
+        // Which runnables have nothing to do this round, asked once and
+        // before any of them executes ([`Runnable::idle`]).
+        let idle = self.idle_runnables();
+        // How the coupled runnables stand, asked the same way, and what
+        // that does to where the round ends ([`TickCursor::couple`]).
+        // Nothing, with nothing asked, on a machine that couples none.
+        let coupled = self.coupled_runnables(idle, &mut natural, &mut why);
         // `mut`: a runnable that ends its call at an event which came into
         // existence while it executed pulls the round's end in to where it
         // stopped. The target only ever moves in.
@@ -5253,16 +5588,31 @@ impl Scheduler {
 
         let mut consumed = Vec::with_capacity(self.runnables.len());
         let count = self.runnables.len();
-        // Which runnables have nothing to do this round, asked once and
-        // before any of them executes ([`Runnable::idle`]).
-        let idle = self.idle_runnables();
         // Crystals two runnables share this round. Nothing on one is given a
         // live view — see [`Scheduler::shared_crystals`].
         let shared = self.shared_crystals(idle);
-        for i in 0..count {
-            let index = (self.cursor + i) % count;
+        self.open_turns(coupled);
+        // The round-robin's order, with every sleeper moved behind every
+        // runnable that is not one — which on a machine with no sleeper, and
+        // on one that couples nothing, is the round-robin's order.
+        let first = self.cursor;
+        // The runnable that ended its turn because it changed a waiting
+        // runnable's input, if one did: it goes first in the next round.
+        let mut signaller = None;
+        let order = (0..count)
+            .map(|i| (first + i) % count)
+            .filter(|index| coupled.parked & runnable_bit(*index) == 0)
+            .chain(
+                (0..count)
+                    .map(|i| (first + i) % count)
+                    .filter(|index| coupled.parked & runnable_bit(*index) != 0),
+            );
+        for index in order {
             let id = RunnableId(index as u32);
             let domain = self.runnables[index].domain;
+            if coupled.all != 0 {
+                self.begin_turn(index, coupled);
+            }
             let span = self.ticks_until(domain, target)?;
             let allowed = self.cap(span);
             if allowed == 0 {
@@ -5296,10 +5646,26 @@ impl Scheduler {
             cursor.set_view(self.read_view(index, target));
             let stops = cursor.wants_stops();
             if stops {
-                cursor.open_stops(self.stop_view(index, target, allowed));
+                let view = self.stop_view(index, target, allowed);
+                // A runnable with a stop view can be told to end its turn
+                // where it changes a waiting runnable's input
+                // ([`TickCursor::hold_input`]).
+                if coupled.all != 0 {
+                    self.turns
+                        .can_yield
+                        .store(view.is_some(), AtomicOrdering::Relaxed);
+                }
+                cursor.open_stops(view);
             }
             let used = runnable.run(budget);
             let stop = if stops { cursor.close_stops() } else { None };
+            if coupled.all != 0 {
+                self.turns.can_yield.store(false, AtomicOrdering::Relaxed);
+                self.turns.yield_now.store(false, AtomicOrdering::Relaxed);
+                if signaller.is_none() && self.turns.yielded.load(AtomicOrdering::Relaxed) {
+                    signaller = Some(index);
+                }
+            }
             cursor.set_view(None);
             self.disarm_live_cursors(&cursor, armed);
             self.runnables[index].inner = Some(runnable);
@@ -5336,13 +5702,210 @@ impl Scheduler {
             }
         }
         if count > 0 {
-            self.cursor = (self.cursor + 1) % count;
+            // A runnable that has just signalled another goes first in the
+            // next round, in place of the round-robin's choice. What a
+            // processor does after it has woken another is, nearly always,
+            // wait for the answer: run first, it goes to sleep within a few
+            // instructions and ends that round too ([`Stops::park`]), and
+            // the answer then reaches it asleep, on its own cycle. Run
+            // second it would instead execute those instructions *behind*
+            // the processor it woke, and read the answer out of memory
+            // before, in its own time, the answer had been given.
+            //
+            // The round-robin's position is the one piece of turn-taking
+            // state a snapshot carries, so this is in it and a resumed run
+            // takes the same turns.
+            self.cursor = signaller.unwrap_or((self.cursor + 1) % count);
         }
         if self.exit_was_requested() {
             why = Ended::EXIT;
         }
+        if coupled.all != 0 {
+            self.release_held_inputs();
+        }
 
         self.close_round(from, target, consumed, why)
+    }
+
+    /// Ask every coupled runnable how it stands as a round begins
+    /// ([`TickCursor::couple`]), and move the round's planned end in for
+    /// what they answer:
+    ///
+    /// * to the first tick at which a sleeper wakes of its own accord
+    ///   ([`Runnable::parked`]), so that a runnable asleep at the top of a
+    ///   round is asleep for all of it;
+    /// * to a slice past the hindmost of two coupled runnables that are
+    ///   awake on one crystal, so that neither runs further ahead of the
+    ///   other than that.
+    ///
+    /// Before the round is declined or not, because where it ends is what
+    /// decides that — and asking changes nothing, so a declined round has
+    /// still aged nobody.
+    ///
+    /// # Why a slice is counted from where the runnables stand
+    ///
+    /// The quantum's grid is anchored at the origin so that a caller's
+    /// deadline cannot shift it ([`Scheduler::next_grid_point`]). A slice
+    /// needs no such anchor: it is measured from positions, and a declined
+    /// round moves no position, so the same rounds come out however the run
+    /// was cut. Counting from the hindmost runnable rather than on a grid
+    /// also keeps a round from being a tick long because one of the two
+    /// stood just short of a grid line the other had passed.
+    fn coupled_runnables(&self, idle: u64, target: &mut GlobalTime, why: &mut Ended) -> Coupled {
+        let mut coupled = Coupled::default();
+        // The awake ones, by crystal: `(crystal, position in its units,
+        // slice in its units)` each.
+        let mut awake: Vec<(OscillatorId, u64, u64)> = Vec::new();
+        for (index, slot) in self.runnables.iter().enumerate().take(64) {
+            let slice = slot.cursor.slice();
+            if slice == 0 {
+                continue;
+            }
+            let bit = runnable_bit(index);
+            coupled.all |= bit;
+            // Neither awake nor asleep: one is not run at all this round
+            // and the other's clock is stopped.
+            if idle & bit != 0 {
+                continue;
+            }
+            let Some(osc) = self.active_root(slot.domain) else {
+                continue;
+            };
+            let Some(runnable) = slot.inner.as_ref() else {
+                continue;
+            };
+            let (Ok(here), Ok(per_tick)) = (
+                self.forest.position(slot.domain),
+                self.forest.domain(slot.domain).map(|d| d.units_per_tick()),
+            ) else {
+                continue;
+            };
+            let instant = |ticks: u64| {
+                let units = here.checked_add(ticks.checked_mul(per_tick)?)?;
+                self.forest.global_time_of_units(osc, units).ok()
+            };
+            match runnable.parked() {
+                Some(u64::MAX) => coupled.parked |= bit,
+                Some(ticks) => match instant(ticks) {
+                    // It wakes at an instant this round can end on: asleep
+                    // until then.
+                    Some(wake) if wake > self.reached => {
+                        coupled.parked |= bit;
+                        if wake < *target {
+                            *target = wake;
+                            *why = Ended::LAZY;
+                        }
+                    }
+                    // It wakes now, as near as an instant can say: awake.
+                    Some(_) => {
+                        coupled.awake |= bit;
+                        awake.push((osc, here, slice.saturating_mul(per_tick)));
+                    }
+                    // Too far off to name: nothing of its own wakes it in
+                    // any round that matters.
+                    None => coupled.parked |= bit,
+                },
+                None => {
+                    coupled.awake |= bit;
+                    awake.push((osc, here, slice.saturating_mul(per_tick)));
+                }
+            }
+        }
+        for (i, (osc, ..)) in awake.iter().enumerate() {
+            if awake[..i].iter().any(|(other, ..)| other == osc) {
+                continue;
+            }
+            let mut sharing = awake.iter().filter(|(other, ..)| other == osc);
+            let (Some(a), Some(b)) = (sharing.next(), sharing.next()) else {
+                continue;
+            };
+            let (hindmost, slice) = sharing.fold(
+                (a.1.min(b.1), a.2.min(b.2)),
+                |(hindmost, slice), (_, here, units)| (hindmost.min(*here), slice.min(*units)),
+            );
+            let Some(end) = hindmost.checked_add(slice) else {
+                continue;
+            };
+            if let Ok(end) = self.forest.global_time_of_units(*osc, end)
+                && end > self.reached
+                && end < *target
+            {
+                *target = end;
+                *why = Ended::ALLOWANCE;
+            }
+        }
+        coupled
+    }
+
+    /// Put the round's turn-taking state at its start: every coupled
+    /// runnable waiting for its turn, nobody told to end theirs.
+    fn open_turns(&self, coupled: Coupled) {
+        if coupled.all == 0 {
+            return;
+        }
+        let turns = &*self.turns;
+        turns.can_yield.store(false, AtomicOrdering::Relaxed);
+        turns.yield_now.store(false, AtomicOrdering::Relaxed);
+        turns.yielded.store(false, AtomicOrdering::Relaxed);
+        turns.held.store(false, AtomicOrdering::Relaxed);
+        turns
+            .awake_waiting
+            .store(coupled.awake.count_ones(), AtomicOrdering::Relaxed);
+        for (index, slot) in self.runnables.iter().enumerate().take(64) {
+            let bit = runnable_bit(index);
+            if coupled.all & bit != 0 {
+                let inner = &*slot.cursor.inner;
+                inner.waiting.store(true, AtomicOrdering::Relaxed);
+                inner
+                    .asleep
+                    .store(coupled.parked & bit != 0, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+
+    /// Runnable `index`'s turn has come: from here on a change to its
+    /// inputs is its own doing, or comes from a turn after its own, and is
+    /// shown to it as it happens.
+    fn begin_turn(&self, index: usize, coupled: Coupled) {
+        let bit = runnable_bit(index);
+        if coupled.all & bit == 0 {
+            return;
+        }
+        self.runnables[index]
+            .cursor
+            .inner
+            .waiting
+            .store(false, AtomicOrdering::Relaxed);
+        if coupled.awake & bit != 0 {
+            let turns = &*self.turns;
+            let waiting = turns.awake_waiting.load(AtomicOrdering::Relaxed);
+            turns
+                .awake_waiting
+                .store(waiting.saturating_sub(1), AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Let go of every input a coupled runnable held back during the round
+    /// that has just run ([`TickCursor::hold_input`]): every runnable now
+    /// stands at or past the instant each one changed.
+    fn release_held_inputs(&self) {
+        let turns = &*self.turns;
+        if !turns.held.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        turns.held.store(false, AtomicOrdering::Relaxed);
+        for slot in &self.runnables {
+            let inner = &*slot.cursor.inner;
+            if !inner.holding.load(AtomicOrdering::Relaxed) {
+                continue;
+            }
+            inner.holding.store(false, AtomicOrdering::Relaxed);
+            // Cloned out: the callback takes the runnable's own locks.
+            let release = inner.release.lock().as_ref().map(|r| Arc::clone(&r.0));
+            if let Some(release) = release {
+                release();
+            }
+        }
     }
 
     /// Whether any runnable was asked to unwind during the round that just
@@ -11766,5 +12329,196 @@ mod tests {
             "the device outlived its scheduler: the slot and the handle inside \
              the device hold each other, and nothing else will ever free them"
         );
+    }
+
+    /// One input of a [`Coupler`]: the latch the processor samples, and
+    /// the edge its pin keeps aside while the scheduler says to hold.
+    #[derive(Debug, Default)]
+    struct Pin {
+        seen: AtomicBool,
+        held: AtomicBool,
+    }
+
+    /// A processor for the coupling tests: asleep until its input is driven,
+    /// or awake and driving its peer's input on tick `signal_at` of its own.
+    struct Coupler {
+        cursor: Arc<Mutex<Option<TickCursor>>>,
+        peer: Arc<Mutex<Option<TickCursor>>>,
+        input: Arc<Pin>,
+        output: Arc<Pin>,
+        signal_at: Option<u64>,
+        asleep: bool,
+        ticks: u64,
+        /// The tick this processor woke on, or `u64::MAX`.
+        woke_at: Arc<AtomicU64>,
+    }
+
+    impl Runnable for Coupler {
+        fn run(&mut self, budget: Budget) -> Consumed {
+            let cursor = self.cursor.lock().clone().expect("a cursor");
+            if self.asleep {
+                if !self.input.seen.load(AtomicOrdering::Relaxed) {
+                    self.ticks += budget.ticks;
+                    return Consumed::new(budget.ticks);
+                }
+                self.asleep = false;
+                self.woke_at.store(self.ticks, AtomicOrdering::Relaxed);
+            }
+            let end = self.ticks + budget.ticks;
+            if let Some(at) = self.signal_at.filter(|at| (self.ticks..end).contains(at)) {
+                self.signal_at = None;
+                // The peer's pin: ask before applying, as a core's does.
+                let peer = self.peer.lock().clone().expect("a peer");
+                if peer.hold_input(true) {
+                    self.output.held.store(true, AtomicOrdering::Relaxed);
+                } else {
+                    self.output.seen.store(true, AtomicOrdering::Relaxed);
+                }
+                // And ask whether that moved where this call ends.
+                if let Some(stop) = cursor.stops().and_then(|s| s.settle(at)) {
+                    let used = stop - self.ticks;
+                    self.ticks = stop;
+                    return Consumed::new(used);
+                }
+            }
+            self.ticks = end;
+            Consumed::new(budget.ticks)
+        }
+
+        fn parked(&self) -> Option<u64> {
+            (self.asleep && !self.input.seen.load(AtomicOrdering::Relaxed)).then_some(u64::MAX)
+        }
+    }
+
+    /// A scheduler with two processors' domains on one crystal, 1 789 ticks
+    /// to the millisecond each.
+    fn two_processors() -> (Scheduler, [DomainId; 2]) {
+        let mut forest = ClockForest::new();
+        let master = forest
+            .add_oscillator("master", Rational::new(236_250_000, 11).unwrap())
+            .unwrap();
+        let cpus = [
+            forest.add_domain("cpu0", master, 1, 12).unwrap(),
+            forest.add_domain("cpu1", master, 1, 12).unwrap(),
+        ];
+        (Scheduler::new(forest, SchedulerConfig::default()), cpus)
+    }
+
+    /// A sender that signals on tick `at` and a sleeper, registered in the
+    /// order `sender_first` says, coupled or not; returns the tick the
+    /// sleeper woke on and how the first round went.
+    fn signal_a_sleeper(at: u64, sender_first: bool, coupled: bool) -> (u64, QuantumReport) {
+        let (mut sched, cpus) = two_processors();
+        let pins = [Arc::new(Pin::default()), Arc::new(Pin::default())];
+        let cursors = [Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None))];
+        let woke_at = Arc::new(AtomicU64::new(u64::MAX));
+        let sender = usize::from(!sender_first);
+        for n in 0..2 {
+            let id = sched.add_runnable(
+                cpus[n],
+                Box::new(Coupler {
+                    cursor: Arc::clone(&cursors[n]),
+                    peer: Arc::clone(&cursors[1 - n]),
+                    input: Arc::clone(&pins[n]),
+                    output: Arc::clone(&pins[1 - n]),
+                    signal_at: (n == sender).then_some(at),
+                    asleep: n != sender,
+                    ticks: 0,
+                    woke_at: Arc::clone(&woke_at),
+                }),
+            );
+            let cursor = sched.runnable_cursor(id).unwrap();
+            cursor.stop_at_new_events();
+            if coupled {
+                let pin = Arc::clone(&pins[n]);
+                cursor.couple(
+                    100,
+                    Arc::new(move || {
+                        if pin.held.swap(false, AtomicOrdering::Relaxed) {
+                            pin.seen.store(true, AtomicOrdering::Relaxed);
+                        }
+                    }),
+                );
+            }
+            *cursors[n].lock() = Some(cursor);
+        }
+        let first = sched.run_quantum().unwrap();
+        drive(&mut sched, GlobalTime::from_nanos(3_000_000));
+        (woke_at.load(AtomicOrdering::Relaxed), first)
+    }
+
+    /// Two processors on one crystal take a round in turns, so what one
+    /// does to the other's input lands at an end of the round: its start
+    /// when the sender ran first, its end when the sleeper did. Coupled,
+    /// the sleeper runs last, the input is held back until it has slept up
+    /// to the signal, and the round ends there — so it wakes on the
+    /// signal's own tick, whichever was registered first.
+    #[test]
+    fn a_coupled_sleeper_wakes_on_the_tick_it_was_signalled() {
+        for at in [2, 700, 1_500] {
+            for sender_first in [true, false] {
+                let (woke, first) = signal_a_sleeper(at, sender_first, true);
+                // On the tick, or the one before: the round ends at the
+                // instant the sender stopped on, and an instant converted
+                // back to the sleeper's ticks rounds down.
+                assert!(
+                    (at - 1..=at).contains(&woke),
+                    "signalled at {at}, sender first: {sender_first}: woke at {woke}"
+                );
+                assert_eq!(first.consumed.iter().map(|c| c.1).max(), Some(at));
+            }
+            // Uncoupled, for what the numbers above are instead of: the
+            // tick the round began on, or the one it ended on.
+            let (early, _) = signal_a_sleeper(at, true, false);
+            assert_eq!(early, 0, "signalled at {at}");
+            let (late, first) = signal_a_sleeper(at, false, false);
+            assert!(late > 1_700, "signalled at {at}: {late}");
+            assert_eq!(first.ended, Ended::ALLOWANCE);
+        }
+    }
+
+    /// Two coupled processors that are both awake are never further apart
+    /// than the slice they asked for, and a machine with no sleeper and no
+    /// signal still gets every tick its clock owes.
+    #[test]
+    fn two_coupled_processors_awake_run_a_slice_at_a_time() {
+        let (mut sched, cpus) = two_processors();
+        let pins = [Arc::new(Pin::default()), Arc::new(Pin::default())];
+        let cursors = [Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None))];
+        for n in 0..2 {
+            let id = sched.add_runnable(
+                cpus[n],
+                Box::new(Coupler {
+                    cursor: Arc::clone(&cursors[n]),
+                    peer: Arc::clone(&cursors[1 - n]),
+                    input: Arc::clone(&pins[n]),
+                    output: Arc::clone(&pins[1 - n]),
+                    signal_at: None,
+                    asleep: false,
+                    ticks: 0,
+                    woke_at: Arc::new(AtomicU64::new(u64::MAX)),
+                }),
+            );
+            let cursor = sched.runnable_cursor(id).unwrap();
+            cursor.stop_at_new_events();
+            cursor.couple(100, Arc::new(|| {}));
+            *cursors[n].lock() = Some(cursor);
+        }
+        let mut rounds = 0;
+        while sched.now() < GlobalTime::from_nanos(1_000_000) {
+            let report = sched
+                .run_quantum_until(GlobalTime::from_nanos(1_000_000))
+                .unwrap();
+            for (_, ticks) in &report.consumed {
+                assert!(*ticks <= 100, "{report:?}");
+            }
+            rounds += 1;
+        }
+        // 1 789 ticks in the millisecond, a hundred a round.
+        assert_eq!(rounds, 18);
+        for n in 0..2 {
+            let domain = sched.runnable_domain(RunnableId(n)).unwrap();
+            assert_eq!(sched.forest().ticks(domain).unwrap(), 1_789);
+        }
     }
 }
