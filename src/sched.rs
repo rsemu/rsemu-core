@@ -1168,6 +1168,10 @@ struct CursorInner {
     /// contended. It is a lock rather than something cleverer because it is
     /// taken once per *read of a timer*, not once per instruction.
     view: Mutex<Option<Arc<ReadView>>>,
+    /// How many times `view` has been replaced: what lets a [`LazyLink`]
+    /// that copied a line out of one view know, without the lock, that the
+    /// view is still the one installed ([`LazyLink::accessor_tick`]).
+    views: AtomicU64,
     /// The requester id this runnable's accesses carry
     /// ([`MemAttrs::requester`](crate::core::space::MemAttrs)), or zero for
     /// none, which is what lets a device answering an access find the view of
@@ -1238,6 +1242,7 @@ impl TickCursor {
                 every: Mutex::new(None),
                 exit,
                 view: Mutex::new(None),
+                views: AtomicU64::new(0),
                 requester: AtomicU32::new(0),
                 anchor: AtomicU64::new(0),
                 counter,
@@ -1652,6 +1657,25 @@ impl TickCursor {
     /// Install or drop the read view for one `run` call.
     fn set_view(&self, view: Option<Arc<ReadView>>) {
         *self.inner.view.lock() = view;
+        // Written only while the runnable is not executing, as the view is.
+        let views = self.inner.views.load(AtomicOrdering::Relaxed);
+        self.inner
+            .views
+            .store(views.wrapping_add(1), AtomicOrdering::Relaxed);
+    }
+
+    /// `lazy`'s line in the read view installed now, with what
+    /// [`TickCursor::tick_in`] measures it from and the count that says
+    /// which view it came out of.
+    fn line_in(&self, lazy: LazyId) -> Option<ReaderLine> {
+        let view = self.inner.view.lock().clone()?;
+        let line = view.lines.get(lazy.index()).copied().flatten()?;
+        Some(ReaderLine {
+            cursor: self.clone(),
+            views: self.inner.views.load(AtomicOrdering::Relaxed),
+            base_cursor: view.base_cursor,
+            line,
+        })
     }
 
     /// Where the forest stood in this runnable's own domain when the current
@@ -2707,6 +2731,10 @@ struct LazyGate {
     /// position, armed or dropped a live view, or taken the device out since
     /// it was copied.
     aimed: AtomicBool,
+    /// That copy has a live view in it: the device is caught up along the
+    /// cursor of the runnable that is executing. Meaningless while `aimed`
+    /// is clear, and written with it.
+    live: AtomicBool,
 }
 
 /// The shortest stretch, in the executing runnable's ticks, a device is worth
@@ -3207,6 +3235,36 @@ pub struct LazyLink {
 struct Aim {
     present: u64,
     live: Option<Live>,
+    /// Where the runnable that last asked stands in the device's domain
+    /// ([`LazyLink::accessor_tick`]), while its read view is the one this
+    /// was copied out of. Only ever set with `live` empty.
+    reader: Option<ReaderLine>,
+}
+
+/// One runnable's line through a device's domain, copied out of its read
+/// view so that the device's link can follow it without the view's lock.
+#[derive(Debug, Clone)]
+struct ReaderLine {
+    cursor: TickCursor,
+    /// `cursor`'s count of views when the line was copied.
+    views: u64,
+    base_cursor: u64,
+    line: ReadLine,
+}
+
+impl ReaderLine {
+    /// Where an access carrying `requester` stands now, if this line is that
+    /// runnable's and its view has not been replaced since.
+    #[inline]
+    fn at(&self, requester: u32) -> Option<u64> {
+        if self.cursor.requester() != requester
+            || self.cursor.inner.views.load(AtomicOrdering::Relaxed) != self.views
+        {
+            return None;
+        }
+        let elapsed = self.cursor.get().saturating_sub(self.base_cursor);
+        Some(self.line.at(elapsed))
+    }
 }
 
 impl Aim {
@@ -3370,10 +3428,14 @@ impl LazyLink {
             state.device.as_ref()?;
             // Under the slot's lock, so that whatever changes the numbers
             // next clears it after this has set it.
+            self.gate
+                .live
+                .store(state.live.is_some(), AtomicOrdering::Relaxed);
             self.gate.aimed.store(true, AtomicOrdering::Relaxed);
             Aim {
                 present: state.present,
                 live: state.live.clone(),
+                reader: None,
             }
         };
         let answer = (aim.target(), aim.rests());
@@ -3430,6 +3492,100 @@ impl LazyLink {
             }
         }
         self.sync_slow();
+    }
+
+    /// Where the guest access carrying `requester` happens in this device's
+    /// domain, when that is somewhere catch-up did not put the device —
+    /// [`LazyHandle::writer_tick`], for a device that asks on **every**
+    /// access and so cannot pay three locks for the answer.
+    ///
+    /// `None` is the answer on every round of a board whose processor has
+    /// its crystal to itself: the device is live-armed with the accessor's
+    /// own cursor and catch-up has already put it at the access. The link
+    /// knows that from its copy of the slot's numbers ([`LazyLink::target`]),
+    /// so there it costs two loads.
+    ///
+    /// `Some` is the answer on a crystal the accessor shares with another
+    /// runnable, for a device that asked for read views
+    /// ([`LazyHandle::read_at_readers`]): the accessor's own position, never
+    /// below where the scheduler last published the device. The first such
+    /// access of a `run` call finds the accessor's line the way the handle
+    /// does — the slot's lock, the cursor's — and keeps a copy beside the
+    /// slot's numbers; the accesses after it follow the copy under the
+    /// link's own lock, which is the one [`LazyLink::sync_with`] takes. The
+    /// copy is dropped with the slot's numbers, when a position is published
+    /// or a live view armed, and is not used once the runnable's read view
+    /// has been replaced.
+    ///
+    /// One case differs from the handle's method: a device that is out of its
+    /// slot, because its own catch-up is running further up the stack, is
+    /// answered `None`. Its position is in flight, and the access is answered
+    /// from where the device stands — what [`LazyLink::sync`] does with the
+    /// same refusal.
+    ///
+    /// `requester` is the raw value of
+    /// [`MemAttrs::requester`](crate::core::space::MemAttrs). Call it with no
+    /// lock of the device's held.
+    #[inline]
+    #[must_use]
+    pub fn accessor_tick(&self, requester: u32) -> Option<u64> {
+        if self.gate.aimed.load(AtomicOrdering::Relaxed) {
+            if self.gate.live.load(AtomicOrdering::Relaxed) {
+                return None;
+            }
+            let aim = self.aim.lock();
+            if let Some(aim) = aim.as_ref()
+                && let Some(seen) = aim.reader.as_ref().and_then(|r| r.at(requester))
+            {
+                return Some(seen.max(aim.present));
+            }
+        }
+        self.accessor_slow(requester)
+    }
+
+    /// [`LazyLink::accessor_tick`] when the link holds no line to follow.
+    #[cold]
+    #[inline(never)]
+    fn accessor_slow(&self, requester: u32) -> Option<u64> {
+        if !self.gate.aimed.load(AtomicOrdering::Relaxed) {
+            // Refused where two runnables execute at once and for a device
+            // out of its slot; the questions below are then asked of the
+            // slot itself, every time.
+            let _ = self.take_aim();
+            if self.gate.aimed.load(AtomicOrdering::Relaxed)
+                && self.gate.live.load(AtomicOrdering::Relaxed)
+            {
+                return None;
+            }
+        }
+        let handle = self.handle()?;
+        let cursor = handle.slot.readers.cursor_of(requester)?;
+        let present = {
+            let state = handle.slot.state.lock();
+            state.device.as_ref()?;
+            if state
+                .live
+                .as_ref()
+                .is_some_and(|live| live.cursor.is_same(&cursor))
+            {
+                return None;
+            }
+            state.present
+        };
+        let reader = cursor.line_in(handle.id)?;
+        let seen = reader.at(requester)?;
+        // Kept only beside numbers known to be the slot's: `aimed` says the
+        // copy is, and is cleared by whatever changes them next.
+        if self.gate.aimed.load(AtomicOrdering::Relaxed) {
+            let old = self
+                .aim
+                .lock()
+                .as_mut()
+                .and_then(|aim| aim.reader.replace(reader));
+            // Dropped outside the lock: it holds a cursor.
+            drop(old);
+        }
+        Some(seen.max(present))
     }
 
     /// [`LazyHandle::sync`] with [`AccessKind::Guest`], whole: the catch-up,
@@ -8388,6 +8544,131 @@ mod tests {
         }
         assert_eq!(alarm.0.deadline(), Some(1_900_000 / 100 + ALARM_INTERVAL));
         assert_eq!(alarm.0.fired_at(), alarm.0.deadline());
+    }
+
+    /// What the link said about one access, and what the handle said.
+    type Placed = (Option<u64>, Option<u64>);
+
+    /// A processor that asks, on every step, where its access to the alarm
+    /// happens — of the device's link and of its handle — and keeps both
+    /// answers.
+    #[derive(Debug)]
+    struct Placer {
+        cursor: Arc<Mutex<Option<TickCursor>>>,
+        handle: LazyHandle,
+        link: Arc<LazyLink>,
+        alarm: Alarm,
+        requester: u32,
+        executed: u64,
+        charged: u64,
+        answers: Arc<Mutex<Vec<Placed>>>,
+    }
+
+    impl Runnable for Placer {
+        fn run(&mut self, budget: Budget) -> Consumed {
+            let cursor = self.cursor.lock().clone().expect("wired");
+            let goal = self.charged + budget.ticks;
+            while self.executed < goal {
+                self.executed += 1000;
+                cursor.set(self.executed);
+                // What a device's access path does, in its order.
+                let asked = self.link.accessor_tick(self.requester);
+                self.link
+                    .sync(self.alarm.0.tick.load(AtomicOrdering::Relaxed));
+                self.link.settle(None);
+                let told = self.handle.writer_tick(self.requester);
+                self.answers.lock().push((asked, told));
+            }
+            self.charged = goal;
+            Consumed::new(budget.ticks)
+        }
+    }
+
+    /// [`LazyLink::accessor_tick`] is [`LazyHandle::writer_tick`]: the
+    /// accessor's own position on a crystal two processors share, on every
+    /// access of every round whether the link followed its copy of the line
+    /// or went to the slot for it, and `None` for a processor with a live
+    /// view. A stranger, and an access between rounds, are told nothing.
+    #[test]
+    fn a_link_places_an_access_where_the_handle_would() {
+        for (mode, harts) in [
+            (ThreadingMode::Deterministic, 2),
+            (ThreadingMode::Parallel, 2),
+            (ThreadingMode::Deterministic, 1),
+        ] {
+            let mut forest = ClockForest::new();
+            let core = forest
+                .add_oscillator("core", Rational::integer(1_000_000_000))
+                .unwrap();
+            let can = forest
+                .add_oscillator("rtc", Rational::integer(10_000_000))
+                .unwrap();
+            let domains: Vec<DomainId> = (0..harts)
+                .map(|n| {
+                    forest
+                        .add_domain(&alloc::format!("cpu{n}"), core, 1, 1)
+                        .unwrap()
+                })
+                .collect();
+            let dev_domain = forest.add_domain("alarm", can, 1, 1).unwrap();
+            let mut sched = Scheduler::new(
+                forest,
+                SchedulerConfig {
+                    mode,
+                    workers: 2,
+                    ..SchedulerConfig::default()
+                },
+            );
+            let alarm = Alarm::default();
+            let dev = sched.add_lazy_device(dev_domain, Box::new(alarm.clone()));
+            let handle = sched.lazy_handle(dev).unwrap();
+            handle.read_at_readers();
+            let link = Arc::new(LazyLink::new());
+            link.attach(handle.clone());
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            for (n, domain) in domains.iter().enumerate() {
+                let cursor = Arc::new(Mutex::new(None));
+                let id = if n == 0 {
+                    sched.add_runnable(
+                        *domain,
+                        Box::new(Placer {
+                            cursor: Arc::clone(&cursor),
+                            handle: handle.clone(),
+                            link: Arc::clone(&link),
+                            alarm: alarm.clone(),
+                            requester: 1,
+                            executed: 0,
+                            charged: 0,
+                            answers: Arc::clone(&answers),
+                        }),
+                    )
+                } else {
+                    sched.add_runnable(*domain, Box::new(Cpu::default()))
+                };
+                sched.bind_requester(id, n as u32 + 1).unwrap();
+                *cursor.lock() = Some(sched.runnable_cursor(id).unwrap());
+            }
+            for _ in 0..4 {
+                sched.run_quantum().unwrap();
+                sched.sync_lazy_devices().unwrap();
+                // Between rounds nobody stands anywhere.
+                assert_eq!(link.accessor_tick(1), None, "{mode:?}, {harts}");
+                assert_eq!(link.accessor_tick(0), None);
+                assert_eq!(link.accessor_tick(99), None);
+            }
+            let answers = answers.lock();
+            assert_eq!(answers.len(), 4_000, "a thousand steps a round");
+            for (step, (asked, told)) in answers.iter().enumerate() {
+                assert_eq!(asked, told, "{mode:?}, {harts} processors, step {step}");
+                if harts == 1 {
+                    assert_eq!(*asked, None, "a live view has nothing to carry");
+                } else {
+                    // A thousand of its ticks a step, a hundred to one of
+                    // the device's.
+                    assert_eq!(*asked, Some((step as u64 + 1) * 10), "{mode:?}");
+                }
+            }
+        }
     }
 
     /// A reader that runs past its budget sees the counter held at the round's
