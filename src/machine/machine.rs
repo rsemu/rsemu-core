@@ -1076,6 +1076,11 @@ impl Machine {
         let wires = reader.load(WIRE_PATH, WIRE_CLASS, MACHINE_STATE_VERSION, migrations)?;
         load_wires(&self.nets, &mut wires.reader())?;
         self.deferred.drain();
+        // Every input any device has is the saved machine's from here on.
+        for entry in &self.devices {
+            entry.device.after_load();
+            self.deferred.drain();
+        }
         self.sweep();
         // A load moves virtual time, so the input seam has to move with it or
         // the next round delivers against an instant the machine has left. This

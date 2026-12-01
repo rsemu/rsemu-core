@@ -663,9 +663,33 @@ pub trait Device: Send + Sync + fmt::Debug {
     }
 
     /// Restore what [`save`](Device::save) wrote.
+    ///
+    /// Called while the rest of the machine is still whatever it was: the
+    /// devices are restored one after another, then the clocks, the scheduler
+    /// and last the wires, whose levels are delivered again to every sink.
+    /// So anything that reaches this device from another one during a load —
+    /// a level on an input pin above all — may be the old machine's, the new
+    /// one's, or a mixture, until [`after_load`](Device::after_load).
     fn load(&self, _r: &mut ChunkReader<'_>) -> Result<()> {
         Ok(())
     }
+
+    /// The whole machine has been restored: every device's
+    /// [`load`](Device::load) has run, the clocks and the scheduler are back,
+    /// and every wire carries the saved level and has delivered it.
+    ///
+    /// For a device that **acts on a change** of something another device
+    /// gives it and cannot restore that input itself, because it is derived
+    /// from the wires: a pin bank that latches edges must not make edges of
+    /// the levels that pass over its pins while its neighbours are being
+    /// restored one by one, and has no other way to know when they have
+    /// stopped. Such a device suspends the acting in `load` and resumes it
+    /// here, from inputs that are now the saved machine's. Most devices have
+    /// nothing to do, which is the default.
+    ///
+    /// `Machine::load_with` calls it on every device, in instance order. A
+    /// caller that loads devices by hand calls it when it has finished.
+    fn after_load(&self) {}
 
     // ---------------------------------------------------------------------
     // How this device connects to the rest of the machine.
