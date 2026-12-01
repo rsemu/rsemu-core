@@ -2808,6 +2808,10 @@ struct LazySlot {
     /// The machine's touch mark: this slot sets its own bit when a guest
     /// access reaches the device. See [`TickCursor::settle`].
     touched: Arc<AtomicU64>,
+    /// Whether this scheduler's rounds build stop views at all
+    /// ([`LazyHandle::ends_runs`]): the mode it was made in, which never
+    /// changes.
+    ends_runs: bool,
 }
 
 impl LazySlot {
@@ -3753,6 +3757,23 @@ impl LazyHandle {
         self.slot.touch();
     }
 
+    /// Whether an event this device takes on in the middle of a round can
+    /// end the `run` call of the runnable whose access caused it
+    /// ([`TickCursor::settle`]): true under [`ThreadingMode::Deterministic`],
+    /// whose rounds build the view that answers, and false in the dispatched
+    /// modes, where the event is delivered at the round's end however early
+    /// it fell.
+    ///
+    /// For a device that keeps derived state it must drop **before the next
+    /// instruction** — a mapping that has just stopped being true — and so
+    /// may only build that state where a stop is honoured. It says nothing
+    /// about the runnable: one that never asked
+    /// ([`TickCursor::stop_at_new_events`]) runs its budget out in any mode.
+    #[must_use]
+    pub fn ends_runs(&self) -> bool {
+        self.slot.ends_runs
+    }
+
     /// Advances the device to a specific tick of its own domain.
     ///
     /// What an event dispatcher calls when delivering a device its own
@@ -4682,6 +4703,7 @@ impl Scheduler {
             read_at_readers: AtomicBool::new(false),
             readers: Arc::clone(&self.readers),
             touched: Arc::clone(&self.touched),
+            ends_runs: self.config.mode == ThreadingMode::Deterministic,
         }));
         self.lazy_snapshot = None;
         self.tree_slots = None;
