@@ -1051,13 +1051,20 @@ impl Machine {
             let mut r = chunk.reader();
             entry.device.load(&mut r)?;
         }
-        // Before the clocks, and that order is load-bearing. The clock chunk
-        // stores unit positions and tick counters, not the domains' *ratings* —
-        // a rating comes from whichever device drives it. A controller that has
-        // just loaded a configured `PLLCFGR` has asked for the tree the
+        // Before the clocks, and that order is load-bearing. A rating is
+        // asked for by whichever device drives the domain: a controller that
+        // has just loaded a configured `PLLCFGR` has asked for the tree the
         // snapshot was taken with, and the unit position about to be restored
         // is counted in that tree's units. Restoring the position first and
         // re-rating afterwards would rescale it a second time.
+        //
+        // From the board as built, not from whatever this machine's forest
+        // had been doing: a device asks only for what its registers imply,
+        // and a rating nobody asks for must not be left over from the run
+        // being replaced. The clock chunk then has the last word on every
+        // rating, where it has one (`save_clocks`): what the devices ask for
+        // here is all that a snapshot older than that section brings.
+        self.sched.forest_mut().restore_ratings(&[])?;
         self.sched.apply_clock_requests()?;
         let clocks = reader.load(CLOCK_PATH, CLOCK_CLASS, MACHINE_STATE_VERSION, migrations)?;
         load_clocks(self.sched.forest_mut(), &mut clocks.reader())?;
@@ -1336,30 +1343,44 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// the writer and the reader agree without either of them having to have kept a
 /// list of handles.
 ///
-/// # Two things this chunk does not carry, and what they cost
+/// # What follows the counters, and only when there is something to say
 ///
-/// A domain's **sub-tick phase** is not written here. For a domain nothing has
-/// ever re-rated it does not need to be — it is `unit_position %
-/// units_per_tick`, so the oscillator positions above determine it, and
-/// [`ClockForest::restore_ticks`] reconstructs it rather than zeroing it.
-/// `set_rating`, `reparent` and `set_gated` are the three things that make a
-/// domain's phase independent of its tree's position, and **the clock-control
-/// seam is the first caller of one of them**
-/// ([`ClockControl`](crate::core::clock::ClockControl)): a board whose
-/// `st.rcc` drives its domains restores with those domains' phase set to zero
-/// rather than to what they had, which is up to one tick of each.
+/// Five optional sections, in this order, each written only when the machine
+/// has what it describes — and every earlier one written (empty, or with the
+/// values that mean "nothing") whenever a later one is, so a reader knows
+/// which section it is looking at: the **leads**, the **conversion anchors**,
+/// the **unit multipliers**, the **tick phases** and the **ratings**. A board
+/// whose clocks nothing re-rates and with one runnable a crystal writes none
+/// of them, so its bytes and its state hash are what they were before any of
+/// the five existed, and a snapshot that ends early reads as one of those.
 ///
-/// A domain's **rating** is not written here either. It comes from whoever
-/// drives it, so restoring is a two-step: the device chunks load first, the
-/// controller among them asks for the tree its registers describe, and
-/// [`Machine::load_with`] applies that **before** the positions below are
-/// restored — see the comment there. A domain that is re-rated by something
-/// that is *not* a device would not be restored at all.
+/// The last three are what a clock tree a guest re-rates needs
+/// ([`ClockControl`](crate::core::clock::ClockControl)), and were for a while
+/// the three things this chunk did not carry:
 ///
-/// Both are the same fix: write the phase and the `mul`/`div` into this chunk,
-/// bump [`MACHINE_STATE_VERSION`] and write the migration. It is deliberately
-/// not done here because it re-blesses every golden state hash in the tree, and
-/// that is a change worth making on its own.
+/// * A domain's **rating** is asked for by a device and kept by the forest,
+///   and a device does not always go on asking: an `rp.clocks` generator
+///   that is switched off requests nothing and its domain keeps the rate it
+///   last had, which a watchdog reboot then leaves in no register anywhere.
+///   Written for each domain whose rating is not the machine description's
+///   ([`ClockForest::rerating`]); a domain not listed has the declared one.
+///   [`Machine::load_with`] still lets the loaded devices ask first, which is
+///   all a snapshot from before this section has, and then this decides.
+/// * A tree's **unit multiplier** is the least common multiple of every ratio
+///   its domains have *ever* had, not of the ones they have, so it is history
+///   ([`ClockForest::unit_multiplier`]). Every position in this chunk is a
+///   count of the unit it defines. Without it a board restored after a
+///   watchdog reboot — clk_sys back on the ring oscillator, the unit still
+///   the one 150 MHz needed — read the saved positions in a unit 25 times
+///   coarser and ran its crystal at a different speed against the timeline
+///   from the first round on, with a state hash identical to the saved one.
+///   Written when it is not the multiplier those ratings alone would give
+///   ([`ClockForest::canonical_unit_multiplier`]), which is also what its
+///   absence restores.
+/// * A re-rated domain's **phase** is where the tree stood when the change
+///   was applied, not its position modulo its tick, so
+///   [`ClockForest::restore_ticks`] cannot reconstruct it
+///   ([`ClockForest::phase`]). Written for the domains where the two differ.
 fn save_clocks(forest: &ClockForest, sink: &mut impl Sink) -> Result<()> {
     let oscillators: Vec<_> = forest.oscillators().collect();
     sink.write_seq_len(oscillators.len() as u64)?;
@@ -1403,6 +1424,43 @@ fn save_clocks(forest: &ClockForest, sink: &mut impl Sink) -> Result<()> {
         .map(|osc| forest.conversion_anchor(osc))
         .collect::<core::result::Result<_, _>>()?;
     let anchored = anchors.iter().any(|&a| a != (0, 0));
+    // Unit multipliers, only when a tree's is not the one its present ratings
+    // alone would give it (`ClockForest::unit_multiplier`): the unit every
+    // position above is counted in, which a tree that has been re-rated and
+    // re-rated back keeps finer than a freshly built one has it.
+    let mut multipliers: Vec<u64> = Vec::new();
+    let mut historic = false;
+    for osc in forest.oscillators() {
+        let mul = forest.unit_multiplier(osc)?;
+        historic |= mul != forest.canonical_unit_multiplier(osc)?;
+        multipliers.push(mul);
+    }
+    // Tick phases, only for a domain whose phase is not its position modulo
+    // its tick (`ClockForest::phase`): one a guest has re-rated.
+    let phases: Vec<(u64, u64)> = domains
+        .iter()
+        .enumerate()
+        .filter_map(|(index, id)| match forest.phase(*id) {
+            Ok(None) => None,
+            Ok(Some(phase)) => Some(Ok((index as u64, phase))),
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<core::result::Result<_, _>>()?;
+    let phased = !phases.is_empty();
+    // Ratings, only for a domain something has re-rated
+    // (`ClockForest::rerating`).
+    let ratings: Vec<(u64, u64, u64)> = domains
+        .iter()
+        .enumerate()
+        .filter_map(|(index, id)| match forest.rerating(*id) {
+            Ok(None) => None,
+            Ok(Some((mul, div))) => Some(Ok((index as u64, mul, div))),
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<core::result::Result<_, _>>()?;
+    let rerated = !ratings.is_empty();
+    let (historic, phased) = (historic || phased || rerated, phased || rerated);
+    let anchored = anchored || historic;
     if !leads.is_empty() || anchored {
         sink.write_seq_len(leads.len() as u64)?;
         for (index, lead) in leads {
@@ -1417,24 +1475,57 @@ fn save_clocks(forest: &ClockForest, sink: &mut impl Sink) -> Result<()> {
             sink.write_u128(time)?;
         }
     }
+    if historic {
+        sink.write_seq_len(multipliers.len() as u64)?;
+        for mul in multipliers {
+            sink.write_u64(mul)?;
+        }
+    }
+    if phased {
+        sink.write_seq_len(phases.len() as u64)?;
+        for (index, phase) in phases {
+            sink.write_u64(index)?;
+            sink.write_u64(phase)?;
+        }
+    }
+    if rerated {
+        sink.write_seq_len(ratings.len() as u64)?;
+        for (index, mul, div) in ratings {
+            sink.write_u64(index)?;
+            sink.write_u64(mul)?;
+            sink.write_u64(div)?;
+        }
+    }
     Ok(())
 }
 
 /// Restore what [`save_clocks`] wrote.
 fn load_clocks<'a>(forest: &mut ClockForest, src: &mut impl Source<'a>) -> Result<()> {
     let domains: Vec<_> = forest.domains().collect();
-    let count = src.read_seq_len(8)? as usize;
     let oscillators: Vec<_> = forest.oscillators().collect();
+    let domain_named = |index: u64| {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| domains.get(i).copied())
+            .ok_or_else(|| {
+                Error::State(format!(
+                    "snapshot names clock domain {index}, which this machine has not got"
+                ))
+            })
+    };
+    // The whole chunk is read before any of it is applied, because the order
+    // it is applied in is not the order it is written in: the unit a position
+    // is counted in comes last in the chunk and has to be set first.
+    let count = src.read_seq_len(8)? as usize;
     if count != oscillators.len() {
         return Err(Error::State(format!(
             "snapshot has {count} oscillators, this machine has {}",
             oscillators.len()
         )));
     }
-    // Unit positions first: §4.2's tick counters are anchored to them, so
-    // restoring in the other order rebases every counter onto the old front.
-    for osc in oscillators {
-        forest.restore_unit_position(osc, src.read_u64()?)?;
+    let mut positions = Vec::with_capacity(count);
+    for _ in 0..count {
+        positions.push(src.read_u64()?);
     }
     let count = src.read_seq_len(8)? as usize;
     if count != domains.len() {
@@ -1443,30 +1534,21 @@ fn load_clocks<'a>(forest: &mut ClockForest, src: &mut impl Source<'a>) -> Resul
             domains.len()
         )));
     }
-    for id in &domains {
-        forest.restore_ticks(*id, src.read_u64()?)?;
+    let mut ticks = Vec::with_capacity(count);
+    for _ in 0..count {
+        ticks.push(src.read_u64()?);
     }
-    // The optional lead section `save_clocks` writes only when a domain had
-    // one.
+    // The optional sections `save_clocks` describes: each present only when
+    // the saved machine had what it holds, and every one before it then.
+    let mut leads = Vec::new();
     if src.remaining() > 0 {
-        let count = src.read_seq_len(16)?;
-        for _ in 0..count {
-            let index = src.read_u64()?;
-            let id = usize::try_from(index)
-                .ok()
-                .and_then(|i| domains.get(i))
-                .ok_or_else(|| {
-                    Error::State(format!(
-                        "snapshot names clock domain {index}, which this machine has not got"
-                    ))
-                })?;
-            forest.restore_lead(*id, src.read_u64()?)?;
+        for _ in 0..src.read_seq_len(16)? {
+            let id = domain_named(src.read_u64()?)?;
+            leads.push((id, src.read_u64()?));
         }
     }
-    // The optional anchor section, after the lead section when a tree had
-    // one (see `save_clocks`).
+    let mut anchors = Vec::new();
     if src.remaining() > 0 {
-        let oscillators: Vec<_> = forest.oscillators().collect();
         let count = src.read_seq_len(24)? as usize;
         if count != oscillators.len() {
             return Err(Error::State(format!(
@@ -1474,10 +1556,83 @@ fn load_clocks<'a>(forest: &mut ClockForest, src: &mut impl Source<'a>) -> Resul
                 oscillators.len()
             )));
         }
-        for osc in oscillators {
+        for _ in 0..count {
             let units = src.read_u64()?;
-            forest.restore_conversion_anchor(osc, units, src.read_u128()?)?;
+            anchors.push((units, src.read_u128()?));
         }
+    }
+    let mut multipliers = Vec::new();
+    if src.remaining() > 0 {
+        let count = src.read_seq_len(8)? as usize;
+        if count != oscillators.len() {
+            return Err(Error::State(format!(
+                "snapshot has unit multipliers for {count} oscillators, this machine has {}",
+                oscillators.len()
+            )));
+        }
+        for _ in 0..count {
+            multipliers.push(src.read_u64()?);
+        }
+    }
+    let mut phases = Vec::new();
+    if src.remaining() > 0 {
+        for _ in 0..src.read_seq_len(16)? {
+            let id = domain_named(src.read_u64()?)?;
+            phases.push((id, src.read_u64()?));
+        }
+    }
+    let mut ratings = None;
+    if src.remaining() > 0 {
+        let mut list = Vec::new();
+        for _ in 0..src.read_seq_len(24)? {
+            let domain = domain_named(src.read_u64()?)?;
+            let mul = src.read_u64()?;
+            list.push(crate::core::clock::RateRequest {
+                domain,
+                mul,
+                div: src.read_u64()?,
+            });
+        }
+        ratings = Some(list);
+    }
+
+    // The ratings before the unit, which is a multiple of their numerators.
+    // A snapshot without the section is of a forest whose every rating was
+    // the declared one — or is from a build that did not write it, and the
+    // devices loaded before this have asked for what they could.
+    if let Some(ratings) = ratings {
+        forest.restore_ratings(&ratings)?;
+    }
+    // Then the unit: every number below is a count of it. A snapshot that
+    // does not say is of a tree on the multiplier its ratings alone give —
+    // which is not necessarily the one this forest is on, if this machine has
+    // run and the saved one had not.
+    for (n, osc) in oscillators.iter().enumerate() {
+        let mul = match multipliers.get(n) {
+            Some(mul) => *mul,
+            None => forest.canonical_unit_multiplier(*osc)?,
+        };
+        forest.restore_unit_multiplier(*osc, mul)?;
+    }
+    // Unit positions before the counters: §4.2's tick counters are anchored
+    // to them, so restoring in the other order rebases every counter onto the
+    // old front.
+    for (osc, units) in oscillators.iter().zip(positions) {
+        forest.restore_unit_position(*osc, units)?;
+    }
+    for (id, ticks) in domains.iter().zip(ticks) {
+        forest.restore_ticks(*id, ticks)?;
+    }
+    for (id, lead) in leads {
+        forest.restore_lead(id, lead)?;
+    }
+    // After the leads: a phase is measured back from where the domain
+    // stands, lead included.
+    for (id, phase) in phases {
+        forest.restore_phase(id, phase)?;
+    }
+    for (osc, (units, time)) in oscillators.iter().zip(anchors) {
+        forest.restore_conversion_anchor(*osc, units, time)?;
     }
     Ok(())
 }

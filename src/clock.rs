@@ -548,6 +548,11 @@ pub struct ClockDomain {
     parent: Option<DomainId>,
     mul: u64,
     div: u64,
+    /// The rating the machine description gave this domain
+    /// ([`ClockForest::add_domain`], [`ClockForest::reparent`]), which is what
+    /// a snapshot that says nothing about it means
+    /// ([`ClockForest::restore_ratings`]). Never serialized.
+    declared: (u64, u64),
     children: Vec<DomainId>,
 
     // Derived; recomputed whenever the tree changes.
@@ -664,6 +669,12 @@ struct Oscillator {
     /// Monotonically non-decreasing, so the unit tick only ever gets finer and a
     /// rescale is always an exact integer multiplication.
     unit_mul: u64,
+    /// What `unit_mul` was when the tree's shape was last declared
+    /// ([`ClockForest::add_domain`], [`ClockForest::reparent`]): the part of
+    /// it that is the board's and not the run's. Derived from the machine
+    /// description, so it is in no snapshot; see
+    /// [`ClockForest::canonical_unit_multiplier`].
+    built_mul: u64,
     /// The unit rate, in Hz.
     unit_rate: Rational,
     /// The tree's position in unit ticks: exact, and the only intra-tree state.
@@ -832,6 +843,7 @@ impl ClockForest {
             parent: None,
             mul: 1,
             div: 1,
+            declared: (1, 1),
             children: Vec::new(),
             root: osc,
             ratio: Rational::ONE,
@@ -846,6 +858,7 @@ impl ClockForest {
             freq,
             root,
             unit_mul: 1,
+            built_mul: 1,
             unit_rate: freq,
             units: 0,
             base_units: 0,
@@ -892,6 +905,7 @@ impl ClockForest {
             parent: Some(parent),
             mul,
             div,
+            declared: (mul, div),
             children: Vec::new(),
             root: osc,
             ratio: Rational::ONE,
@@ -906,6 +920,7 @@ impl ClockForest {
             *self = backup;
             return Err(e);
         }
+        self.seal_shape(osc);
         Ok(id)
     }
 
@@ -1516,6 +1531,7 @@ impl ClockForest {
         self.domains[id.index()].parent = Some(new_parent);
         self.domains[id.index()].mul = mul;
         self.domains[id.index()].div = div;
+        self.domains[id.index()].declared = (mul, div);
         self.domains[new_parent.index()].children.push(id);
 
         if old_osc != new_osc {
@@ -1544,6 +1560,8 @@ impl ClockForest {
             *self = backup;
             return Err(e);
         }
+        self.seal_shape(new_osc);
+        self.seal_shape(old_osc);
         Ok(())
     }
 
@@ -1636,6 +1654,241 @@ impl ClockForest {
         Ok(())
     }
 
+    /// A domain's rating where it is not the one the machine description gave
+    /// it: `(mul, div)` of `parent × mul / div`, or `None` for a domain nothing
+    /// has re-rated (and for an oscillator root, which has no rating).
+    ///
+    /// For snapshots. A rating is asked for by a device
+    /// ([`ClockControl`]) but *kept* by the forest, and the two part company
+    /// whenever a device stops asking: a clock generator that has been
+    /// switched off asks for nothing and its domain goes on at the rate it
+    /// last had, which is then nowhere in that device's registers.
+    ///
+    /// # Errors
+    ///
+    /// [`ClockError::UnknownDomain`] if the handle is not from this forest.
+    pub fn rerating(&self, id: DomainId) -> ClockResult<Option<(u64, u64)>> {
+        self.check_domain(id)?;
+        let d = &self.domains[id.index()];
+        if d.parent.is_none() {
+            return Ok(None);
+        }
+        let same =
+            Rational::new(d.mul, d.div).ok() == Rational::new(d.declared.0, d.declared.1).ok();
+        Ok((!same).then_some((d.mul, d.div)))
+    }
+
+    /// Sets every domain's rating at once: the ones in `ratings` as given,
+    /// and **every other one back to what the machine description declared**.
+    /// For snapshot restore only, before anything else of the forest is
+    /// restored.
+    ///
+    /// Not [`ClockForest::set_ratings`]: nothing is materialized and no
+    /// position survives in any meaningful way, because every counter in the
+    /// forest is about to be overwritten. With an empty list this is "the
+    /// board as built", which is what a restore starts from so that the
+    /// result does not depend on what the machine being loaded into had been
+    /// doing.
+    ///
+    /// # Errors
+    ///
+    /// As [`ClockForest::set_ratings`]; the forest is unchanged on failure.
+    pub fn restore_ratings(&mut self, ratings: &[RateRequest]) -> ClockResult<()> {
+        for r in ratings {
+            self.check_domain(r.domain)?;
+            let d = &self.domains[r.domain.index()];
+            if d.parent.is_none() {
+                return Err(ClockError::NotApplicable(alloc::format!(
+                    "`{}` is an oscillator root; it has no rating to restore",
+                    d.name
+                )));
+            }
+            if r.mul == 0 || r.div == 0 {
+                return Err(ClockError::ZeroRate(d.name.clone()));
+            }
+        }
+        let backup = self.clone();
+        for d in &mut self.domains {
+            if d.parent.is_some() {
+                (d.mul, d.div) = d.declared;
+            }
+        }
+        for r in ratings {
+            let d = &mut self.domains[r.domain.index()];
+            (d.mul, d.div) = (r.mul, r.div);
+        }
+        for index in 0..self.oscillators.len() {
+            if !self.oscillators[index].active {
+                continue;
+            }
+            if let Err(e) = self.recompute_tree(OscillatorId(index as u32)) {
+                *self = backup;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The tree's unit multiplier `A`: its unit rate is the crystal's
+    /// frequency times this, the least common multiple of every ratio
+    /// numerator the tree **has ever had**.
+    ///
+    /// # It is history, so it is state
+    ///
+    /// `A` only grows ([`ClockForest::set_ratings`]), which is what keeps a
+    /// rescale an exact multiplication — and what makes it depend on the path
+    /// the tree took and not only on where it is. A board that ran its system
+    /// clock from a PLL and then went back to its ring oscillator (a watchdog
+    /// reboot does exactly that) counts in a finer unit than the same board
+    /// freshly built and given the same ratings. Every position in a snapshot
+    /// — [`ClockForest::unit_position`], a lead, a conversion anchor — is a
+    /// count of that unit, so a snapshot has to say which unit it is, or the
+    /// restored tree reads the same numbers as a different instant and runs
+    /// at a different speed against the timeline from then on.
+    ///
+    /// # Errors
+    ///
+    /// [`ClockError::UnknownOscillator`] if the handle is not from this forest.
+    pub fn unit_multiplier(&self, osc: OscillatorId) -> ClockResult<u64> {
+        Ok(self.osc(osc)?.unit_mul)
+    }
+
+    /// The unit multiplier a tree of this shape has when its current ratings
+    /// are all it has ever been given: the least common multiple of the
+    /// multiplier the machine description built it with and the numerators of
+    /// its domains' present ratios.
+    ///
+    /// This is what a snapshot that does not name a multiplier means
+    /// ([`ClockForest::restore_unit_multiplier`]): every tree nothing has
+    /// re-rated, and every tree whose re-ratings left no numerator behind
+    /// that its present ratings do not have.
+    ///
+    /// # Errors
+    ///
+    /// [`ClockError::UnknownOscillator`], or [`ClockError::LcmUnavailable`]
+    /// if the multiple does not fit — which a tree that exists cannot report,
+    /// its own multiplier being a multiple of this one.
+    pub fn canonical_unit_multiplier(&self, osc: OscillatorId) -> ClockResult<u64> {
+        let o = self.osc(osc)?;
+        if !o.active {
+            return Ok(o.unit_mul);
+        }
+        let mut a = o.built_mul;
+        for id in self.subtree(o.root) {
+            a = checked_lcm(a, self.domains[id.index()].ratio.num()).ok_or_else(|| {
+                ClockError::LcmUnavailable {
+                    domains: alloc::vec![o.name.clone()],
+                }
+            })?;
+        }
+        Ok(a)
+    }
+
+    /// Puts a tree on the unit a snapshot was counted in. For snapshot
+    /// restore only, **after** the tree's ratings are the saved ones and
+    /// **before** anything else of the tree is restored.
+    ///
+    /// No position is rescaled: every one of them is about to be overwritten
+    /// with a count of the unit this sets, by
+    /// [`ClockForest::restore_unit_position`] and what follows it. Unlike a
+    /// re-rating this may make the unit *coarser* — a machine that has run on
+    /// loading a snapshot of one that had not — which is sound for the same
+    /// reason.
+    ///
+    /// # Errors
+    ///
+    /// [`ClockError::UnknownOscillator`]; [`ClockError::LcmUnavailable`] for
+    /// a multiplier that is zero or that some domain's ratio does not divide,
+    /// which is a snapshot of a different clock tree. The forest is unchanged
+    /// on failure.
+    pub fn restore_unit_multiplier(&mut self, osc: OscillatorId, mul: u64) -> ClockResult<()> {
+        let o = self.osc(osc)?;
+        if !o.active || o.unit_mul == mul {
+            return Ok(());
+        }
+        let order = self.subtree(o.root);
+        let unavailable = |forest: &ClockForest| ClockError::LcmUnavailable {
+            domains: order
+                .iter()
+                .map(|d| forest.domains[d.index()].name.clone())
+                .collect(),
+        };
+        let mut ks: Vec<u64> = Vec::with_capacity(order.len());
+        for id in &order {
+            let r = self.domains[id.index()].ratio;
+            if mul == 0 || !mul.is_multiple_of(r.num()) {
+                return Err(unavailable(self));
+            }
+            ks.push(
+                (mul / r.num())
+                    .checked_mul(r.den())
+                    .ok_or_else(|| unavailable(self))?,
+            );
+        }
+        let unit_rate = o
+            .freq
+            .checked_mul(Rational::integer(mul))
+            .ok_or_else(|| unavailable(self))?;
+        for (id, k) in order.iter().zip(ks) {
+            self.domains[id.index()].units_per_tick = k;
+        }
+        let o = &mut self.oscillators[osc.index()];
+        o.unit_mul = mul;
+        o.unit_rate = unit_rate;
+        o.recompute_conversion();
+        Ok(())
+    }
+
+    /// How far into its current tick a domain stands, in its tree's unit
+    /// ticks, where that is **not** what its position alone implies.
+    ///
+    /// A domain nothing has re-rated counts its ticks from the tree's origin,
+    /// so its phase is its position modulo its tick and a snapshot need not
+    /// say it ([`ClockForest::restore_ticks`] reconstructs exactly that).
+    /// [`ClockForest::set_ratings`] starts a re-rated domain's first tick
+    /// where the tree stood when the change was applied, and from then on the
+    /// phase is its own. `None` for the first kind — and for a gated domain,
+    /// whose counter stands still and has no phase — so that a board whose
+    /// clocks are never touched writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ClockError::UnknownDomain`] if the handle is not from this forest.
+    pub fn phase(&self, id: DomainId) -> ClockResult<Option<u64>> {
+        self.check_domain(id)?;
+        let d = &self.domains[id.index()];
+        if d.gated {
+            return Ok(None);
+        }
+        let here = d.position(self.oscillators[d.root.index()].units);
+        let phase = (here - d.base_unit) % d.units_per_tick;
+        Ok((phase != here % d.units_per_tick).then_some(phase))
+    }
+
+    /// Puts a domain `phase` unit ticks into its current tick, keeping its
+    /// tick count. For snapshot restore only, after
+    /// [`ClockForest::restore_ticks`] and [`ClockForest::restore_lead`], which
+    /// between them leave the phase a never-re-rated domain has.
+    ///
+    /// # Errors
+    ///
+    /// [`ClockError::UnknownDomain`], or [`ClockError::Overflow`] for a phase
+    /// that is not inside one tick or reaches back before the tree's origin.
+    pub fn restore_phase(&mut self, id: DomainId, phase: u64) -> ClockResult<()> {
+        self.check_domain(id)?;
+        let units = self.oscillators[self.domains[id.index()].root.index()].units;
+        let d = &mut self.domains[id.index()];
+        let here = d.position(units);
+        if phase >= d.units_per_tick || phase > here {
+            return Err(ClockError::Overflow {
+                what: "tick phase",
+                domains: alloc::vec![d.name.clone()],
+            });
+        }
+        d.base_unit = here - phase;
+        Ok(())
+    }
+
     /// Puts back the anchor of a tree's conversion segment
     /// ([`ClockForest::conversion_anchor`]), recomputing the tree's timeline
     /// position and residual from it as the saved tree had them.
@@ -1698,12 +1951,10 @@ impl ClockForest {
     /// `units % units_per_tick`, which the tree's restored position recovers.
     /// [`ClockForest::set_rating`], [`ClockForest::reparent`] and
     /// [`ClockForest::set_gated`] are the other three writers, and
-    /// [`ClockControl`] is now a caller of the first: a domain a guest has
-    /// re-rated has a phase independent of its tree's position, and this
-    /// restores it as zero rather than as what it was. That is up to one tick
-    /// of that domain, once, and the fix is to write the phase into the
-    /// snapshot chunk — `machine::machine`'s `save_clocks` says what that
-    /// costs. There is a test that pins what this does today.
+    /// [`ClockControl`] is a caller of the first: a domain a guest has
+    /// re-rated has a phase independent of its tree's position, which this
+    /// cannot know. [`ClockForest::phase`] reports it for exactly those
+    /// domains and [`ClockForest::restore_phase`] puts it back, after this.
     ///
     /// The tick count itself is unchanged — `(units % units_per_tick) /
     /// units_per_tick` is zero — so a snapshot re-saved immediately after a
@@ -1751,6 +2002,12 @@ impl ClockForest {
     }
 
     // -- internals ----------------------------------------------------------
+
+    /// Records the tree's multiplier as the one its shape was declared with.
+    fn seal_shape(&mut self, osc: OscillatorId) {
+        let o = &mut self.oscillators[osc.index()];
+        o.built_mul = o.unit_mul;
+    }
 
     fn osc(&self, osc: OscillatorId) -> ClockResult<&Oscillator> {
         // A `match`, for the reason [`ClockForest::domain`] gives.
@@ -2656,7 +2913,8 @@ mod tests {
         );
         assert_eq!(g.global_time(osc2).unwrap(), f.global_time(osc).unwrap());
         // A domain that was not re-rated has its phase from the tree (the
-        // re-rated one's is `restore_ticks`'s to keep, and it does not yet).
+        // re-rated one's is `restore_phase`'s: see
+        // `a_restore_keeps_the_phase_of_a_re_rated_domain`).
         let next = f.ticks(ppu).unwrap() + 1_001;
         assert_eq!(
             g.global_time_of_tick(ppu2, next).unwrap(),
@@ -3004,5 +3262,232 @@ mod tests {
         assert_eq!(control.applied(), 0);
         control.note_applied();
         assert_eq!(control.applied(), 1);
+    }
+
+    /// What `machine::machine`'s `load_clocks` does with what its
+    /// `save_clocks` wrote, on a forest of the same shape as `f` that may
+    /// have any history of its own.
+    fn restore_as_a_machine_does(f: &ClockForest, g: &mut ClockForest) {
+        let ratings: Vec<RateRequest> = f
+            .domains()
+            .filter_map(|id| {
+                f.rerating(id).unwrap().map(|(mul, div)| RateRequest {
+                    domain: id,
+                    mul,
+                    div,
+                })
+            })
+            .collect();
+        g.restore_ratings(&ratings).unwrap();
+        for osc in f.oscillators() {
+            g.restore_unit_multiplier(osc, f.unit_multiplier(osc).unwrap())
+                .unwrap();
+            g.restore_unit_position(osc, f.unit_position(osc).unwrap())
+                .unwrap();
+        }
+        for id in f.domains() {
+            g.restore_ticks(id, f.ticks(id).unwrap()).unwrap();
+        }
+        for id in f.domains() {
+            let lead = f.lead(id).unwrap();
+            if lead != 0 {
+                g.restore_lead(id, lead).unwrap();
+            }
+            if let Some(phase) = f.phase(id).unwrap() {
+                g.restore_phase(id, phase).unwrap();
+            }
+        }
+        for osc in f.oscillators() {
+            let (units, time) = f.conversion_anchor(osc).unwrap();
+            g.restore_conversion_anchor(osc, units, time).unwrap();
+        }
+    }
+
+    /// Two forests that are in the same state go on in the same state.
+    fn assert_they_run_alike(f: &mut ClockForest, g: &mut ClockForest, drive: DomainId) {
+        let osc = f.root_of(drive).unwrap();
+        let ids: Vec<DomainId> = f.domains().collect();
+        let mut rng = Lcg(11);
+        for step in 0..2_000 {
+            let n = rng.next() % 97;
+            f.advance_domain(drive, n).unwrap();
+            g.advance_domain(drive, n).unwrap();
+            assert_eq!(
+                g.unit_position(osc).unwrap(),
+                f.unit_position(osc).unwrap(),
+                "step {step}"
+            );
+            assert_eq!(g.global_time(osc).unwrap(), f.global_time(osc).unwrap());
+            for id in &ids {
+                assert_eq!(g.ticks(*id).unwrap(), f.ticks(*id).unwrap(), "step {step}");
+                let next = f.ticks(*id).unwrap() + 3;
+                assert_eq!(
+                    g.global_time_of_tick(*id, next).unwrap(),
+                    f.global_time_of_tick(*id, next).unwrap(),
+                    "step {step}: when the next ticks fall"
+                );
+            }
+        }
+    }
+
+    /// A tree's unit is the least common multiple of every ratio it has
+    /// **had**, so one that was re-rated and put back counts in a finer unit
+    /// than one freshly built — and its unit position is a count of that
+    /// unit. The `rp2350a` after a watchdog reboot is this: clk_sys back on
+    /// the ring oscillator, the unit still the one 150 MHz needed. A restore
+    /// that took the position and not the unit read it as an instant 25
+    /// times later and ran on at a different rate against the timeline, from
+    /// a snapshot whose bytes and hash were the saved machine's.
+    #[test]
+    fn a_restore_keeps_the_unit_of_a_tree_re_rated_and_put_back() {
+        let (mut f, _m, cpu, ppu) = nes();
+        let osc = f.root_of(cpu).unwrap();
+        f.advance_domain(ppu, 1_001).unwrap();
+        f.set_rating(cpu, 25, 7).unwrap();
+        f.advance_domain(ppu, 1_003).unwrap();
+        f.set_rating(cpu, 1, 12).unwrap();
+        f.advance_domain(ppu, 1_007).unwrap();
+        assert_eq!(f.rerating(cpu).unwrap(), None, "the declared rating again");
+        assert_eq!(f.unit_multiplier(osc).unwrap(), 25);
+        assert_eq!(
+            f.canonical_unit_multiplier(osc).unwrap(),
+            1,
+            "which alone would not need the finer unit"
+        );
+
+        // What a restore without the multiplier did: the same numbers, read
+        // in the fresh forest's unit.
+        let (mut wrong, _m, _c, ppu_w) = nes();
+        wrong
+            .restore_unit_position(osc, f.unit_position(osc).unwrap())
+            .unwrap();
+        for id in f.domains() {
+            wrong.restore_ticks(id, f.ticks(id).unwrap()).unwrap();
+        }
+        assert_eq!(
+            wrong.unit_position(osc).unwrap(),
+            f.unit_position(osc).unwrap()
+        );
+        assert_eq!(wrong.ticks(ppu_w).unwrap(), f.ticks(ppu).unwrap());
+        assert_ne!(
+            wrong.global_time(osc).unwrap(),
+            f.global_time(osc).unwrap(),
+            "identical counters, a different instant"
+        );
+
+        let (mut g, _m, _c, _p) = nes();
+        restore_as_a_machine_does(&f, &mut g);
+        assert_eq!(g.unit_rate(osc).unwrap(), f.unit_rate(osc).unwrap());
+        assert_eq!(g.global_time(osc).unwrap(), f.global_time(osc).unwrap());
+        assert_they_run_alike(&mut f, &mut g, ppu);
+
+        // And the other way about: a forest that has been through all that
+        // restores a freshly built one's state, coarser unit and all.
+        let (mut fresh, _m, _c, _p) = nes();
+        fresh.advance_domain(ppu, 77).unwrap();
+        restore_as_a_machine_does(&fresh, &mut f);
+        assert_eq!(f.unit_multiplier(osc).unwrap(), 1);
+        assert_they_run_alike(&mut fresh, &mut f, ppu);
+    }
+
+    /// A re-rated domain starts its first tick where the tree stood when the
+    /// change was applied, so its phase is not its position modulo its tick
+    /// and [`ClockForest::restore_ticks`] cannot recover it. Left out, the
+    /// domain's every later tick fell up to one tick away from where the
+    /// saved machine had it.
+    #[test]
+    fn a_restore_keeps_the_phase_of_a_re_rated_domain() {
+        let (mut f, _m, cpu, ppu) = nes();
+        assert_eq!(f.phase(cpu).unwrap(), None);
+        f.advance_domain(ppu, 2).unwrap();
+        assert_eq!(
+            f.phase(cpu).unwrap(),
+            None,
+            "mid-tick, but where its position says"
+        );
+        // Eight units into a twelve-unit tick, the CPU becomes a divide by
+        // 16: its ticks are now counted from unit 8.
+        f.set_rating(cpu, 1, 16).unwrap();
+        f.advance_domain(ppu, 5).unwrap();
+        let osc = f.root_of(cpu).unwrap();
+        assert_eq!(f.unit_position(osc).unwrap(), 28);
+        assert_eq!(f.phase(cpu).unwrap(), Some(4), "(28 - 8) % 16, not 28 % 16");
+        assert_eq!(f.phase(ppu).unwrap(), None);
+        assert_eq!(f.rerating(cpu).unwrap(), Some((1, 16)));
+
+        // From the counters alone the CPU's next tick is 4 units away; it
+        // is 12.
+        let (mut wrong, _m, cpu_w, ppu_w) = nes();
+        wrong.set_rating(cpu_w, 1, 16).unwrap();
+        wrong.restore_unit_position(osc, 28).unwrap();
+        wrong.restore_ticks(cpu_w, f.ticks(cpu).unwrap()).unwrap();
+        wrong.restore_ticks(ppu_w, f.ticks(ppu).unwrap()).unwrap();
+        let next = f.ticks(cpu).unwrap() + 1;
+        assert_ne!(
+            wrong.global_time_of_tick(cpu_w, next).unwrap(),
+            f.global_time_of_tick(cpu, next).unwrap()
+        );
+
+        let (mut g, _m, _c, _p) = nes();
+        restore_as_a_machine_does(&f, &mut g);
+        assert_eq!(g.phase(cpu).unwrap(), Some(4));
+        assert_eq!(g.ticks(cpu).unwrap(), f.ticks(cpu).unwrap());
+        assert_they_run_alike(&mut f, &mut g, ppu);
+
+        assert!(g.restore_phase(cpu, 16).is_err(), "not inside one tick");
+    }
+
+    /// A rating is kept by the forest and asked for by a device, and a
+    /// device that has stopped asking leaves it in no register: a restore
+    /// sets every rating, the ones a snapshot names and — to the declared
+    /// one — every one it does not.
+    #[test]
+    fn a_restore_sets_every_rating_including_the_ones_nobody_asks_for() {
+        let (mut f, _m, cpu, ppu) = nes();
+        let osc = f.root_of(cpu).unwrap();
+        f.advance_domain(ppu, 500).unwrap();
+        f.set_rating(ppu, 3, 5).unwrap();
+        f.advance_domain(ppu, 500).unwrap();
+
+        // Into a forest whose *other* domain was left re-rated by its own
+        // past, as a machine rewound to before the change is.
+        let (mut g, _m, _c, _p) = nes();
+        g.advance_domain(ppu, 9).unwrap();
+        g.set_rating(cpu, 7, 9).unwrap();
+        g.advance_domain(ppu, 9).unwrap();
+        restore_as_a_machine_does(&f, &mut g);
+        assert_eq!(g.rerating(cpu).unwrap(), None, "back to the declared 1/12");
+        assert_eq!(g.rerating(ppu).unwrap(), Some((3, 5)));
+        assert_eq!(g.unit_multiplier(osc).unwrap(), 3, "and off the 7 it had");
+        assert_they_run_alike(&mut f, &mut g, ppu);
+
+        let before = g.clone();
+        assert!(
+            g.restore_ratings(&[RateRequest {
+                domain: cpu,
+                mul: 0,
+                div: 1
+            }])
+            .is_err()
+        );
+        let master = g.domains().next().unwrap();
+        assert!(
+            g.restore_ratings(&[RateRequest {
+                domain: master,
+                mul: 1,
+                div: 2
+            }])
+            .is_err(),
+            "a root has no rating"
+        );
+        assert_eq!(g.ticks(ppu).unwrap(), before.ticks(ppu).unwrap());
+        assert_eq!(g.rerating(ppu).unwrap(), Some((3, 5)), "refused whole");
+
+        // A multiplier some ratio does not divide is another tree's.
+        assert!(g.restore_unit_multiplier(osc, 2).is_err());
+        assert!(g.restore_unit_multiplier(osc, 0).is_err());
+        assert_eq!(g.unit_multiplier(osc).unwrap(), 3);
+        g.restore_unit_multiplier(osc, 6).unwrap();
+        assert_eq!(g.unit_multiplier(osc).unwrap(), 6);
     }
 }
