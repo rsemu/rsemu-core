@@ -1374,14 +1374,42 @@ impl TickCursor {
         // (`Scheduler::arm_live_cursors`). So nothing the runnable can see of
         // it moves with the runnable's own time, and it bounds no skip —
         // unless it answers reads at each reader's own position
-        // (`LazyHandle::read_at_readers`), which do.
+        // (`LazyHandle::read_at_readers`). Such a device may answer from
+        // where the reader stands, so what the reader sees of it can change
+        // when *the reader's own position* reaches the event's tick, and
+        // that is a tick of the runnable's the read view converts exactly:
+        // the first at which `tick_in` answers the event's tick or more
+        // (`ReadLine::reach`, the inversion `TickCursor::settle` stops a
+        // round with).
+        //
+        // This was `return now` — no skip at all while any such device had
+        // an event anywhere ahead — which is safe and, on a board whose
+        // system timer is such a device, means a core asleep until an alarm
+        // skipped nothing and asked again every cycle.
         let every = self.inner.every.lock().clone();
-        for slot in every.iter().flat_map(|s| s.iter()) {
-            if slot.read_at_readers.load(AtomicOrdering::Relaxed)
-                && slot.next_event_tick().is_some()
-                && slot.cursor_deadline(now).is_none()
-            {
-                return now;
+        let view = self.inner.view.lock().clone();
+        // Outside a `run` call, and where no device asked for read views,
+        // there is no view, `tick_in` answers nothing and every reader is
+        // given the published position, which does not move.
+        if let (Some(every), Some(view)) = (every, view) {
+            for (slot, line) in every.iter().zip(&view.lines) {
+                // No line: the device's crystal is another runnable's, and
+                // its readers are given the published position as well.
+                let Some(line) = line else {
+                    continue;
+                };
+                if !slot.read_at_readers.load(AtomicOrdering::Relaxed) {
+                    continue;
+                }
+                let Some(event) = slot.next_event_tick() else {
+                    continue;
+                };
+                // A line that never reaches the event — it does not move,
+                // or the event is past where the device's crystal ends the
+                // round — shows this runnable nothing of it in this call.
+                if let Some(elapsed) = line.reach(event) {
+                    next = next.min(view.base_cursor.saturating_add(elapsed).max(now));
+                }
             }
         }
         next
@@ -8033,6 +8061,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A device that answers reads where its reader stands
+    /// ([`LazyHandle::read_at_readers`]) does bound a skip on a crystal two
+    /// runnables share — at the runnable's own tick that reaches the event,
+    /// which the read view converts exactly, and not at "now", which is what
+    /// it used to answer for as long as such a device had an event at all.
+    #[test]
+    fn a_device_read_at_its_readers_bounds_a_skip_at_its_event() {
+        let (mut sched, cpu, ppu) = nes_scheduler();
+        // Three dots a CPU cycle: dot 3 000 is cycle 1 000, the earlier of
+        // the two, and the one the answer has to be.
+        for dot in [3_301, 3_000] {
+            let dev = sched.add_lazy_device(
+                ppu,
+                Box::new(Ppu {
+                    next_event: Some(dot),
+                    ..Ppu::default()
+                }),
+            );
+            sched.lazy_handle(dev).unwrap().read_at_readers();
+        }
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let other = sched.forest_mut().add_domain("cpu1", cpu, 1, 1).unwrap();
+        let mut wiring = Vec::new();
+        for domain in [cpu, other] {
+            let cursor = Arc::new(Mutex::new(None));
+            let id = sched.add_runnable(
+                domain,
+                Box::new(Asker {
+                    cursor: Arc::clone(&cursor),
+                    answers: Arc::clone(&answers),
+                    total: 0,
+                }),
+            );
+            wiring.push((id, cursor));
+        }
+        for (id, cursor) in &wiring {
+            *cursor.lock() = Some(sched.runnable_cursor(*id).unwrap());
+        }
+        // The first round ends on the earlier event, and both runnables are
+        // told where it is from the round's start.
+        sched.run_quantum().unwrap();
+        assert_eq!(answers.lock().clone(), [1_000, 1_000]);
+        // Outside a `run` call there is no view and nothing to convert.
+        let cursor = sched.runnable_cursor(wiring[0].0).unwrap();
+        assert_eq!(cursor.next_device_event(1_000), u64::MAX);
     }
 
     #[test]
