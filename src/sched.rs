@@ -2754,6 +2754,22 @@ struct LazySlot {
     touched: Arc<AtomicU64>,
 }
 
+impl LazySlot {
+    /// Whether an event this device arms during `cursor`'s `run` call is
+    /// placed from where that runnable stands: the device is caught up along
+    /// that cursor, or it asked for read views.
+    fn places_writes_for(&self, cursor: &TickCursor) -> bool {
+        if self.read_at_readers.load(AtomicOrdering::Relaxed) {
+            return true;
+        }
+        self.state
+            .lock()
+            .live
+            .as_ref()
+            .is_some_and(|live| live.cursor.is_same(cursor))
+    }
+}
+
 /// How many spins a contended catch-up gives another thread before it decides
 /// the emptiness is re-entrancy after all.
 ///
@@ -6134,11 +6150,26 @@ impl Scheduler {
         let here = self.forest.position(domain).ok()?;
         let mul = self.forest.domain(domain).ok()?.units_per_tick();
         let ratios = self.ratios_of(index);
+        let cursor = self.runnables[index].cursor.clone();
         let lines = self
             .lazy
             .iter()
             .enumerate()
             .map(|(j, slot)| {
+                // An event is worth stopping at only when the device armed
+                // it from where this runnable stood. Two kinds of device
+                // can: one caught up along this runnable's own cursor, and
+                // one that asked for read views and so can place a write at
+                // its writer (`LazyHandle::writer_tick`). Any other device
+                // on a crystal this runnable shares took the write where the
+                // round began, and its event is that much early: stopping
+                // there would end a frame, a transfer or a count sooner
+                // than the guest could have seen it end. Such a device
+                // waits for the round's close, as it did before a round
+                // could end early.
+                if !slot.places_writes_for(&cursor) {
+                    return None;
+                }
                 let ratio = ratios.get(j).copied().flatten();
                 self.read_line(slot.domain, osc, here, mul, ratio, target)
             })
@@ -8812,6 +8843,13 @@ mod tests {
     /// is the cycle that core starts the timer on, or zero for a core that
     /// only runs.
     fn mid_round(starts: &[u64]) -> MidRound {
+        mid_round_with(starts, true)
+    }
+
+    /// [`mid_round`], with the timer asking for read views or not: whether
+    /// it can place an arming at the processor that made it when no live
+    /// view is its own.
+    fn mid_round_with(starts: &[u64], read_views: bool) -> MidRound {
         let mut forest = ClockForest::new();
         let master = forest
             .add_oscillator("master", Rational::new(236_250_000, 11).unwrap())
@@ -8836,6 +8874,12 @@ mod tests {
             }),
         );
         let handle = sched.lazy_handle(dev).expect("just registered");
+        // The fixture's processors arm the event from their own position,
+        // which is what a device that asked for read views does with
+        // `writer_tick`; one that did not is not stopped at.
+        if read_views {
+            handle.read_at_readers();
+        }
         let mut positions = Vec::new();
         for (domain, start) in domains.iter().zip(starts) {
             let position = if *start == 0 {
@@ -9004,6 +9048,28 @@ mod tests {
             let b = m.positions[1].load(AtomicOrdering::Relaxed);
             assert!(a.abs_diff(b) <= 1, "starter {starter}: {a} against {b}");
         }
+    }
+
+    /// On a shared crystal, a timer that never asked for read views cannot
+    /// place its arming at the processor that made it: it took the write
+    /// where the round began. The round is not ended at such an event — it
+    /// would end it early by however far into the round the write was — and
+    /// the event waits for the round's close, as it did before a round could
+    /// end at one.
+    #[test]
+    fn a_device_that_cannot_place_its_writer_does_not_end_a_shared_round() {
+        let mut m = mid_round_with(&[40, 0], false);
+        let report = m.sched.run_quantum().unwrap();
+        m.sched.sync_lazy_devices().unwrap();
+        assert_eq!(report.ended, Ended::ALLOWANCE, "{report:?}");
+        assert!(report.consumed[0].1 > 1_700, "{report:?}");
+        assert!(report.consumed[1].1 > 1_700, "{report:?}");
+
+        // Alone on its crystal the same timer is caught up along its one
+        // processor's cursor, and the round does end on the event.
+        let mut m = mid_round_with(&[40], false);
+        let report = m.sched.run_quantum().unwrap();
+        assert_eq!(report.consumed[0].1, 140, "{report:?}");
     }
 
     /// A device a core polls: its tick where the core can read it, a count
