@@ -735,6 +735,15 @@ impl<S: Clone + PartialEq> Tracker<S> {
         if !self.enabled {
             return false;
         }
+        // Backing off from a candidate that failed, which is what nearly
+        // every step of a processor doing real work is: answered before
+        // anything else is looked at. (`wake` below does nothing unless the
+        // phase is `Confirmed`, so this is the `Watching` arm's own first
+        // test, made first.)
+        if self.phase == Phase::Watching && self.wait > 0 {
+            self.wait -= 1;
+            return false;
+        }
         // From a confirmed head, with no hook fired: the first step of the
         // next iteration, on its way back to the head.
         self.wake();
