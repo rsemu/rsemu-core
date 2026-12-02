@@ -81,6 +81,23 @@
 //! permission — both directions resolve to the same winner, and every entry is
 //! the shape it always was.
 //!
+//! ## And for whom
+//!
+//! [`Perms`] is *what* may be done at an address. The other half of a
+//! mapping's terms is *by whom*: [`Masters`], a filter on the security state,
+//! privilege level and identity an access was made with. It is what a bus
+//! fabric's access-control block is — the RP2350's ACCESSCTRL, a TrustZone
+//! peripheral bridge — and it lives where permissions do and for their
+//! reason: the device behind it is the same device whoever may reach it.
+//!
+//! [`Mapping::with_masters`] states it, [`TopologyGuard::admit`] changes it,
+//! and flattening folds every filter between the root and a leaf into that
+//! leaf's own [`AccessConstraints`], which each access path checked already
+//! for "secure only" and "privileged only". So a filter costs an access
+//! nothing it was not paying, a refused access is [`BusError::BadAccess`]
+//! before the region is called, and memory behind one stops being host
+//! memory until the filter is lifted. Changing one is a retopology.
+//!
 //! # A fetch is not a load, and [`Perms::EXEC`] is where that matters
 //!
 //! [`Perms::EXEC`] was carried and unenforced for a long time, and the reason
@@ -524,8 +541,8 @@ impl crate::core::idle::Memory for AddressSpace {
 mod tests;
 
 pub use attrs::{
-    AccessConstraints, AccessPurpose, EraseBlocks, FlashLayout, MemAttrs, MemOps, MemResult, Perms,
-    RequesterId,
+    AccessConstraints, AccessPurpose, EraseBlocks, FlashLayout, Masters, MemAttrs, MemOps,
+    MemResult, Perms, RequesterId,
 };
 pub use buslock::{BusLock, BusLockGuard};
 pub use cache::{AccessCache, AccessSpan};
@@ -2465,6 +2482,46 @@ impl TopologyGuard<'_> {
         self.topo.root[pos].1.perms = perms;
         self.topo.dirty = true;
         Ok(())
+    }
+
+    /// Change which masters a mapping answers. **Retopology.**
+    ///
+    /// [`reprotect`](TopologyGuard::reprotect)'s sibling, for the other half
+    /// of a mapping's terms: `perms` is *what* may be done here, this is *by
+    /// whom* ([`Masters`]). It is how a bus fabric's access filter is
+    /// modelled — the filter is a narrowing made by the decode in front of a
+    /// region, and the register that programs it re-admits the mapping. A
+    /// refused access is [`BusError::BadAccess`] and never reaches the
+    /// region.
+    ///
+    /// Like `reprotect`, a retopology and not a rebase: memory behind a
+    /// filter is no longer host memory a master may hold a pointer to, so
+    /// the generation is bumped and every cached translation dropped. A
+    /// register that is written a handful of times in a boot is what this is
+    /// for; batch the writes under one guard.
+    ///
+    /// # Errors
+    ///
+    /// If `id` is not a mapping of this space.
+    pub fn admit(&mut self, id: MappingId, masters: Masters) -> Result<(), Error> {
+        let Some(pos) = self.topo.root.iter().position(|(i, _)| *i == id) else {
+            return Err(self.no_such_mapping(id));
+        };
+        if self.topo.root[pos].1.masters != masters {
+            self.topo.root[pos].1.masters = masters;
+            self.topo.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// The masters a mapping currently answers.
+    #[must_use]
+    pub fn masters_of(&self, id: MappingId) -> Option<Masters> {
+        self.topo
+            .root
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, m)| m.masters)
     }
 
     /// Swap what a mapping places, keeping its identity and its position in

@@ -413,8 +413,205 @@ impl MemAttrs {
     }
 }
 
-/// What a region will accept: widths, alignment, byte order, and the two
-/// attribute filters cheap enough to check here.
+/// Which bus masters a region answers: a filter on *who is asking*, by what
+/// [`MemAttrs`] says of them.
+///
+/// The filter a bus fabric puts in front of a destination — an Arm
+/// TrustZone-aware peripheral bridge, the RP2350's ACCESSCTRL, a firewall
+/// block — refuses an access by the security state and privilege level it
+/// was made with and by which master made it. It is a property of the decode
+/// in front of a region as much as of the region, so it can be stated in
+/// either place: [`AccessConstraints::masters`] for a region that is built
+/// that way, [`Mapping::masters`](super::Mapping::masters) for a placement,
+/// which [`TopologyGuard::admit`](super::TopologyGuard::admit) changes at run
+/// time. Flattening combines the two, and everything above a region in the
+/// tree, by taking every refusal.
+///
+/// # Cost
+///
+/// One 32-bit word, [`Masters::ALL`] being zero, held in the leaf's own copy
+/// of its constraints: a region nobody filters pays one load and one branch
+/// where it used to pay for two booleans, and a filtered one a few compares
+/// more. A filter changes by retopology, which is expensive and rare, rather
+/// than by something every access would have to look up.
+///
+/// A filtered region is never handed out as host memory. RAM behind a filter
+/// that is not [`Masters::ALL`] takes the general path, where the check is —
+/// so filtering memory costs every access to it, which is the price of the
+/// filter depending on who asks.
+///
+/// # What can be said
+///
+/// * Each of the four combinations of security state and privilege level,
+///   separately ([`Masters::without_state`]). "Secure only" is two of them
+///   and "privileged only" another two.
+/// * Up to [`Masters::REQUESTERS`] masters by [`RequesterId`]
+///   ([`Masters::without_requester`]), for ids from 1 to 255. A machine
+///   numbers its masters from 1 in the order it builds them, so that is
+///   every master of every machine short of one with hundreds.
+/// * Debug accesses ([`Masters::without_debug`]). A debug access is otherwise
+///   treated as the Secure, privileged access [`MemAttrs::DEBUG`] is, and is
+///   never refused by requester: a debugger is not one of the machine's
+///   masters.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Masters(u32);
+
+impl Masters {
+    /// Everybody: no filter.
+    pub const ALL: Masters = Masters(0);
+    /// Nobody at all: every state refused, and the debugger.
+    pub const NONE: Masters = Masters(Masters::STATES | Masters::DEBUG);
+    /// How many masters one filter can refuse by id.
+    pub const REQUESTERS: usize = 3;
+
+    /// The four state bits: bit `secure << 1 | privileged` set is that state
+    /// refused.
+    const STATES: u32 = 0xf;
+    const DEBUG: u32 = 1 << 4;
+    const ID_SHIFT: u32 = 8;
+
+    #[inline]
+    const fn state(secure: bool, privileged: bool) -> u32 {
+        1 << (((secure as u32) << 1) | privileged as u32)
+    }
+
+    /// Whether nothing is refused.
+    #[inline]
+    #[must_use]
+    pub const fn is_all(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The same filter, also refusing accesses made in this security state at
+    /// this privilege level.
+    #[must_use]
+    pub const fn without_state(self, secure: bool, privileged: bool) -> Masters {
+        Masters(self.0 | Masters::state(secure, privileged))
+    }
+
+    /// The same filter, also refusing every Non-secure access.
+    #[must_use]
+    pub const fn secure_only(self) -> Masters {
+        self.without_state(false, false).without_state(false, true)
+    }
+
+    /// The same filter, also refusing every unprivileged access.
+    #[must_use]
+    pub const fn privileged_only(self) -> Masters {
+        self.without_state(false, false).without_state(true, false)
+    }
+
+    /// The same filter, also refusing debug accesses.
+    #[must_use]
+    pub const fn without_debug(self) -> Masters {
+        Masters(self.0 | Masters::DEBUG)
+    }
+
+    /// The same filter, also refusing the master `id`.
+    ///
+    /// A filter names at most [`Masters::REQUESTERS`] masters, and only ids
+    /// from 1 to 255: [`RequesterId::ANONYMOUS`] is every master that did not
+    /// say who it was and cannot be singled out. Asking for more than it can
+    /// hold **fails closed** — the result is [`Masters::NONE`] — because a
+    /// filter that silently let through a master it was told to refuse is
+    /// the one way this can be wrong that nobody would notice.
+    #[must_use]
+    pub const fn without_requester(self, id: RequesterId) -> Masters {
+        if id.0 == 0 || id.0 > 0xff {
+            return Masters::NONE;
+        }
+        let mut slot = 0;
+        while slot < Masters::REQUESTERS as u32 {
+            let shift = Masters::ID_SHIFT * (slot + 1);
+            let held = (self.0 >> shift) & 0xff;
+            if held == id.0 {
+                return self;
+            }
+            if held == 0 {
+                return Masters(self.0 | (id.0 << shift));
+            }
+            slot += 1;
+        }
+        Masters::NONE
+    }
+
+    /// Both filters at once: everything either refuses.
+    ///
+    /// What flattening does with the filters between the root and a leaf.
+    /// Fails closed like [`Masters::without_requester`] when the two name
+    /// more masters than one filter holds.
+    #[must_use]
+    pub const fn and(self, other: Masters) -> Masters {
+        let mut out = Masters(self.0 | (other.0 & (Masters::STATES | Masters::DEBUG)));
+        let mut slot = 0;
+        while slot < Masters::REQUESTERS as u32 {
+            let id = (other.0 >> (Masters::ID_SHIFT * (slot + 1))) & 0xff;
+            if id != 0 {
+                out = out.without_requester(RequesterId(id));
+            }
+            slot += 1;
+        }
+        out
+    }
+
+    /// Whether an access with these attributes is answered.
+    ///
+    /// Written so that the two answers that are nearly every access are
+    /// decided here, in the caller: no filter at all, and a filter that
+    /// only refuses states this access is not in — a Secure-only peripheral
+    /// read by Secure code. That is one load, the state's bit and one test.
+    /// Anything that names a master or the debugger goes out of line.
+    #[inline(always)]
+    #[must_use]
+    pub const fn admits(self, attrs: MemAttrs) -> bool {
+        let quarrel = Masters::state(attrs.secure, attrs.privileged) | !Masters::STATES;
+        self.0 & quarrel == 0 || self.admits_filtered(attrs)
+    }
+
+    /// [`Masters::admits`] for a filter that may have something to say
+    /// about this access.
+    #[inline(never)]
+    const fn admits_filtered(self, attrs: MemAttrs) -> bool {
+        if self.0 & Masters::state(attrs.secure, attrs.privileged) != 0 {
+            return false;
+        }
+        if attrs.debug {
+            return self.0 & Masters::DEBUG == 0;
+        }
+        let ids = self.0 >> Masters::ID_SHIFT;
+        if ids == 0 {
+            return true;
+        }
+        let id = attrs.requester.0;
+        // An id above 255 matches no slot: a slot holds eight bits of it.
+        !(id != 0 && (id == ids & 0xff || id == (ids >> 8) & 0xff || id == ids >> 16))
+    }
+}
+
+impl fmt::Debug for Masters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_all() {
+            return f.write_str("Masters(all)");
+        }
+        f.write_str("Masters(not")?;
+        for (bit, name) in [(0, "NSU"), (1, "NSP"), (2, "SU"), (3, "SP"), (4, "debug")] {
+            if self.0 & (1 << bit) != 0 {
+                write!(f, " {name}")?;
+            }
+        }
+        for slot in 1..=Masters::REQUESTERS as u32 {
+            let id = (self.0 >> (Masters::ID_SHIFT * slot)) & 0xff;
+            if id != 0 {
+                write!(f, " #{id}")?;
+            }
+        }
+        f.write_str(")")
+    }
+}
+
+/// What a region will accept: widths, alignment, byte order, and which
+/// masters it answers.
 ///
 /// This is a **fast reject**, not the whole guarantee (`ROADMAP.md` §4.1). A
 /// register block with per-register rules still enforces its own inside
@@ -442,10 +639,9 @@ pub struct AccessConstraints {
     /// True for memory, false by default for I/O: a device that wants bursts
     /// says so, rather than being handed a 4096-byte "register write".
     pub allow_bulk: bool,
-    /// Reject non-secure accesses.
-    pub secure_only: bool,
-    /// Reject unprivileged accesses.
-    pub privileged_only: bool,
+    /// Which masters the region answers, by security state, privilege level
+    /// and identity. [`Masters::ALL`] unless somebody says otherwise.
+    pub masters: Masters,
     /// Whether a read of this region drives the master's external data bus.
     ///
     /// True for anything on the far side of the pins, which is nearly
@@ -467,8 +663,7 @@ impl AccessConstraints {
         natural_alignment: false,
         endian: Endian::Little,
         allow_bulk: true,
-        secure_only: false,
-        privileged_only: false,
+        masters: Masters::ALL,
         drives_data_bus: true,
     };
 
@@ -488,8 +683,7 @@ impl AccessConstraints {
             natural_alignment: true,
             endian,
             allow_bulk: false,
-            secure_only: false,
-            privileged_only: false,
+            masters: Masters::ALL,
             drives_data_bus: true,
         }
     }
@@ -531,18 +725,42 @@ impl AccessConstraints {
         self
     }
 
-    /// Same constraints, rejecting non-secure accesses.
+    /// Same constraints, rejecting non-secure accesses when `secure_only`.
+    ///
+    /// Only ever narrows: `false` leaves the filter as it was. Start from
+    /// [`AccessConstraints::with_masters`] to widen one.
     #[must_use]
     pub const fn with_secure_only(mut self, secure_only: bool) -> Self {
-        self.secure_only = secure_only;
+        if secure_only {
+            self.masters = self.masters.secure_only();
+        }
         self
     }
 
-    /// Same constraints, rejecting unprivileged accesses.
+    /// Same constraints, rejecting unprivileged accesses when
+    /// `privileged_only`. Only ever narrows, as
+    /// [`with_secure_only`](AccessConstraints::with_secure_only).
     #[must_use]
     pub const fn with_privileged_only(mut self, privileged_only: bool) -> Self {
-        self.privileged_only = privileged_only;
+        if privileged_only {
+            self.masters = self.masters.privileged_only();
+        }
         self
+    }
+
+    /// Same constraints, answering exactly `masters`.
+    #[must_use]
+    pub const fn with_masters(mut self, masters: Masters) -> Self {
+        self.masters = masters;
+        self
+    }
+
+    /// Whether the region answers every master: nothing about an access's
+    /// attributes can make it fail.
+    #[inline]
+    #[must_use]
+    pub const fn any_master(&self) -> bool {
+        self.masters.is_all()
     }
 
     /// Check a single width-typed access at region-relative `offset`.
@@ -594,10 +812,11 @@ impl AccessConstraints {
 
     #[inline]
     fn check_attrs(&self, attrs: MemAttrs) -> MemResult {
-        if (self.secure_only && !attrs.secure) || (self.privileged_only && !attrs.privileged) {
-            return Err(BusError::BadAccess);
+        if self.masters.admits(attrs) {
+            Ok(())
+        } else {
+            Err(BusError::BadAccess)
         }
-        Ok(())
     }
 }
 

@@ -3882,3 +3882,238 @@ fn an_access_cache_survives_a_concurrent_retopology() {
     );
     assert!(seen[2] > 0, "the unmapped interval was seen: {seen:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Masters: who a mapping answers
+// ---------------------------------------------------------------------------
+
+/// The four states, the requesters and the debugger, each on its own.
+#[test]
+fn a_master_filter_refuses_by_state_by_requester_and_by_debugger() {
+    let nsu = MemAttrs::DEFAULT;
+    let nsp = MemAttrs::DEFAULT.with_privileged(true);
+    let su = MemAttrs::DEFAULT.with_secure(true);
+    let sp = su.with_privileged(true);
+
+    assert!(Masters::ALL.is_all());
+    for attrs in [nsu, nsp, su, sp, MemAttrs::DEBUG] {
+        assert!(Masters::ALL.admits(attrs));
+        assert!(!Masters::NONE.admits(attrs));
+    }
+
+    let secure = Masters::ALL.secure_only();
+    assert_eq!(
+        [nsu, nsp, su, sp].map(|a| secure.admits(a)),
+        [false, false, true, true]
+    );
+    let privileged = Masters::ALL.privileged_only();
+    assert_eq!(
+        [nsu, nsp, su, sp].map(|a| privileged.admits(a)),
+        [false, true, false, true]
+    );
+    // One state at a time, which the two booleans this replaced could not
+    // say: Non-secure privileged code and nobody below it.
+    let no_nsu = Masters::ALL.without_state(false, false);
+    assert_eq!(
+        [nsu, nsp, su, sp].map(|a| no_nsu.admits(a)),
+        [false, true, true, true]
+    );
+
+    // By requester, whatever state it is in. The anonymous master is never
+    // one of them.
+    let two = Masters::ALL
+        .without_requester(RequesterId(7))
+        .without_requester(RequesterId(200));
+    assert!(!two.admits(sp.with_requester(RequesterId(7))));
+    assert!(!two.admits(nsu.with_requester(RequesterId(200))));
+    assert!(two.admits(sp.with_requester(RequesterId(8))));
+    assert!(two.admits(sp));
+    assert!(two.admits(sp.with_requester(RequesterId(7 + 256))));
+    assert_eq!(two.without_requester(RequesterId(7)), two, "named once");
+
+    // A debugger is the Secure, privileged access it presents, is never
+    // refused by requester, and has a bit of its own.
+    assert!(two.admits(MemAttrs::DEBUG.with_requester(RequesterId(7))));
+    assert!(secure.admits(MemAttrs::DEBUG));
+    assert!(!Masters::ALL.without_debug().admits(MemAttrs::DEBUG));
+    assert!(Masters::ALL.without_debug().admits(sp));
+    assert!(
+        !Masters::ALL
+            .without_state(true, true)
+            .admits(MemAttrs::DEBUG)
+    );
+
+    // Combining takes every refusal.
+    let both = secure.and(two).and(Masters::ALL.without_debug());
+    assert!(!both.admits(nsp));
+    assert!(!both.admits(sp.with_requester(RequesterId(200))));
+    assert!(!both.admits(MemAttrs::DEBUG));
+    assert!(both.admits(sp.with_requester(RequesterId(9))));
+    assert_eq!(Masters::ALL.and(Masters::ALL), Masters::ALL);
+}
+
+/// More masters than a filter can name, or one it cannot name, is a filter
+/// that refuses everybody rather than one that lets somebody through.
+#[test]
+fn a_master_filter_that_cannot_hold_what_it_was_told_fails_closed() {
+    let three = Masters::ALL
+        .without_requester(RequesterId(1))
+        .without_requester(RequesterId(2))
+        .without_requester(RequesterId(3));
+    assert_ne!(three, Masters::NONE);
+    assert_eq!(three.without_requester(RequesterId(4)), Masters::NONE);
+    assert_eq!(
+        three.and(Masters::ALL.without_requester(RequesterId(4))),
+        Masters::NONE
+    );
+    assert_eq!(three.and(three), three);
+    assert_eq!(
+        Masters::ALL.without_requester(RequesterId::ANONYMOUS),
+        Masters::NONE
+    );
+    assert_eq!(
+        Masters::ALL.without_requester(RequesterId(256)),
+        Masters::NONE
+    );
+}
+
+/// The filter of a placement: admitted to Secure masters only, a device and
+/// a RAM both refuse the Non-secure access without being reached, and both
+/// answer again when the mapping is re-admitted.
+#[test]
+fn a_mapping_admits_the_masters_it_was_told_to_and_can_be_readmitted() {
+    let space = AddressSpace::new("mem", 16);
+    let dev = Arc::new(Reg32::default());
+    let (store, memory) = ram("ram", 0x100);
+    let (io, mem) = {
+        let mut t = space.topology();
+        (
+            t.map(Region::io("dev", 4, dev.clone()), 0x100).unwrap(),
+            t.map(memory, 0x200).unwrap(),
+        )
+    };
+    let ns = MemAttrs::DEFAULT.with_privileged(true);
+    let s = ns.with_secure(true);
+    space.write(0x200, Width::U32, 0x1234_5678, ns).unwrap();
+    assert!(space.direct_span(0x200, 4, Perms::READ).is_some());
+
+    let before = space.generation();
+    {
+        let mut t = space.topology();
+        assert_eq!(t.masters_of(io), Some(Masters::ALL));
+        t.admit(io, Masters::ALL.secure_only()).unwrap();
+        t.admit(mem, Masters::ALL.secure_only()).unwrap();
+        assert_eq!(t.masters_of(mem), Some(Masters::ALL.secure_only()));
+    }
+    assert_ne!(space.generation(), before, "a retopology");
+
+    // The device is not reached: nothing is written and nothing is read.
+    assert_eq!(
+        space.write(0x100, Width::U32, 0xdead_beef, ns),
+        Err(BusError::BadAccess)
+    );
+    assert_eq!(space.read(0x100, Width::U32, ns), Err(BusError::BadAccess));
+    assert_eq!(dev.writes.load(Ordering::Relaxed), 0);
+    space.write(0x100, Width::U32, 0xcafe_f00d, s).unwrap();
+    assert_eq!(space.read(0x100, Width::U32, s), Ok(0xcafe_f00d));
+    assert_eq!(dev.writes.load(Ordering::Relaxed), 1);
+
+    // Memory behind a filter is checked on every access, by every path, and
+    // is no longer anybody's host pointer.
+    assert_eq!(space.read(0x200, Width::U32, ns), Err(BusError::BadAccess));
+    assert_eq!(
+        space.write(0x200, Width::U8, 0xff, ns),
+        Err(BusError::BadAccess)
+    );
+    let mut buf = [0u8; 16];
+    assert_eq!(
+        space.read_bytes(0x200, &mut buf, ns),
+        Err(BusError::BadAccess)
+    );
+    assert_eq!(space.write_bytes(0x200, &buf, ns), Err(BusError::BadAccess));
+    assert_eq!(space.read(0x200, Width::U32, s), Ok(0x1234_5678));
+    assert!(space.read_bytes(0x200, &mut buf, s).is_ok());
+    assert_eq!(
+        store.read_value(0, Width::U32, Endian::Little),
+        Ok(0x1234_5678),
+        "and nothing was stored"
+    );
+    assert!(space.direct_span(0x200, 4, Perms::READ).is_none());
+    assert_eq!(
+        space.read(0x200, Width::U32, MemAttrs::DEBUG),
+        Ok(0x1234_5678)
+    );
+
+    // Admitting what it already admits is not a retopology.
+    let before = space.generation();
+    space
+        .topology()
+        .admit(io, Masters::ALL.secure_only())
+        .unwrap();
+    assert_eq!(space.generation(), before);
+
+    {
+        let mut t = space.topology();
+        t.admit(io, Masters::ALL).unwrap();
+        t.admit(mem, Masters::ALL).unwrap();
+    }
+    assert_eq!(space.read(0x100, Width::U32, ns), Ok(0xcafe_f00d));
+    assert_eq!(space.read(0x200, Width::U32, ns), Ok(0x1234_5678));
+    assert!(space.direct_span(0x200, 4, Perms::READ).is_some());
+
+    assert!(
+        space
+            .topology()
+            .admit(MappingId(u64::MAX), Masters::ALL)
+            .is_err()
+    );
+}
+
+/// Filters combine down the tree and with the region's own, and two halves
+/// of one store under different filters stay two entries.
+#[test]
+fn master_filters_combine_down_the_tree() {
+    let space = AddressSpace::new("mem", 16);
+    let (_, lower) = ram("lower", 0x100);
+    let (_, upper) = ram("upper", 0x100);
+    let upper = upper.with_constraints(AccessConstraints::ANY.with_privileged_only(true));
+    let bridge = Region::container(
+        "bridge",
+        0x200,
+        vec![
+            Mapping::new(lower, 0),
+            Mapping::new(upper, 0x100).with_masters(Masters::ALL.without_requester(RequesterId(5))),
+        ],
+    );
+    space
+        .topology()
+        .map_with(Mapping::new(bridge, 0x1000).with_masters(Masters::ALL.secure_only()))
+        .unwrap();
+
+    let nsp = MemAttrs::DEFAULT.with_privileged(true);
+    let su = MemAttrs::DEFAULT.with_secure(true);
+    let sp = su.with_privileged(true);
+    // The container's filter reaches both children.
+    assert_eq!(space.read(0x1000, Width::U8, nsp), Err(BusError::BadAccess));
+    assert_eq!(space.read(0x1100, Width::U8, nsp), Err(BusError::BadAccess));
+    assert!(space.read(0x1000, Width::U8, su).is_ok());
+    // The upper child adds its mapping's and its region's.
+    assert_eq!(space.read(0x1100, Width::U8, su), Err(BusError::BadAccess));
+    assert!(space.read(0x1100, Width::U8, sp).is_ok());
+    assert_eq!(
+        space.read(0x1100, Width::U8, sp.with_requester(RequesterId(5))),
+        Err(BusError::BadAccess)
+    );
+    assert!(
+        space
+            .read(0x1000, Width::U8, sp.with_requester(RequesterId(5)))
+            .is_ok()
+    );
+    // A transfer across the boundary is held to each side's terms.
+    let mut buf = [0u8; 4];
+    assert_eq!(
+        space.read_bytes(0x10fe, &mut buf, su),
+        Err(BusError::BadAccess)
+    );
+    assert!(space.read_bytes(0x10fe, &mut buf, sp).is_ok());
+}

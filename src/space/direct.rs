@@ -439,11 +439,8 @@ impl SpaceView<'_> {
             return None;
         }
         let c = leaf.constraints();
-        let permissive = c.min == Width::U8
-            && c.max == Width::U64
-            && !c.natural_alignment
-            && !c.secure_only
-            && !c.privileged_only;
+        let permissive =
+            c.min == Width::U8 && c.max == Width::U64 && !c.natural_alignment && c.any_master();
         if !permissive {
             return None;
         }

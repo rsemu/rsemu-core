@@ -11,7 +11,7 @@
 //! Cycles are impossible by construction: an alias names an already-built
 //! `Arc<Region>`, and there is no way to mutate a node's children afterwards.
 
-use super::attrs::{AccessConstraints, MemOps, Perms};
+use super::attrs::{AccessConstraints, Masters, MemOps, Perms};
 use super::store::{RamStore, RomStore};
 use crate::core::error::Error;
 use crate::core::value::Endian;
@@ -165,6 +165,10 @@ pub struct Mapping {
     /// here, which is not a property of the region. [`Perms::RWX`] unless
     /// somebody says otherwise.
     pub perms: Perms,
+    /// Which masters this placement answers — the filter a bus fabric puts
+    /// in front of the region here. [`Masters::ALL`] unless somebody says
+    /// otherwise; see [`Masters`].
+    pub masters: Masters,
 }
 
 impl Mapping {
@@ -176,6 +180,7 @@ impl Mapping {
             base,
             priority: 0,
             perms: Perms::RWX,
+            masters: Masters::ALL,
         }
     }
 
@@ -201,6 +206,17 @@ impl Mapping {
     #[must_use]
     pub fn with_perms(mut self, perms: Perms) -> Self {
         self.perms = perms;
+        self
+    }
+
+    /// Same mapping, answering only `masters`.
+    ///
+    /// Like [`with_perms`](Mapping::with_perms), a narrowing made by the
+    /// decode in front of the region: the region is untouched and may be
+    /// mapped open somewhere else.
+    #[must_use]
+    pub fn with_masters(mut self, masters: Masters) -> Self {
+        self.masters = masters;
         self
     }
 

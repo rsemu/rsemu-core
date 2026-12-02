@@ -85,7 +85,7 @@
 //! so the way the hardware does: **two address spaces**, which is what a
 //! Harvard machine is.
 
-use super::attrs::{AccessConstraints, MemAttrs, MemOps, MemResult, Perms};
+use super::attrs::{AccessConstraints, Masters, MemAttrs, MemOps, MemResult, Perms};
 use super::region::{AliasId, CombinePolicy, Mapping, RegionKind, RegionRef, RomWrite};
 use super::store::{RamStore, RomStore};
 use crate::core::error::{BusError, Error};
@@ -224,11 +224,8 @@ impl FlatLeaf {
     /// and `quick` stays empty.
     pub(super) fn plain_perms(&self) -> Perms {
         let c = &self.constraints;
-        let permissive = c.min == Width::U8
-            && c.max == Width::U64
-            && !c.natural_alignment
-            && !c.secure_only
-            && !c.privileged_only;
+        let permissive =
+            c.min == Width::U8 && c.max == Width::U64 && !c.natural_alignment && c.any_master();
         if !permissive {
             return Perms::NONE;
         }
@@ -1556,6 +1553,7 @@ impl FlatView {
             Descent {
                 depth: 0,
                 perms: Perms::RWX,
+                masters: Masters::ALL,
             },
             &mut pieces,
         )?;
@@ -1855,14 +1853,18 @@ impl Cand {
 struct Descent {
     depth: u32,
     perms: Perms,
+    /// Every master filter on the way down, combined.
+    masters: Masters,
 }
 
 impl Descent {
-    /// One level further in, through a mapping permitting `perms`.
-    fn into_child(self, perms: Perms) -> Descent {
+    /// One level further in, through a mapping permitting `perms` to
+    /// `masters`.
+    fn into_child(self, perms: Perms, masters: Masters) -> Descent {
         Descent {
             depth: self.depth + 1,
             perms: self.perms.intersect(perms),
+            masters: self.masters.and(masters),
         }
     }
 }
@@ -1901,7 +1903,12 @@ fn resolve_region(
     if len == 0 {
         return Ok(());
     }
-    let constraints = region.constraints();
+    // The filters the mappings above put in front of this region are folded
+    // into the leaf's own copy of its constraints, which every access path
+    // already checks: a filter costs no path a second test, and two pieces
+    // under different filters are different constraints and do not merge.
+    let mut constraints = region.constraints();
+    constraints.masters = constraints.masters.and(d.masters);
     match region.kind() {
         RegionKind::Ram(store) => out.push(Piece {
             start: 0,
@@ -1990,7 +1997,7 @@ fn resolve_region(
                 alias.target(),
                 cur.wrapping_add(off),
                 len,
-                d.into_child(Perms::RWX),
+                d.into_child(Perms::RWX, Masters::ALL),
                 &mut sub,
             )?;
             if constraints != alias.target().constraints() {
@@ -2059,7 +2066,7 @@ fn resolve_children(
             &m.region,
             a - child_start,
             b - a,
-            d.into_child(m.perms),
+            d.into_child(m.perms, m.masters),
             &mut sub,
         )?;
         for p in sub {
