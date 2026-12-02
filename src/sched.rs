@@ -1944,6 +1944,13 @@ impl TickCursor {
                 }
             }
         }
+        self.watch_until(slots, next);
+    }
+
+    /// [`TickCursor::watch`] by a caller that has already asked every slot
+    /// for its deadline and found the first of them to be `next`
+    /// (`u64::MAX` for none).
+    fn watch_until(&self, slots: Option<Arc<[Arc<LazySlot>]>>, next: u64) {
         // Nothing waits on a runnable across a change of what it watches:
         // arming and disarming a slot both end its being caught up, and this
         // is called beside one or the other. Said to the old list, before it
@@ -2367,6 +2374,26 @@ struct Turns {
     awake_waiting: AtomicU32,
     /// Some runnable is holding inputs back ([`TickCursor::hold_input`]).
     held: AtomicBool,
+}
+
+/// What the scheduler armed for the runnable whose turn it is (see
+/// `Scheduler::turn`).
+#[derive(Debug, Default)]
+struct Turn {
+    /// The record below describes the turn under way.
+    known: bool,
+    /// The armed slots were told the turn's stop view has seen nothing
+    /// (`LazySlot::unsee`), as they were armed.
+    unseen: bool,
+    /// Per lazy slot, whether its live view was armed for this turn.
+    armed: Vec<bool>,
+}
+
+impl Turn {
+    /// Whether slot `index` was armed for the turn under way.
+    fn armed(&self, index: usize) -> bool {
+        self.armed.get(index).copied().unwrap_or(false)
+    }
 }
 
 /// What a coupled runnable does when the scheduler lets go of the inputs it
@@ -3278,7 +3305,21 @@ impl LazySlot {
     /// §4.7's re-entrancy contract satisfied by construction rather than by
     /// good intentions.
     fn sync(&self, id: LazyId, present: Option<u64>, kind: AccessKind) -> SchedResult<u64> {
-        self.sync_as::<false>(id, present, kind)
+        self.sync_as::<false, false>(id, present, kind)
+            .map(|(tick, _)| tick)
+    }
+
+    /// [`LazySlot::sync`] for a guest access, which also answers what
+    /// [`LazySlot::next_event_tick`] would answer immediately after it: the
+    /// device's own next event as the catch-up left it.
+    ///
+    /// For the round boundary, which asks every device both questions
+    /// ([`Scheduler::sync_lazy_devices`]) and was taking each slot's lock
+    /// once for the tick, once for the event and once more for the tick to
+    /// compare the event with. The event is read where the catch-up already
+    /// has the device in hand, so the pair is what the three calls returned.
+    fn sync_with_event(&self, id: LazyId, present: u64) -> SchedResult<(u64, Option<u64>)> {
+        self.sync_as::<false, true>(id, Some(present), AccessKind::Guest)
     }
 
     /// [`LazySlot::sync`] for a guest access from a device with a
@@ -3286,19 +3327,21 @@ impl LazySlot {
     /// ([`LazySlot::freshen`]) inside the critical sections the catch-up
     /// takes anyway.
     fn sync_linked(&self, id: LazyId) -> SchedResult<u64> {
-        self.sync_as::<true>(id, None, AccessKind::Guest)
+        self.sync_as::<true, false>(id, None, AccessKind::Guest)
+            .map(|(tick, _)| tick)
     }
 
-    /// The body of both. A constant rather than an argument so that the
+    /// The body of all three. Constants rather than arguments so that the
     /// path every bus access of a machine without links takes is compiled
-    /// without the question.
+    /// without the questions. With `EVENT`, the second half of the answer is
+    /// the device's next event as the call left it; without, `None`.
     #[inline(always)]
-    fn sync_as<const LINKED: bool>(
+    fn sync_as<const LINKED: bool, const EVENT: bool>(
         &self,
         id: LazyId,
         present: Option<u64>,
         kind: AccessKind,
-    ) -> SchedResult<u64> {
+    ) -> SchedResult<(u64, Option<u64>)> {
         let mut spins = 0u32;
         let (mut device, from, target) = loop {
             let mut state = self.state.lock();
@@ -3320,13 +3363,18 @@ impl LazySlot {
             };
             let from = device.current_tick();
             if kind == AccessKind::Debug {
-                return Ok(from);
+                return Ok((from, None));
             }
             if target <= from {
+                let event = if EVENT {
+                    device.next_event_tick()
+                } else {
+                    None
+                };
                 if LINKED {
                     self.freshen(&state, from);
                 }
-                return Ok(from);
+                return Ok((from, event));
             }
             state.vacate();
             let device = state.device.take().expect("borrowed successfully above");
@@ -3352,6 +3400,13 @@ impl LazySlot {
             }
             to = reached;
         }
+        // Asked while the device is still in hand, of the state it is put
+        // back in.
+        let event = if EVENT {
+            device.next_event_tick()
+        } else {
+            None
+        };
         {
             let mut state = self.state.lock();
             state.device = Some(device);
@@ -3366,7 +3421,7 @@ impl LazySlot {
                 to,
             });
         }
-        Ok(to)
+        Ok((to, event))
     }
 
     /// An empty slot: either somebody else is inside this device's
@@ -3400,12 +3455,32 @@ impl LazySlot {
         state.stale();
     }
 
+    /// [`LazySlot::arm`], then [`LazySlot::unsee`] if `unsee`, then
+    /// [`LazySlot::cursor_deadline`] at `now` — under one acquisition of the
+    /// slot's lock in place of three. What a deterministic round does to
+    /// every slot before every turn, which on a board with thirty lazily
+    /// advanced devices was sixty uncontended lock round trips a turn that
+    /// bought nothing: nothing else runs between the three.
+    fn arm_watched(&self, live: Live, now: u64, unsee: bool) -> Option<u64> {
+        let mut state = self.state.lock();
+        state.live = Some(live);
+        state.stale();
+        if unsee && let Some(gate) = &state.gate {
+            gate.seen_valid.store(false, AtomicOrdering::Relaxed);
+        }
+        Self::deadline_in(&state, now)
+    }
+
     /// The device's next event, expressed in the *running runnable's* ticks.
     ///
     /// `None` when the device has no event, or when no runnable is executing
     /// and there is therefore nothing to express it in.
     fn cursor_deadline(&self, now: u64) -> Option<u64> {
-        let state = self.state.lock();
+        Self::deadline_in(&self.state.lock(), now)
+    }
+
+    /// [`LazySlot::cursor_deadline`] of a slot whose lock the caller holds.
+    fn deadline_in(state: &LazyState, now: u64) -> Option<u64> {
         let live = state.live.as_ref()?;
         let device = state.device.as_ref()?;
         if device.sampled_every_cycle() {
@@ -4566,6 +4641,14 @@ pub struct Scheduler {
     /// allocate. Rebuilt when a device is registered, which happens at realize
     /// and nowhere else.
     lazy_snapshot: Option<Arc<[Arc<LazySlot>]>>,
+    /// What [`Scheduler::arm_live_cursors`] did for the turn under way: per
+    /// lazy slot, whether it armed the slot's live view; whether those slots
+    /// were also told the turn's stop view has seen nothing; and whether
+    /// this record is of the turn under way at all. Derived state, good from
+    /// one `arm_live_cursors` to the `disarm_live_cursors` that follows it,
+    /// so that [`Scheduler::stop_view`] does not take every slot's lock to
+    /// ask what the scheduler did to it a moment before.
+    turn: Turn,
     /// Per `(runnable, lazy slot)` in row-major order, how the two domains
     /// convert. Derived state, rebuilt when `clock_epoch` moves.
     ///
@@ -4710,6 +4793,7 @@ impl Scheduler {
             cursor: 0,
             quantum_nanos,
             lazy_snapshot: None,
+            turn: Turn::default(),
             ratios: Vec::new(),
             ratios_epoch: None,
             clock_epoch: 0,
@@ -5280,14 +5364,14 @@ impl Scheduler {
             let id = LazyId(index as u32);
             let present = self.forest.ticks(slot.domain)?;
             let mut last = None;
-            loop {
-                let at = slot.sync(id, Some(present), AccessKind::Guest)?;
+            let stands = loop {
+                let (at, event) = slot.sync_with_event(id, present)?;
                 if at >= present || Some(at) == last {
-                    break;
+                    break (at, event);
                 }
                 last = Some(at);
-            }
-            self.deliver_due_events(id, slot)?;
+            };
+            self.deliver_due_events(id, slot, stands)?;
         }
         Ok(())
     }
@@ -5301,9 +5385,33 @@ impl Scheduler {
     /// is less than one tick of the domain that drives it, so this is one event
     /// in practice, and a device that reports an event it cannot reach stops
     /// the walk rather than spinning it.
-    fn deliver_due_events(&self, id: LazyId, slot: &LazySlot) -> SchedResult<()> {
-        while let Some(tick) = slot.next_event_tick() {
-            let from = slot.current_tick(id)?;
+    ///
+    /// `stands` is where the catch-up that came immediately before left the
+    /// device, and its next event there ([`LazySlot::sync_with_event`]):
+    /// what the first turn of the walk would otherwise take the slot's lock
+    /// twice to ask again. Nearly every device has no event due, so nearly
+    /// every walk ends on that answer.
+    fn deliver_due_events(
+        &self,
+        id: LazyId,
+        slot: &LazySlot,
+        stands: (u64, Option<u64>),
+    ) -> SchedResult<()> {
+        let mut known = Some(stands);
+        loop {
+            let (from, event) = match known.take() {
+                Some(stands) => stands,
+                None => {
+                    let event = slot.next_event_tick();
+                    if event.is_none() {
+                        break;
+                    }
+                    (slot.current_tick(id)?, event)
+                }
+            };
+            let Some(tick) = event else {
+                break;
+            };
             if tick <= from || self.forest.global_time_of_tick(slot.domain, tick)? > self.reached {
                 break;
             }
@@ -6754,6 +6862,11 @@ impl Scheduler {
         }
         cursor.watch_every(self.lazy_snapshot.clone());
         self.build_ratios();
+        // A new turn, with nothing armed for it yet.
+        self.turn.known = true;
+        self.turn.unseen = false;
+        self.turn.armed.clear();
+        self.turn.armed.resize(self.lazy.len(), false);
         let domain = self.runnables[index].domain;
         let Ok(osc) = self.forest.root_of(domain) else {
             return false;
@@ -6774,11 +6887,29 @@ impl Scheduler {
             return false;
         };
         let mut armed = false;
-        for (slot, ratio) in self.lazy.iter().zip(self.ratios_of(index)) {
+        // Each slot is armed, told that the stop view this turn is about to
+        // be given has seen nothing ([`Scheduler::stop_view`], which is
+        // built whenever the runnable asked for one), and asked where its
+        // next event falls in the runnable's own ticks — which is what the
+        // cursor needs in order to catch the devices up from inside a cycle
+        // ([`TickCursor::watch`]) — in one visit.
+        let unsee = cursor.wants_stops();
+        let now = cursor.get();
+        let mut next = u64::MAX;
+        let mut marks = core::mem::take(&mut self.turn.armed);
+        for (j, (slot, ratio)) in self.lazy.iter().zip(self.ratios_of(index)).enumerate() {
+            // A slot that is not armed is still asked, as `watch` asks it.
+            let unarmed = |next: &mut u64| {
+                if let Some(at) = slot.cursor_deadline(now) {
+                    *next = (*next).min(at.max(now));
+                }
+            };
             let Ok(slot_osc) = self.forest.root_of(slot.domain) else {
+                unarmed(&mut next);
                 continue;
             };
             if shared.contains(&slot_osc) {
+                unarmed(&mut next);
                 continue;
             }
             // On the runnable's own crystal a device is placed against the
@@ -6791,20 +6922,26 @@ impl Scheduler {
                 self.forest.ticks(slot.domain)
             };
             let (Some(ratio), Ok(base_tick)) = (*ratio, base_tick) else {
+                unarmed(&mut next);
                 continue;
             };
-            slot.arm(Live {
+            let live = Live {
                 cursor: cursor.clone(),
                 base_cursor,
                 base_tick,
                 ratio,
-            });
+            };
+            if let Some(at) = slot.arm_watched(live, now, unsee) {
+                next = next.min(at.max(now));
+            }
+            if let Some(mark) = marks.get_mut(j) {
+                *mark = true;
+            }
             armed = true;
         }
-        // Armed, so every slot can now say where its next event falls in the
-        // runnable's own ticks — which is what the cursor needs in order to
-        // catch them up from inside a cycle.
-        cursor.watch(self.lazy_snapshot.clone());
+        self.turn.armed = marks;
+        self.turn.unseen = unsee;
+        cursor.watch_until(self.lazy_snapshot.clone(), next);
         armed
     }
 
@@ -6905,9 +7042,13 @@ impl Scheduler {
         allowed: u64,
     ) -> Option<Arc<StopView>> {
         // A new view has looked at nothing, whatever the last one saw
-        // ([`LazyLink::settle`]).
-        for slot in &self.lazy {
-            slot.unsee();
+        // ([`LazyLink::settle`]) — which a slot armed for this turn was told
+        // as it was armed.
+        let told = self.turn.known && self.turn.unseen;
+        for (j, slot) in self.lazy.iter().enumerate() {
+            if !(told && self.turn.armed(j)) {
+                slot.unsee();
+            }
         }
         // `arm_live_cursors` has run for this runnable, so the slice exists
         // whenever the machine has a lazily-advanced device at all.
@@ -6936,7 +7077,19 @@ impl Scheduler {
                 // than the guest could have seen it end. Such a device
                 // waits for the round's close, as it did before a round
                 // could end early.
-                if !slot.places_writes_for(&cursor) {
+                //
+                // *Caught up along this runnable's cursor* is "armed for
+                // this turn": the scheduler arms a slot for the runnable
+                // about to execute and disarms it when that one returns, so
+                // a slot holds this cursor exactly when this turn armed it.
+                // The record of that is asked where there is one, and the
+                // slot itself — under its lock — where there is not.
+                let places = if self.turn.known {
+                    slot.read_at_readers.load(AtomicOrdering::Relaxed) || self.turn.armed(j)
+                } else {
+                    slot.places_writes_for(&cursor)
+                };
+                if !places {
                     return None;
                 }
                 let ratio = ratios.get(j).copied().flatten();
@@ -7016,8 +7169,10 @@ impl Scheduler {
     /// armed nothing there is nothing to drop, and a board whose runnables
     /// share one crystal does not take every slot's lock once per runnable
     /// per round to store the `None` already there.
-    fn disarm_live_cursors(&self, cursor: &TickCursor, armed: bool) {
+    fn disarm_live_cursors(&mut self, cursor: &TickCursor, armed: bool) {
         cursor.watch(None);
+        // The turn is over, and so is what was recorded of it.
+        self.turn.known = false;
         if !armed {
             return;
         }
