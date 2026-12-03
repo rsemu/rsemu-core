@@ -1405,7 +1405,27 @@ impl<'a> Realizer<'a> {
                         Ok(cursor)
                     })
                     .map_err(|e| config(built.path.clone(), e.to_string()))?;
-                built.device.attach_cursor(cursor);
+                built.device.attach_cursor(cursor.clone());
+                // Coupling is the deterministic round's (`TickCursor::couple`):
+                // a board that asks for it and is run any other way would
+                // run without what it asked for, and silently. Measured on
+                // `rp2350a`, the one board that asks, `parallel` was also
+                // four times slower with one core computing and twelve with
+                // two, its flash read through the device path because a
+                // mapping cannot be dropped under a core already in flight.
+                if cursor.is_coupled() && !sched.config().mode.is_deterministic() {
+                    return Err(config(
+                        built.path.clone(),
+                        format!(
+                            "this processor is coupled to the others on its board \
+                             (`interleave`), which only `deterministic` threading honours; \
+                             under `{}` they would run uncoupled, a signal from one to \
+                             the other up to a round late. Run it in `deterministic` \
+                             threading, or set `interleave = 0` on every core",
+                            sched.config().mode
+                        ),
+                    ));
+                }
                 runnable = Some(id);
             }
             let mut lazy = None;

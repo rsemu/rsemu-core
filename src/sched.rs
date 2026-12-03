@@ -1728,6 +1728,12 @@ impl TickCursor {
         self.inner.slice.load(AtomicOrdering::Relaxed)
     }
 
+    /// Whether this runnable asked to be coupled ([`TickCursor::couple`]).
+    #[must_use]
+    pub fn is_coupled(&self) -> bool {
+        self.slice() != 0
+    }
+
     /// Whether an input of this runnable that is changing **now** must be
     /// held back rather than shown to it: asked by the runnable's own input
     /// pins, from whatever is driving them, before they apply a change.
