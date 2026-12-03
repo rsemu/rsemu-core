@@ -3952,6 +3952,46 @@ fn a_master_filter_refuses_by_state_by_requester_and_by_debugger() {
     assert_eq!(Masters::ALL.and(Masters::ALL), Masters::ALL);
 }
 
+/// A master judged Non-secure (`FORCE_CORE_NS`) is held to the Non-secure
+/// bits at its own privilege level, whatever state it presents; everybody
+/// else to the bits of their own state; and a refusal of the same master wins.
+#[test]
+fn a_master_judged_non_secure_is_held_to_the_non_secure_bits() {
+    let nsu = MemAttrs::DEFAULT;
+    let nsp = MemAttrs::DEFAULT.with_privileged(true);
+    let su = MemAttrs::DEFAULT.with_secure(true);
+    let sp = su.with_privileged(true);
+    let core1 = RequesterId(9);
+    let at = |a: MemAttrs| a.with_requester(core1);
+
+    // NSP open, NSU closed, the Secure states closed.
+    let f = Masters::ALL
+        .without_state(false, false)
+        .without_state(true, false)
+        .without_state(true, true)
+        .judging_non_secure(core1);
+    assert_eq!(
+        [nsu, nsp, su, sp].map(|a| f.admits(at(a))),
+        [false, true, false, true]
+    );
+    assert_eq!(
+        [nsu, nsp, su, sp].map(|a| f.admits(a)),
+        [false, true, false, false]
+    );
+    // Secure open, Non-secure closed: core 1 is refused in every state.
+    let g = Masters::ALL.secure_only().judging_non_secure(core1);
+    assert!([nsu, nsp, su, sp].iter().all(|a| !g.admits(at(*a))));
+    assert!(g.admits(sp));
+    // Refusal wins, in either order and through `and`.
+    let refused = Masters::ALL.without_requester(core1);
+    assert!(!f.without_requester(core1).admits(at(nsp)));
+    assert!(!refused.judging_non_secure(core1).admits(at(nsp)));
+    assert!(!f.and(refused).admits(at(nsp)));
+    assert!(!refused.and(f).admits(at(nsp)));
+    assert!(Masters::ALL.and(f).admits(at(sp)));
+    assert_eq!(Masters::ALL.and(f), f);
+}
+
 /// More masters than a filter can name, or one it cannot name, is a filter
 /// that refuses everybody rather than one that lets somebody through.
 #[test]

@@ -453,6 +453,10 @@ impl MemAttrs {
 ///   treated as the Secure, privileged access [`MemAttrs::DEBUG`] is, and is
 ///   never refused by requester: a debugger is not one of the machine's
 ///   masters.
+/// * A master whose accesses the fabric presents as Non-secure whatever
+///   state it was in ([`Masters::judging_non_secure`]) — the RP2350's
+///   `FORCE_CORE_NS` — in one of the same slots, judged by the Non-secure
+///   state bits at its own privilege level.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Masters(u32);
@@ -518,6 +522,31 @@ impl Masters {
     /// the one way this can be wrong that nobody would notice.
     #[must_use]
     pub const fn without_requester(self, id: RequesterId) -> Masters {
+        self.name(id, false)
+    }
+
+    /// The same filter, with the master `id`'s accesses judged as
+    /// Non-secure ones at whatever privilege level they carry — what a bus
+    /// fabric does for a processor it presents as Non-secure whatever its
+    /// own state (the RP2350's `ACCESSCTRL.FORCE_CORE_NS`).
+    ///
+    /// It takes one of the [`Masters::REQUESTERS`] slots, fails closed the
+    /// same way, and yields to a refusal: a master both refused and judged
+    /// Non-secure is refused, whichever was said first.
+    #[must_use]
+    pub const fn judging_non_secure(self, id: RequesterId) -> Masters {
+        self.name(id, true)
+    }
+
+    /// The flag that says slot `slot`'s master is judged Non-secure rather
+    /// than refused.
+    #[inline]
+    const fn forced(slot: u32) -> u32 {
+        1 << (5 + slot)
+    }
+
+    /// Put `id` in a slot: refused, or (`judged`) judged Non-secure.
+    const fn name(self, id: RequesterId, judged: bool) -> Masters {
         if id.0 == 0 || id.0 > 0xff {
             return Masters::NONE;
         }
@@ -526,10 +555,16 @@ impl Masters {
             let shift = Masters::ID_SHIFT * (slot + 1);
             let held = (self.0 >> shift) & 0xff;
             if held == id.0 {
-                return self;
+                // A refusal wins over a judgement.
+                return if judged {
+                    self
+                } else {
+                    Masters(self.0 & !Masters::forced(slot))
+                };
             }
             if held == 0 {
-                return Masters(self.0 | (id.0 << shift));
+                let flag = if judged { Masters::forced(slot) } else { 0 };
+                return Masters(self.0 | (id.0 << shift) | flag);
             }
             slot += 1;
         }
@@ -548,7 +583,7 @@ impl Masters {
         while slot < Masters::REQUESTERS as u32 {
             let id = (other.0 >> (Masters::ID_SHIFT * (slot + 1))) & 0xff;
             if id != 0 {
-                out = out.without_requester(RequesterId(id));
+                out = out.name(RequesterId(id), other.0 & Masters::forced(slot) != 0);
             }
             slot += 1;
         }
@@ -573,19 +608,25 @@ impl Masters {
     /// about this access.
     #[inline(never)]
     const fn admits_filtered(self, attrs: MemAttrs) -> bool {
-        if self.0 & Masters::state(attrs.secure, attrs.privileged) != 0 {
-            return false;
-        }
         if attrs.debug {
-            return self.0 & Masters::DEBUG == 0;
-        }
-        let ids = self.0 >> Masters::ID_SHIFT;
-        if ids == 0 {
-            return true;
+            return self.0 & Masters::state(attrs.secure, attrs.privileged) == 0
+                && self.0 & Masters::DEBUG == 0;
         }
         let id = attrs.requester.0;
         // An id above 255 matches no slot: a slot holds eight bits of it.
-        !(id != 0 && (id == ids & 0xff || id == (ids >> 8) & 0xff || id == ids >> 16))
+        if id != 0 && id <= 0xff {
+            let mut slot = 0;
+            while slot < Masters::REQUESTERS as u32 {
+                if (self.0 >> (Masters::ID_SHIFT * (slot + 1))) & 0xff == id {
+                    // Refused outright, or judged as the Non-secure access
+                    // the fabric turns it into.
+                    return self.0 & Masters::forced(slot) != 0
+                        && self.0 & Masters::state(false, attrs.privileged) == 0;
+                }
+                slot += 1;
+            }
+        }
+        self.0 & Masters::state(attrs.secure, attrs.privileged) == 0
     }
 }
 
@@ -602,7 +643,9 @@ impl fmt::Debug for Masters {
         }
         for slot in 1..=Masters::REQUESTERS as u32 {
             let id = (self.0 >> (Masters::ID_SHIFT * slot)) & 0xff;
-            if id != 0 {
+            if id != 0 && self.0 & Masters::forced(slot - 1) != 0 {
+                write!(f, " #{id}-as-NS")?;
+            } else if id != 0 {
                 write!(f, " #{id}")?;
             }
         }
