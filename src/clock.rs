@@ -1356,6 +1356,9 @@ impl ClockForest {
 
     /// The timeline position of a given tick of a domain.
     ///
+    /// A tick a gated domain has not reached is never reached while it stays
+    /// gated: [`GlobalTime::MAX`].
+    ///
     /// # Errors
     ///
     /// [`ClockError::UnknownDomain`] or [`ClockError::Overflow`].
@@ -1364,6 +1367,12 @@ impl ClockForest {
         let o = &self.oscillators[d.root.index()];
         if tick <= d.base_ticks {
             return Ok(GlobalTime(o.time_for_units(d.base_unit)?));
+        }
+        if d.gated {
+            // A stopped counter never gets there: whatever waits for that
+            // tick waits until the domain is started again, when the instant
+            // is computed afresh.
+            return Ok(GlobalTime::MAX);
         }
         let units = (tick - d.base_ticks)
             .checked_mul(d.units_per_tick)
@@ -2288,9 +2297,23 @@ impl RateRequest {
 /// A request that does not change the domain's rating is dropped rather than
 /// applied, because applying it would reset that domain's phase for nothing.
 ///
+/// # Gating
+///
+/// The same queue carries the other half of a clock controller's job:
+/// [`ClockControl::request_gate`] stops a domain's tick counter, or starts it
+/// again, at the same boundary and by the same rules — no timestamp, the last
+/// request for a domain wins, the batch is applied in domain order, a request
+/// that changes nothing is dropped. A gated domain is
+/// [`ClockForest::set_gated`]'s: its counter holds still while its tree moves
+/// on, and resumes from where it stood. Whatever is clocked by it stands
+/// still with it, without asking anything on its own hot path: a lazily
+/// advanced device is caught up to a count that does not move and its next
+/// event is never due ([`ClockForest::global_time_of_tick`]), and a runnable
+/// is handed no budget.
+///
 /// # What this does not do
 ///
-/// It re-rates. It does not gate, reparent, or move a domain between
+/// It does not reparent, or move a domain between
 /// oscillators, and it does not move events already posted: the event queue
 /// holds absolute instants, and a tick converted at posting time stays where it
 /// was converted to. A lazily-advanced device needs nothing — its next event is
@@ -2299,7 +2322,7 @@ impl RateRequest {
 #[derive(Debug)]
 pub struct ClockControl {
     /// At most one entry per domain, so a burst of register writes costs one.
-    pending: Mutex<Vec<RateRequest>>,
+    pending: Mutex<Pending>,
     /// Whether `pending` is non-empty, readable without taking the lock: the
     /// owner asks this once per scheduling boundary and the answer is almost
     /// always no.
@@ -2307,6 +2330,13 @@ pub struct ClockControl {
     /// How many batches have been applied, for a device that wants to know its
     /// request has landed.
     applied: AtomicU64,
+}
+
+/// What [`ClockControl`] is holding for the next boundary.
+#[derive(Debug, Default)]
+struct Pending {
+    rates: Vec<RateRequest>,
+    gates: Vec<(DomainId, bool)>,
 }
 
 impl Default for ClockControl {
@@ -2322,7 +2352,7 @@ impl ClockControl {
         ClockControl {
             // A leaf: a device asks for a re-rate from inside its own write
             // path, and nothing may nest under this.
-            pending: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            pending: Mutex::with_rank(LockRank::LEAF, Pending::default()),
             dirty: AtomicBool::new(false),
             applied: AtomicU64::new(0),
         }
@@ -2346,12 +2376,31 @@ impl ClockControl {
         }
     }
 
+    /// Ask for `domain` to stop (`gated`) or to run again, at the next
+    /// boundary. Supersedes any earlier gate request for the same domain.
+    ///
+    /// A clock gate, not a rating: the domain keeps its rate, and a
+    /// re-rating requested while it is stopped applies to it as to any
+    /// other, so it resumes at whatever rate it has by then.
+    pub fn request_gate(&self, domain: DomainId, gated: bool) {
+        {
+            let mut pending = self.pending.lock();
+            let gates = &mut pending.gates;
+            match gates.iter_mut().find(|(d, _)| *d == domain) {
+                Some(slot) => slot.1 = gated,
+                None => gates.push((domain, gated)),
+            }
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
     fn push(&self, request: RateRequest) {
         {
             let mut pending = self.pending.lock();
-            match pending.iter_mut().find(|r| r.domain == request.domain) {
+            let rates = &mut pending.rates;
+            match rates.iter_mut().find(|r| r.domain == request.domain) {
                 Some(slot) => *slot = request,
-                None => pending.push(request),
+                None => rates.push(request),
             }
         }
         // Release, so an owner that sees the flag sees the entry behind it.
@@ -2380,11 +2429,31 @@ impl ClockControl {
         }
         let mut batch = {
             let mut pending = self.pending.lock();
-            self.dirty.store(false, Ordering::Release);
-            core::mem::take(&mut *pending)
+            // `dirty` covers the gates too, so it is cleared only by a take
+            // that leaves nothing waiting; whoever drains the rates drains
+            // the gates in the same breath ([`ClockControl::take_gates`]).
+            if pending.gates.is_empty() {
+                self.dirty.store(false, Ordering::Release);
+            }
+            core::mem::take(&mut pending.rates)
         };
         batch.sort_by_key(|r| r.domain);
         batch
+    }
+
+    /// Takes the pending gate requests, **in domain order**, and clears them.
+    /// For whoever owns the forest, after [`ClockControl::take`].
+    #[must_use]
+    pub fn take_gates(&self) -> Vec<(DomainId, bool)> {
+        let mut gates = {
+            let mut pending = self.pending.lock();
+            if pending.rates.is_empty() {
+                self.dirty.store(false, Ordering::Release);
+            }
+            core::mem::take(&mut pending.gates)
+        };
+        gates.sort_by_key(|(d, _)| *d);
+        gates
     }
 
     /// How many batches this controller has had applied.

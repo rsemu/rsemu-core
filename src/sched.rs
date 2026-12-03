@@ -5208,6 +5208,7 @@ impl Scheduler {
             return Ok(());
         }
         let batch = self.clocks.take();
+        let gates = self.clocks.take_gates();
         let mut changes: Vec<RateRequest> = Vec::with_capacity(batch.len());
         for r in batch {
             let Ok(d) = self.forest.domain(r.domain) else {
@@ -5221,10 +5222,22 @@ impl Scheduler {
             }
             changes.push(r);
         }
-        if changes.is_empty() {
+        // Gates after rates, so that a domain started and re-rated at one
+        // boundary resumes at its new rate from where it stood. A request
+        // that would not change a domain is dropped, as a rate's is.
+        let gates: Vec<(DomainId, bool)> = gates
+            .into_iter()
+            .filter(|&(d, gated)| self.forest.is_gated(d).is_ok_and(|now| now != gated))
+            .collect();
+        if changes.is_empty() && gates.is_empty() {
             return Ok(());
         }
-        self.forest.set_ratings(&changes)?;
+        if !changes.is_empty() {
+            self.forest.set_ratings(&changes)?;
+        }
+        for (domain, gated) in gates {
+            self.forest.set_gated(domain, gated)?;
+        }
         // Every cached conversion in this module is now stale, and the lazy
         // slots' published positions were taken at the old `units_per_tick`.
         self.clock_epoch = self.clock_epoch.wrapping_add(1);
@@ -5761,7 +5774,8 @@ impl Scheduler {
             let Ok(at) = self.forest.global_time_of_tick(slot.domain, tick) else {
                 continue;
             };
-            if at <= self.reached {
+            // Gone by, or never: a gated domain's event waits for its clock.
+            if at <= self.reached || at == GlobalTime::MAX {
                 continue;
             }
             if best.is_none_or(|b| at < b) {
@@ -7568,7 +7582,7 @@ impl Scheduler {
             || self
                 .runnables
                 .iter()
-                .any(|r| self.forest.root_of(r.domain) == Ok(slot_osc))
+                .any(|r| self.active_root(r.domain) == Some(slot_osc))
         {
             return None;
         }
@@ -7634,10 +7648,14 @@ impl Scheduler {
             let Some(osc) = self.forest.oscillators().nth(n) else {
                 break;
             };
+            // A gated runnable drives nothing: a crystal whose every runnable
+            // is stopped is carried with the rest, or its tree — and every
+            // device on it that is still clocked — would stand still with
+            // them, and run the whole gap in a burst when they start again.
             let driven = self
                 .runnables
                 .iter()
-                .any(|slot| self.forest.root_of(slot.domain) == Ok(osc));
+                .any(|slot| self.active_root(slot.domain) == Some(osc));
             if driven || !self.forest.is_active(osc)? {
                 continue;
             }
@@ -12959,6 +12977,58 @@ mod tests {
         // And the round the scheduler picks ends there rather than at the old
         // instant, because `lazy_deadline` reconverts rather than caching.
         assert_eq!(sched.lazy_deadline(), Some(fast));
+    }
+
+    #[test]
+    fn a_gated_domain_stops_its_devices_and_resumes_where_it_stood() {
+        // The clock gate half of the seam: a lazily advanced device on a
+        // gated domain is caught up to a count that does not move, its next
+        // event is never due, and starting the domain again carries on from
+        // the tick it stopped at — no tick invented for the time it was off.
+        let (mut sched, sys, pclk) = rerate_scheduler();
+        let control = sched.clock_control();
+        sched.add_lazy_device(
+            pclk,
+            Box::new(Ppu {
+                next_event: Some(10_000),
+                ..Ppu::default()
+            }),
+        );
+        sched.add_runnable(sys, Box::new(Cpu::default()));
+        sched.run_quantum().unwrap();
+        // A millisecond of a 4 MHz peripheral clock.
+        assert_eq!(sched.forest().ticks(pclk).unwrap(), 4_000);
+
+        control.request_gate(pclk, true);
+        // Asked twice: the last request is the one, and a pass that finds
+        // nothing to change is no pass.
+        control.request_gate(pclk, true);
+        sched.apply_clock_requests().unwrap();
+        assert_eq!(control.applied(), 1);
+        assert!(sched.forest().is_gated(pclk).unwrap());
+        assert_eq!(
+            sched.forest().global_time_of_tick(pclk, 10_000).unwrap(),
+            GlobalTime::MAX,
+            "a stopped clock never gets there"
+        );
+        assert_eq!(sched.lazy_deadline(), None);
+        for _ in 0..3 {
+            sched.run_quantum().unwrap();
+        }
+        assert_eq!(sched.forest().ticks(pclk).unwrap(), 4_000, "stood still");
+        assert_eq!(
+            sched.forest().ticks(sys).unwrap(),
+            4 * 16_000,
+            "beside a running one"
+        );
+
+        control.request_gate(pclk, true);
+        control.request_gate(pclk, false);
+        sched.apply_clock_requests().unwrap();
+        assert!(!sched.forest().is_gated(pclk).unwrap());
+        sched.run_quantum().unwrap();
+        assert_eq!(sched.forest().ticks(pclk).unwrap(), 8_000, "and resumed");
+        assert!(sched.lazy_deadline().is_some());
     }
 
     #[test]
