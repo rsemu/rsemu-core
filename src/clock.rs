@@ -535,6 +535,44 @@ pub type ClockResult<T> = core::result::Result<T, ClockError>;
 // domains
 // ---------------------------------------------------------------------------
 
+/// A domain's tick count as a function of its tree's position, as the forest
+/// stood when [`ClockForest::tick_lines`] took it: what
+/// [`ClockForest::tick_line`] computes, without the forest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickLines {
+    tree: u64,
+    own: u64,
+    base_unit: u64,
+    base_ticks: u64,
+    units_per_tick: u64,
+    gated: bool,
+}
+
+impl TickLines {
+    /// [`ClockForest::tick_line`] at `units`: `(whole, rem, per)`, `per`
+    /// zero for a line that is flat from there.
+    #[must_use]
+    pub fn at(self, units: u64) -> (u64, u64, u64) {
+        let at = units.max(self.tree).max(self.own);
+        if self.gated || at != units {
+            let ticks = if self.gated {
+                self.base_ticks
+            } else {
+                self.base_ticks + (at - self.base_unit) / self.units_per_tick
+            };
+            return (ticks, 0, 0);
+        }
+        // `at` is at or past the tree, and the tree is never behind the unit
+        // this domain was last rebased at.
+        let from = at.saturating_sub(self.base_unit);
+        (
+            self.base_ticks + from / self.units_per_tick,
+            from % self.units_per_tick,
+            self.units_per_tick,
+        )
+    }
+}
+
 /// One clock domain: `parent × mul / div`, with its own tick counter.
 ///
 /// A domain with no parent is an oscillator root. The fields are private
@@ -1100,20 +1138,26 @@ impl ClockForest {
     ///
     /// [`ClockError::UnknownDomain`] if the handle is not from this forest.
     pub fn tick_line(&self, id: DomainId, units: u64) -> ClockResult<(u64, u64, u64)> {
+        Ok(self.tick_lines(id)?.at(units))
+    }
+
+    /// What [`ClockForest::tick_line`] reads of the forest, taken once so
+    /// that the line can be drawn at any `units` later without the forest —
+    /// for as long as nothing advances, re-rates or gates anything.
+    ///
+    /// # Errors
+    ///
+    /// [`ClockError::UnknownDomain`] if the handle is not from this forest.
+    pub fn tick_lines(&self, id: DomainId) -> ClockResult<TickLines> {
         let d = self.domain(id)?;
-        let tree = self.oscillators[d.root.index()].units;
-        let at = d.position(units.max(tree));
-        if d.gated || at != units {
-            return Ok((d.ticks_at(at), 0, 0));
-        }
-        // `at` is at or past the tree, and the tree is never behind the unit
-        // this domain was last rebased at.
-        let from = at.saturating_sub(d.base_unit);
-        Ok((
-            d.base_ticks + from / d.units_per_tick,
-            from % d.units_per_tick,
-            d.units_per_tick,
-        ))
+        Ok(TickLines {
+            tree: self.oscillators[d.root.index()].units,
+            own: d.own,
+            base_unit: d.base_unit,
+            base_ticks: d.base_ticks,
+            units_per_tick: d.units_per_tick,
+            gated: d.gated,
+        })
     }
 
     /// The tree's position, in that tree's unit ticks.

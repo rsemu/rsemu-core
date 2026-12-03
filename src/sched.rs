@@ -149,7 +149,7 @@ use core::fmt;
 
 use crate::core::clock::{
     ClockControl, ClockError, ClockForest, DomainId, GlobalTime, OscillatorId, RateRequest,
-    Rational,
+    Rational, TickLines,
 };
 use crate::core::sync::{
     AtomicBool, AtomicU32, AtomicU64, Handle, Mutex, Ordering as AtomicOrdering, Pool,
@@ -1418,10 +1418,10 @@ impl TickCursor {
         // there is no view, `tick_in` answers nothing and every reader is
         // given the published position, which does not move.
         if let (Some(every), Some(view)) = (every, view) {
-            for (slot, line) in every.iter().zip(&view.lines) {
+            for (j, slot) in every.iter().enumerate() {
                 // No line: the device's crystal is another runnable's, and
                 // its readers are given the published position as well.
-                let Some(line) = line else {
+                let Some(line) = view.line(j) else {
                     continue;
                 };
                 if !slot.read_at_readers.load(AtomicOrdering::Relaxed) {
@@ -1866,7 +1866,7 @@ impl TickCursor {
     #[must_use]
     pub fn tick_in(&self, lazy: LazyId, ticks: u64) -> Option<u64> {
         let view = self.inner.view.lock().clone()?;
-        let line = view.lines.get(lazy.index()).copied().flatten()?;
+        let line = view.line(lazy.index())?;
         Some(line.at(ticks.saturating_sub(view.base_cursor)))
     }
 
@@ -1887,7 +1887,7 @@ impl TickCursor {
     /// which view it came out of.
     fn line_in(&self, lazy: LazyId) -> Option<ReaderLine> {
         let view = self.inner.view.lock().clone()?;
-        let line = view.lines.get(lazy.index()).copied().flatten()?;
+        let line = view.line(lazy.index())?;
         Some(ReaderLine {
             cursor: self.clone(),
             views: self.inner.views.load(AtomicOrdering::Relaxed),
@@ -2189,9 +2189,14 @@ struct StopView {
     limit: u64,
     /// The machine's lazy slots, in registration order.
     slots: Arc<[Arc<LazySlot>]>,
-    /// Per slot, its line; `None` where the forest cannot place the
-    /// runnable in the slot's domain.
-    lines: Vec<Option<ReadLine>>,
+    /// As [`ReadView`]'s.
+    here: u64,
+    mul: u64,
+    /// Per slot, its line: an index into `srcs`, [`NO_LINE`] where the
+    /// forest cannot place the runnable in the slot's domain.
+    lines: Vec<u16>,
+    /// What those lines are drawn from, one per clock domain.
+    srcs: Vec<LineSrc>,
     /// Per slot, the event tick last converted, or `u64::MAX` for none yet.
     /// A device polled in a loop is touched thousands of times a round and
     /// its next event moves in almost none of them; an event that has not
@@ -2222,7 +2227,10 @@ impl StopView {
         // [`LazyLink`] knows which event has had its say here and marks
         // itself only when it has another one ([`LazyLink::settle`]).
         let event = slot.next_event_seen().unwrap_or(u64::MAX);
-        let (Some(Some(line)), Some(seen)) = (self.lines.get(index), self.seen.get(index)) else {
+        let (Some(line), Some(seen)) = (
+            line_of(&self.lines, &self.srcs, index, self.here, self.mul),
+            self.seen.get(index),
+        ) else {
             // No line: nothing this device does moves this runnable's stop,
             // whatever its event is, so any event has had its say.
             return;
@@ -2439,7 +2447,75 @@ struct ReadView {
     /// anchors a [`Live`] view, so that a core carrying cycle debt is placed
     /// at the cycles it has really executed.
     base_cursor: u64,
-    lines: Vec<Option<ReadLine>>,
+    /// The runnable's position in its crystal's units, and its units per
+    /// tick: what a line on that crystal is drawn from.
+    here: u64,
+    mul: u64,
+    /// As [`StopView`]'s.
+    lines: Vec<u16>,
+    srcs: Vec<LineSrc>,
+}
+
+impl ReadView {
+    /// Slot `j`'s line, `None` where it has none.
+    #[inline]
+    fn line(&self, j: usize) -> Option<ReadLine> {
+        line_of(&self.lines, &self.srcs, j, self.here, self.mul)
+    }
+}
+
+/// A view's slot without a line.
+const NO_LINE: u16 = u16::MAX;
+
+/// Slot `j`'s line in a view whose slots index `srcs` through `lines`.
+#[inline]
+fn line_of(lines: &[u16], srcs: &[LineSrc], j: usize, here: u64, mul: u64) -> Option<ReadLine> {
+    let k = *lines.get(j)?;
+    if k == NO_LINE {
+        return None;
+    }
+    srcs.get(usize::from(k))?.line(here, mul)
+}
+
+/// What one slot's line in a view is drawn from, kept rather than drawn:
+/// most of a view's lines are never asked for in the `run` call they were
+/// built for, and drawing one is two divisions.
+#[derive(Debug, Clone, Copy)]
+enum LineSrc {
+    /// No line ([`Scheduler::read_line`]'s third case, or one the forest
+    /// cannot give).
+    None,
+    /// A line on the runnable's own crystal: the forest's tick count there
+    /// as [`ClockForest::tick_line`] draws it.
+    Same(TickLines),
+    /// A line across two crystals, drawn when the view was built.
+    Drawn(ReadLine),
+}
+
+impl LineSrc {
+    /// The line, for a runnable standing at `here` in its crystal's units
+    /// with `mul` of them a tick: exactly what [`Scheduler::read_line`]
+    /// returns.
+    #[inline]
+    fn line(self, here: u64, mul: u64) -> Option<ReadLine> {
+        match self {
+            LineSrc::None => None,
+            LineSrc::Drawn(line) => Some(line),
+            LineSrc::Same(lines) => {
+                let (base, rem, per) = lines.at(here);
+                if per == 0 || mul == 0 {
+                    return Some(ReadLine::flat(base));
+                }
+                Some(ReadLine {
+                    base,
+                    rem,
+                    num: mul,
+                    den: per,
+                    cap: u64::MAX,
+                })
+            }
+        }
+    }
 }
 
 /// Every runnable's cursor, so a device answering an access can find the
@@ -4776,7 +4852,9 @@ pub struct Scheduler {
     /// the same line, and a board puts most of its devices on a handful of
     /// domains. Good for the `(runnable, target, position)` in `lines_for`,
     /// and emptied when that moves or a turn begins. Derived state.
-    lines: Vec<Option<Option<ReadLine>>>,
+    lines: Vec<u16>,
+    /// What `lines` indexes, one per clock domain asked about this turn.
+    srcs: Vec<LineSrc>,
     /// What `lines` was computed for.
     lines_for: Option<(usize, GlobalTime, u64)>,
     /// The read and stop views of the last turn, given back when it ended,
@@ -4929,6 +5007,7 @@ impl Scheduler {
             lazy_snapshot: None,
             turn: Turn::default(),
             lines: Vec::new(),
+            srcs: Vec::new(),
             lines_for: None,
             spare_read: None,
             spare_stop: None,
@@ -7247,7 +7326,10 @@ impl Scheduler {
             Some(spare) if Arc::strong_count(&spare) == 1 && Arc::weak_count(&spare) == 0 => spare,
             _ => Arc::new(ReadView {
                 base_cursor,
+                here: 0,
+                mul: 0,
                 lines: Vec::new(),
+                srcs: Vec::new(),
             }),
         };
         let mut lines = core::mem::take(
@@ -7264,13 +7346,17 @@ impl Scheduler {
             let line = if self.lazy[j].read_at_readers.load(AtomicOrdering::Relaxed) {
                 self.turn_line(turn, j)
             } else {
-                None
+                NO_LINE
             };
             lines.push(line);
         }
         let fill = Arc::get_mut(&mut view).expect("a view nobody else holds");
         fill.base_cursor = base_cursor;
+        fill.here = turn.here;
+        fill.mul = turn.mul;
         fill.lines = lines;
+        fill.srcs.clear();
+        fill.srcs.extend_from_slice(&self.srcs);
         Some(view)
     }
 
@@ -7278,17 +7364,25 @@ impl Scheduler {
     /// [`Scheduler::read_line`], asked once per clock domain in a turn.
     /// The outer `None` is a runnable whose own position the forest cannot
     /// give, where neither view is built.
-    fn turn_line(&mut self, turn: TurnLines, j: usize) -> Option<ReadLine> {
+    fn turn_line(&mut self, turn: TurnLines, j: usize) -> u16 {
         let slot = self.lazy[j].domain;
-        if let Some(Some(line)) = self.lines.get(slot.index()) {
-            return *line;
+        let known = self.lines.get(slot.index()).copied().unwrap_or(NO_LINE);
+        if known != NO_LINE {
+            return known;
         }
         let ratio = self.ratios_of(turn.index).get(j).copied().flatten();
-        let line = self.read_line(slot, turn.osc, turn.here, turn.mul, ratio, turn.target);
-        if let Some(memo) = self.lines.get_mut(slot.index()) {
-            *memo = Some(line);
+        let src = self.read_line(slot, turn.osc, ratio, turn.target);
+        let Ok(k) = u16::try_from(self.srcs.len()) else {
+            return NO_LINE;
+        };
+        if k == NO_LINE {
+            return NO_LINE;
         }
-        line
+        self.srcs.push(src);
+        if let Some(memo) = self.lines.get_mut(slot.index()) {
+            *memo = k;
+        }
+        k
     }
 
     /// What [`Scheduler::turn_line`] needs of runnable `index`'s turn towards
@@ -7303,7 +7397,8 @@ impl Scheduler {
         let mul = self.forest.domain(domain).ok()?.units_per_tick();
         if self.lines_for != Some((index, target, here)) {
             self.lines.clear();
-            self.lines.resize(self.forest.domain_count(), None);
+            self.lines.resize(self.forest.domain_count(), NO_LINE);
+            self.srcs.clear();
             self.lines_for = Some((index, target, here));
         }
         Some(TurnLines {
@@ -7363,9 +7458,12 @@ impl Scheduler {
             Some(spare) if Arc::strong_count(&spare) == 1 && Arc::weak_count(&spare) == 0 => spare,
             _ => Arc::new(StopView {
                 base_cursor,
+                here: 0,
+                mul: 0,
                 limit: 0,
                 slots: Arc::clone(&slots),
                 lines: Vec::new(),
+                srcs: Vec::new(),
                 seen: Vec::new(),
                 stop: AtomicU64::new(u64::MAX),
             }),
@@ -7410,14 +7508,18 @@ impl Scheduler {
             let line = if places {
                 self.turn_line(turn, j)
             } else {
-                None
+                NO_LINE
             };
             lines.push(line);
         }
         let fill = Arc::get_mut(&mut view).expect("a view nobody else holds");
         fill.base_cursor = base_cursor;
         fill.limit = base_cursor.saturating_add(allowed);
+        fill.here = turn.here;
+        fill.mul = turn.mul;
         fill.lines = lines;
+        fill.srcs.clear();
+        fill.srcs.extend_from_slice(&self.srcs);
         fill.seen
             .resize_with(slots.len(), || AtomicU64::new(u64::MAX));
         fill.seen.truncate(slots.len());
@@ -7432,31 +7534,32 @@ impl Scheduler {
     /// One device's line in a runnable's read view. See
     /// [`Scheduler::read_view`] for the three cases.
     ///
-    /// `osc`, `here` and `mul` are the runnable's crystal, its position in
-    /// that crystal's units and its units per tick; `ratio` is its row of the
-    /// cached cross-tree table for this device.
+    /// `osc` is the runnable's crystal and `ratio` its row of the cached
+    /// cross-tree table for this device. A line on the runnable's own
+    /// crystal is kept as what it is drawn from, and drawn where it is used
+    /// ([`LineSrc::line`]), at the runnable's position in that crystal's
+    /// units and its units per tick.
     fn read_line(
         &self,
         slot: DomainId,
         osc: OscillatorId,
-        here: u64,
-        mul: u64,
         ratio: Option<Ratio>,
         target: GlobalTime,
-    ) -> Option<ReadLine> {
+    ) -> LineSrc {
+        self.line_src(slot, osc, ratio, target)
+            .unwrap_or(LineSrc::None)
+    }
+
+    fn line_src(
+        &self,
+        slot: DomainId,
+        osc: OscillatorId,
+        ratio: Option<Ratio>,
+        target: GlobalTime,
+    ) -> Option<LineSrc> {
         let slot_osc = self.forest.root_of(slot).ok()?;
         if slot_osc == osc {
-            let (base, rem, per) = self.forest.tick_line(slot, here).ok()?;
-            if per == 0 || mul == 0 {
-                return Some(ReadLine::flat(base));
-            }
-            return Some(ReadLine {
-                base,
-                rem,
-                num: mul,
-                den: per,
-                cap: u64::MAX,
-            });
+            return Some(LineSrc::Same(self.forest.tick_lines(slot).ok()?));
         }
         // The same test [`Scheduler::advance_undriven_trees`] makes, so that
         // a tree this calls undriven is one the round's close really does
@@ -7473,13 +7576,13 @@ impl Scheduler {
         let base = self.forest.ticks(slot).ok()?;
         let end = self.forest.units_at_global(slot_osc, target).ok()?;
         let cap = self.forest.ticks_at_units(slot, end).ok()?.max(base);
-        Some(ReadLine {
+        Some(LineSrc::Drawn(ReadLine {
             base,
             rem: 0,
             num: ratio.num,
             den: ratio.den,
             cap,
-        })
+        }))
     }
 
     /// Drop every live view. Between runnables the published position is the
