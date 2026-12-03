@@ -1821,12 +1821,17 @@ impl TickCursor {
 
     /// Drop the stop view, and return the tick the runnable was told to stop
     /// at during the call, if it was told one.
-    fn close_stops(&self) -> Option<u64> {
-        let view = self.inner.stop_view.lock().take()?;
-        match view.stop.load(AtomicOrdering::Relaxed) {
+    ///
+    /// The view comes back too, for the scheduler to fill again next turn.
+    fn close_stops(&self) -> (Option<u64>, Option<Arc<StopView>>) {
+        let Some(view) = self.inner.stop_view.lock().take() else {
+            return (None, None);
+        };
+        let stop = match view.stop.load(AtomicOrdering::Relaxed) {
             u64::MAX => None,
             at => Some(at),
-        }
+        };
+        (stop, Some(view))
     }
 
     /// Where this runnable stands in `lazy`'s clock domain when its own tick
@@ -1866,13 +1871,15 @@ impl TickCursor {
     }
 
     /// Install or drop the read view for one `run` call.
-    fn set_view(&self, view: Option<Arc<ReadView>>) {
-        *self.inner.view.lock() = view;
+    /// Returns the view it replaced.
+    fn set_view(&self, view: Option<Arc<ReadView>>) -> Option<Arc<ReadView>> {
+        let old = core::mem::replace(&mut *self.inner.view.lock(), view);
         // Written only while the runnable is not executing, as the view is.
         let views = self.inner.views.load(AtomicOrdering::Relaxed);
         self.inner
             .views
             .store(views.wrapping_add(1), AtomicOrdering::Relaxed);
+        old
     }
 
     /// `lazy`'s line in the read view installed now, with what
@@ -2150,6 +2157,18 @@ impl ReadLine {
         let need = (ahead * u128::from(self.den)).saturating_sub(u128::from(self.rem));
         Some(u64::try_from(need.div_ceil(u128::from(self.num))).unwrap_or(u64::MAX))
     }
+}
+
+/// A runnable's turn as [`Scheduler::turn_line`] places a device against it.
+#[derive(Debug, Clone, Copy)]
+struct TurnLines {
+    index: usize,
+    target: GlobalTime,
+    /// The runnable's crystal, its position in that crystal's units, and its
+    /// units per tick.
+    osc: OscillatorId,
+    here: u64,
+    mul: u64,
 }
 
 /// What turns a lazily-advanced device's event tick into the tick a runnable
@@ -4751,6 +4770,19 @@ pub struct Scheduler {
     /// so that [`Scheduler::stop_view`] does not take every slot's lock to
     /// ask what the scheduler did to it a moment before.
     turn: Turn,
+    /// The lines of the turn under way, indexed by clock domain, `None`
+    /// until one is asked for: what [`Scheduler::read_view`] and
+    /// [`Scheduler::stop_view`] both build from. Every slot on one domain has
+    /// the same line, and a board puts most of its devices on a handful of
+    /// domains. Good for the `(runnable, target, position)` in `lines_for`,
+    /// and emptied when that moves or a turn begins. Derived state.
+    lines: Vec<Option<Option<ReadLine>>>,
+    /// What `lines` was computed for.
+    lines_for: Option<(usize, GlobalTime, u64)>,
+    /// The read and stop views of the last turn, given back when it ended,
+    /// so that the next turn fills them rather than allocating its own.
+    spare_read: Option<Arc<ReadView>>,
+    spare_stop: Option<Arc<StopView>>,
     /// Per `(runnable, lazy slot)` in row-major order, how the two domains
     /// convert. Derived state, rebuilt when `clock_epoch` moves.
     ///
@@ -4896,6 +4928,10 @@ impl Scheduler {
             quantum_nanos,
             lazy_snapshot: None,
             turn: Turn::default(),
+            lines: Vec::new(),
+            lines_for: None,
+            spare_read: None,
+            spare_stop: None,
             ratios: Vec::new(),
             ratios_epoch: None,
             clock_epoch: 0,
@@ -5966,7 +6002,13 @@ impl Scheduler {
                 cursor.open_stops(view);
             }
             let used = runnable.run(budget);
-            let stop = if stops { cursor.close_stops() } else { None };
+            let stop = if stops {
+                let (stop, view) = cursor.close_stops();
+                self.spare_stop = view;
+                stop
+            } else {
+                None
+            };
             if coupled.all != 0 {
                 self.turns.can_yield.store(false, AtomicOrdering::Relaxed);
                 self.turns.yield_now.store(false, AtomicOrdering::Relaxed);
@@ -5974,7 +6016,7 @@ impl Scheduler {
                     signaller = Some(index);
                 }
             }
-            cursor.set_view(None);
+            self.spare_read = cursor.set_view(None);
             self.disarm_live_cursors(&cursor, armed);
             self.runnables[index].inner = Some(runnable);
             if used.ticks > allowed {
@@ -7187,6 +7229,10 @@ impl Scheduler {
     ///   where it was last published — what every read was before this
     ///   existed.
     fn read_view(&mut self, index: usize, target: GlobalTime) -> Option<Arc<ReadView>> {
+        // A new turn: what the last one worked out is not this one's, even
+        // where runnable, target and position are the same — a round of no
+        // length can apply a clock request at its close.
+        self.lines_for = None;
         if !self
             .lazy
             .iter()
@@ -7196,24 +7242,77 @@ impl Scheduler {
         }
         self.build_ratios();
         let domain = self.runnables[index].domain;
-        let osc = self.forest.root_of(domain).ok()?;
         let base_cursor = self.forest.ticks(domain).ok()?;
+        let mut view = match self.spare_read.take() {
+            Some(spare) if Arc::strong_count(&spare) == 1 && Arc::weak_count(&spare) == 0 => spare,
+            _ => Arc::new(ReadView {
+                base_cursor,
+                lines: Vec::new(),
+            }),
+        };
+        let mut lines = core::mem::take(
+            &mut Arc::get_mut(&mut view)
+                .expect("a view nobody else holds")
+                .lines,
+        );
+        lines.clear();
+        let Some(turn) = self.turn_lines(index, target) else {
+            self.spare_read = Some(view);
+            return None;
+        };
+        for j in 0..self.lazy.len() {
+            let line = if self.lazy[j].read_at_readers.load(AtomicOrdering::Relaxed) {
+                self.turn_line(turn, j)
+            } else {
+                None
+            };
+            lines.push(line);
+        }
+        let fill = Arc::get_mut(&mut view).expect("a view nobody else holds");
+        fill.base_cursor = base_cursor;
+        fill.lines = lines;
+        Some(view)
+    }
+
+    /// Slot `j`'s line for runnable `index`'s turn towards `target`:
+    /// [`Scheduler::read_line`], asked once per clock domain in a turn.
+    /// The outer `None` is a runnable whose own position the forest cannot
+    /// give, where neither view is built.
+    fn turn_line(&mut self, turn: TurnLines, j: usize) -> Option<ReadLine> {
+        let slot = self.lazy[j].domain;
+        if let Some(Some(line)) = self.lines.get(slot.index()) {
+            return *line;
+        }
+        let ratio = self.ratios_of(turn.index).get(j).copied().flatten();
+        let line = self.read_line(slot, turn.osc, turn.here, turn.mul, ratio, turn.target);
+        if let Some(memo) = self.lines.get_mut(slot.index()) {
+            *memo = Some(line);
+        }
+        line
+    }
+
+    /// What [`Scheduler::turn_line`] needs of runnable `index`'s turn towards
+    /// `target`, and the memo set for it: kept when it is already this
+    /// turn's — the stop view follows the read view — and emptied when not.
+    /// `None` for a runnable the forest cannot place, where neither view is
+    /// built.
+    fn turn_lines(&mut self, index: usize, target: GlobalTime) -> Option<TurnLines> {
+        let domain = self.runnables[index].domain;
         let here = self.forest.position(domain).ok()?;
+        let osc = self.forest.root_of(domain).ok()?;
         let mul = self.forest.domain(domain).ok()?.units_per_tick();
-        let ratios = self.ratios_of(index);
-        let lines = self
-            .lazy
-            .iter()
-            .enumerate()
-            .map(|(j, slot)| {
-                if !slot.read_at_readers.load(AtomicOrdering::Relaxed) {
-                    return None;
-                }
-                let ratio = ratios.get(j).copied().flatten();
-                self.read_line(slot.domain, osc, here, mul, ratio, target)
-            })
-            .collect();
-        Some(Arc::new(ReadView { base_cursor, lines }))
+        if self.lines_for != Some((index, target, here)) {
+            self.lines.clear();
+            self.lines.resize(self.forest.domain_count(), None);
+            self.lines_for = Some((index, target, here));
+        }
+        Some(TurnLines {
+            index,
+            target,
+            osc,
+            here,
+            mul,
+        })
     }
 
     /// The stop view runnable `index` carries through a `run` call that was
@@ -7255,17 +7354,35 @@ impl Scheduler {
         let slots = self.lazy_snapshot.clone()?;
         self.build_ratios();
         let domain = self.runnables[index].domain;
-        let osc = self.forest.root_of(domain).ok()?;
+        self.forest.root_of(domain).ok()?;
         let base_cursor = self.forest.ticks(domain).ok()?;
-        let here = self.forest.position(domain).ok()?;
-        let mul = self.forest.domain(domain).ok()?.units_per_tick();
-        let ratios = self.ratios_of(index);
+        self.forest.position(domain).ok()?;
+        self.forest.domain(domain).ok()?;
         let cursor = self.runnables[index].cursor.clone();
-        let lines = self
-            .lazy
-            .iter()
-            .enumerate()
-            .map(|(j, slot)| {
+        let mut view = match self.spare_stop.take() {
+            Some(spare) if Arc::strong_count(&spare) == 1 && Arc::weak_count(&spare) == 0 => spare,
+            _ => Arc::new(StopView {
+                base_cursor,
+                limit: 0,
+                slots: Arc::clone(&slots),
+                lines: Vec::new(),
+                seen: Vec::new(),
+                stop: AtomicU64::new(u64::MAX),
+            }),
+        };
+        let mut lines = core::mem::take(
+            &mut Arc::get_mut(&mut view)
+                .expect("a view nobody else holds")
+                .lines,
+        );
+        lines.clear();
+        let Some(turn) = self.turn_lines(index, target) else {
+            self.spare_stop = Some(view);
+            return None;
+        };
+        for j in 0..self.lazy.len() {
+            let slot = &self.lazy[j];
+            let places = {
                 // An event is worth stopping at only when the device armed
                 // it from where this runnable stood. Two kinds of device
                 // can: one caught up along this runnable's own cursor, and
@@ -7284,27 +7401,32 @@ impl Scheduler {
                 // a slot holds this cursor exactly when this turn armed it.
                 // The record of that is asked where there is one, and the
                 // slot itself — under its lock — where there is not.
-                let places = if self.turn.known {
+                if self.turn.known {
                     slot.read_at_readers.load(AtomicOrdering::Relaxed) || self.turn.armed(j)
                 } else {
                     slot.places_writes_for(&cursor)
-                };
-                if !places {
-                    return None;
                 }
-                let ratio = ratios.get(j).copied().flatten();
-                self.read_line(slot.domain, osc, here, mul, ratio, target)
-            })
-            .collect();
-        let seen = slots.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
-        Some(Arc::new(StopView {
-            base_cursor,
-            limit: base_cursor.saturating_add(allowed),
-            slots,
-            lines,
-            seen,
-            stop: AtomicU64::new(u64::MAX),
-        }))
+            };
+            let line = if places {
+                self.turn_line(turn, j)
+            } else {
+                None
+            };
+            lines.push(line);
+        }
+        let fill = Arc::get_mut(&mut view).expect("a view nobody else holds");
+        fill.base_cursor = base_cursor;
+        fill.limit = base_cursor.saturating_add(allowed);
+        fill.lines = lines;
+        fill.seen
+            .resize_with(slots.len(), || AtomicU64::new(u64::MAX));
+        fill.seen.truncate(slots.len());
+        for seen in &mut fill.seen {
+            *seen.get_mut() = u64::MAX;
+        }
+        *fill.stop.get_mut() = u64::MAX;
+        fill.slots = slots;
+        Some(view)
     }
 
     /// One device's line in a runnable's read view. See
@@ -7401,17 +7523,19 @@ impl Scheduler {
     /// exists (`ROADMAP.md` §15, invariant 3) this becomes derived state keyed
     /// on it, like every other cache.
     fn advance_undriven_trees(&mut self, to: GlobalTime) -> SchedResult<()> {
-        let mut driven: Vec<bool> = alloc::vec![false; self.forest.domain_count()];
-        // Indexed by oscillator, but sized by domains: a forest never has more
-        // oscillators than domains, and this avoids a second count.
-        for slot in &self.runnables {
-            if let Ok(osc) = self.forest.root_of(slot.domain) {
-                driven[osc.index()] = true;
-            }
-        }
-        let oscillators: Vec<OscillatorId> = self.forest.oscillators().collect();
-        for osc in oscillators {
-            if driven[osc.index()] || !self.forest.is_active(osc)? {
+        // Every round closes here, so nothing is allocated: a board has a
+        // handful of runnables, and asking each for its root is cheaper than
+        // the table this used to build.
+        let count = self.forest.oscillators().count();
+        for n in 0..count {
+            let Some(osc) = self.forest.oscillators().nth(n) else {
+                break;
+            };
+            let driven = self
+                .runnables
+                .iter()
+                .any(|slot| self.forest.root_of(slot.domain) == Ok(osc));
+            if driven || !self.forest.is_active(osc)? {
                 continue;
             }
             self.forest.advance_to_global(osc, to)?;
