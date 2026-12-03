@@ -784,10 +784,18 @@ pub(crate) mod single {
         use ::core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
         /// Claim `flag`, reporting whether it was **already** claimed.
+        ///
+        /// `SeqCst`, here and in [`release`], rather than the `Acquire` and
+        /// `Release` exclusion alone would need: `native_std`'s lock on a host
+        /// whose own mutex is a library call is this flag plus a waiter count
+        /// (`native_std::raw`), and a release followed by a read of that
+        /// count has to be ordered against a waiter's increment followed by
+        /// its claim. With anything weaker both can miss the other, and the
+        /// waiter sleeps beside a free lock.
         #[cfg(target_has_atomic = "8")]
         #[inline]
         pub(super) fn claim(flag: &AtomicBool) -> bool {
-            flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
                 .is_err()
         }
 
@@ -804,7 +812,7 @@ pub(crate) mod single {
         /// Release a claim taken by [`claim`].
         #[inline]
         pub(super) fn release(flag: &AtomicBool) {
-            flag.store(false, Ordering::Release);
+            flag.store(false, Ordering::SeqCst);
         }
 
         /// Take a share of `state`, or report that a writer holds it.
@@ -909,10 +917,10 @@ pub(crate) mod single {
     //    a target that cannot run two threads over this memory in the first
     //    place). At most one caller observes the transition false -> true, so
     //    at most one guard exists at a time.
-    //  * The claim is `Acquire` and the release is `Release`, so everything the
-    //    previous holder wrote through its guard happens-before everything the
-    //    next holder reads. Without that ordering the exclusion would be real
-    //    and the data still racy.
+    //  * The claim and the release are both `SeqCst` — at least `Acquire` and
+    //    `Release` — so everything the previous holder wrote through its guard
+    //    happens-before everything the next holder reads. Without that
+    //    ordering the exclusion would be real and the data still racy.
     //
     // An earlier version of this argument rested on "single-threaded by
     // construction" — selection, structure, and a thread-id tripwire — and it
@@ -1447,9 +1455,266 @@ pub mod native_std {
     /// Poisoning is dropped on the floor; see the module documentation of
     /// [`crate::core::sync`]. A panic while a device lock is held leaves the
     /// device in whatever state it reached, exactly as it does under `single`.
+    ///
+    /// # What an uncontended acquisition costs
+    ///
+    /// Nearly every acquisition in this crate is uncontended — the
+    /// deterministic round runs one runnable at a time, and a device's lock
+    /// is taken by whichever core is accessing it — so that is the case the
+    /// lock is built for. Where the host's own mutex already takes an
+    /// uncontended lock with one compare-and-swap in user space (a futex on
+    /// Linux, an SRW lock on Windows, `memory.atomic.wait32` on threaded
+    /// wasm) it is the host's. On Apple hosts `std::sync::Mutex` is
+    /// `pthread_mutex_lock` and `pthread_mutex_unlock`, two calls into a
+    /// system library whatever the contention, and they were a quarter of
+    /// the host time of a board whose two cores hand a word to each other
+    /// for ever (`benches/rp2350_realtime.rs`, `perf_pingpong`). There the
+    /// lock is a flag claimed with one compare-and-swap, and the host's
+    /// mutex and condition variable are touched only by a thread that found
+    /// the flag taken (the private `raw` module beside this type).
     pub struct Mutex<T: ?Sized> {
         rank: LockRank,
-        inner: std::sync::Mutex<T>,
+        inner: raw::Lock<T>,
+    }
+
+    /// The exclusion under [`Mutex`]: the host's own mutex, with poisoning
+    /// dropped on the floor.
+    #[cfg(not(target_vendor = "apple"))]
+    mod raw {
+        use ::core::ops::{Deref, DerefMut};
+        use std::sync::{PoisonError, TryLockError};
+
+        pub(super) struct Lock<T: ?Sized>(std::sync::Mutex<T>);
+
+        impl<T> Lock<T> {
+            pub(super) const fn new(value: T) -> Lock<T> {
+                Lock(std::sync::Mutex::new(value))
+            }
+
+            pub(super) fn into_inner(self) -> T {
+                self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
+            }
+        }
+
+        impl<T: ?Sized> Lock<T> {
+            #[inline]
+            pub(super) fn lock(&self) -> Guard<'_, T> {
+                Guard(self.0.lock().unwrap_or_else(PoisonError::into_inner))
+            }
+
+            #[inline]
+            pub(super) fn try_lock(&self) -> Option<Guard<'_, T>> {
+                match self.0.try_lock() {
+                    Ok(inner) => Some(Guard(inner)),
+                    Err(TryLockError::Poisoned(poison)) => Some(Guard(poison.into_inner())),
+                    Err(TryLockError::WouldBlock) => None,
+                }
+            }
+
+            pub(super) fn get_mut(&mut self) -> &mut T {
+                self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
+            }
+        }
+
+        pub(super) struct Guard<'a, T: ?Sized>(std::sync::MutexGuard<'a, T>);
+
+        impl<T: ?Sized> Deref for Guard<'_, T> {
+            type Target = T;
+
+            #[inline]
+            fn deref(&self) -> &T {
+                &self.0
+            }
+        }
+
+        impl<T: ?Sized> DerefMut for Guard<'_, T> {
+            #[inline]
+            fn deref_mut(&mut self) -> &mut T {
+                &mut self.0
+            }
+        }
+    }
+
+    /// The exclusion under [`Mutex`] on a host whose own mutex is a library
+    /// call even when nobody else wants the lock: a flag, and somewhere to
+    /// sleep for a thread that found it taken.
+    ///
+    /// The flag and the value it guards are `single`'s lock, used through
+    /// `try_lock` alone — the one acquisition of it that neither waits nor
+    /// panics — so the exclusion, and the only `unsafe` behind it, are that
+    /// module's and are argued there. What this adds is the waiting, in safe
+    /// code:
+    ///
+    /// * a thread that finds the flag taken counts itself in `waiters`,
+    ///   takes `park`, and sleeps on `wake` until a claim succeeds;
+    /// * a guard that drops lets the flag go and then, if `waiters` is not
+    ///   zero, takes `park` and wakes one sleeper.
+    ///
+    /// **No wake-up is lost.** The four operations that matter are all
+    /// `SeqCst` — the waiter's increment and then its claim, the releaser's
+    /// store and then its read of the count — so they have one order, and in
+    /// it either the releaser reads a count the waiter has already raised,
+    /// or the waiter's claim comes after the release and succeeds (or finds
+    /// the flag taken again by a third thread, whose own release is then
+    /// later than the increment, and the argument repeats). A releaser that
+    /// read a raised count wakes under `park`, which the waiter holds from
+    /// before its claim until it is asleep: the wake cannot fall between the
+    /// failed claim and the sleep.
+    ///
+    /// Barging is allowed: a thread arriving as the lock is released may
+    /// take it ahead of one that was woken, which then sleeps again. That is
+    /// what `pthread_mutex` does by default too, and nothing in this crate
+    /// holds a lock for long enough to starve anybody.
+    #[cfg(target_vendor = "apple")]
+    mod raw {
+        use crate::core::sync::{LockRank, single};
+        use ::core::ops::{Deref, DerefMut};
+        use ::core::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Condvar, PoisonError};
+
+        /// How many times a thread that found the flag taken looks again
+        /// before it goes to sleep. The holder is inside a critical section
+        /// that is a handful of loads and stores nearly everywhere in this
+        /// crate, so it has usually let go by then.
+        const SPINS: u32 = 64;
+
+        /// Where a thread sleeps, and how one is woken.
+        struct Parking {
+            /// How many threads are between counting themselves in and
+            /// having claimed the flag.
+            waiters: AtomicU32,
+            park: std::sync::Mutex<()>,
+            wake: Condvar,
+        }
+
+        impl Parking {
+            /// The flag has just been let go: wake a sleeper, if there is
+            /// one.
+            #[inline]
+            fn released(&self) {
+                if self.waiters.load(Ordering::SeqCst) != 0 {
+                    self.wake_one();
+                }
+            }
+
+            #[cold]
+            fn wake_one(&self) {
+                let _parked = self.park.lock().unwrap_or_else(PoisonError::into_inner);
+                self.wake.notify_one();
+            }
+        }
+
+        pub(super) struct Lock<T: ?Sized> {
+            parking: Parking,
+            /// At [`LockRank::UNCHECKED`]: the rank is the outer lock's
+            /// business and is entered there.
+            cell: single::Mutex<T>,
+        }
+
+        impl<T> Lock<T> {
+            pub(super) const fn new(value: T) -> Lock<T> {
+                Lock {
+                    parking: Parking {
+                        waiters: AtomicU32::new(0),
+                        park: std::sync::Mutex::new(()),
+                        wake: Condvar::new(),
+                    },
+                    cell: single::Mutex::with_rank(LockRank::UNCHECKED, value),
+                }
+            }
+
+            pub(super) fn into_inner(self) -> T {
+                self.cell.into_inner()
+            }
+        }
+
+        impl<T: ?Sized> Lock<T> {
+            #[inline]
+            pub(super) fn lock(&self) -> Guard<'_, T> {
+                match self.cell.try_lock() {
+                    Some(held) => Guard {
+                        held,
+                        _released: Released(&self.parking),
+                    },
+                    None => self.lock_contended(),
+                }
+            }
+
+            /// Somebody holds the flag: look again a few times, then sleep
+            /// until a claim succeeds.
+            #[cold]
+            fn lock_contended(&self) -> Guard<'_, T> {
+                for _ in 0..SPINS {
+                    ::core::hint::spin_loop();
+                    if let Some(guard) = self.try_lock() {
+                        return guard;
+                    }
+                }
+                let parking = &self.parking;
+                parking.waiters.fetch_add(1, Ordering::SeqCst);
+                let mut parked = parking.park.lock().unwrap_or_else(PoisonError::into_inner);
+                let held = loop {
+                    if let Some(held) = self.cell.try_lock() {
+                        break held;
+                    }
+                    parked = parking
+                        .wake
+                        .wait(parked)
+                        .unwrap_or_else(PoisonError::into_inner);
+                };
+                drop(parked);
+                parking.waiters.fetch_sub(1, Ordering::SeqCst);
+                Guard {
+                    held,
+                    _released: Released(parking),
+                }
+            }
+
+            #[inline]
+            pub(super) fn try_lock(&self) -> Option<Guard<'_, T>> {
+                Some(Guard {
+                    held: self.cell.try_lock()?,
+                    _released: Released(&self.parking),
+                })
+            }
+
+            pub(super) fn get_mut(&mut self) -> &mut T {
+                self.cell.get_mut()
+            }
+        }
+
+        /// Fields drop in the order they are declared: the flag is let go
+        /// (`held`), and then a sleeper is woken (`_released`).
+        pub(super) struct Guard<'a, T: ?Sized> {
+            held: single::MutexGuard<'a, T>,
+            _released: Released<'a>,
+        }
+
+        /// Dropped immediately after the flag is let go.
+        struct Released<'a>(&'a Parking);
+
+        impl Drop for Released<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.released();
+            }
+        }
+
+        impl<T: ?Sized> Deref for Guard<'_, T> {
+            type Target = T;
+
+            #[inline]
+            fn deref(&self) -> &T {
+                &self.held
+            }
+        }
+
+        impl<T: ?Sized> DerefMut for Guard<'_, T> {
+            #[inline]
+            fn deref_mut(&mut self) -> &mut T {
+                &mut self.held
+            }
+        }
     }
 
     impl<T> Mutex<T> {
@@ -1462,15 +1727,13 @@ pub mod native_std {
         pub const fn with_rank(rank: LockRank, value: T) -> Mutex<T> {
             Mutex {
                 rank,
-                inner: std::sync::Mutex::new(value),
+                inner: raw::Lock::new(value),
             }
         }
 
         /// Consumes the lock and returns the protected value.
         pub fn into_inner(self) -> T {
-            self.inner
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
+            self.inner.into_inner()
         }
     }
 
@@ -1486,10 +1749,11 @@ pub mod native_std {
         ///
         /// In debug builds, if the rank order is violated. A deadlock caught on
         /// this backend is a deadlock caught for all of them.
+        #[inline]
         pub fn lock(&self) -> MutexGuard<'_, T> {
             let rank = self.rank.enter();
             MutexGuard {
-                inner: self.inner.lock().unwrap_or_else(PoisonError::into_inner),
+                inner: self.inner.lock(),
                 _rank: rank,
                 _not_send: PhantomData,
             }
@@ -1498,11 +1762,7 @@ pub mod native_std {
         /// Acquires the lock, or returns `None` if it is held.
         pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
             let rank = self.rank.enter_nonblocking();
-            let inner = match self.inner.try_lock() {
-                Ok(inner) => inner,
-                Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
-                Err(TryLockError::WouldBlock) => return None,
-            };
+            let inner = self.inner.try_lock()?;
             Some(MutexGuard {
                 inner,
                 _rank: rank,
@@ -1512,7 +1772,7 @@ pub mod native_std {
 
         /// Borrows the value directly, given exclusive access to the lock.
         pub fn get_mut(&mut self) -> &mut T {
-            self.inner.get_mut().unwrap_or_else(PoisonError::into_inner)
+            self.inner.get_mut()
         }
     }
 
@@ -1541,7 +1801,8 @@ pub mod native_std {
 
     /// Exclusive access to the value inside a [`Mutex`], released on drop.
     pub struct MutexGuard<'a, T: ?Sized> {
-        inner: std::sync::MutexGuard<'a, T>,
+        // Declared first, so that the lock is let go before its rank is.
+        inner: raw::Guard<'a, T>,
         _rank: RankGuard,
         _not_send: PhantomData<*const ()>,
     }
@@ -2822,6 +3083,33 @@ mod tests {
                 handle.join();
             }
             assert_eq!(*counter.lock(), 16_000);
+        }
+
+        /// A holder that keeps the lock far longer than a waiter spins, so
+        /// that every waiter goes to sleep — the path an uncontended run never
+        /// takes — and every one of them must be woken.
+        #[test]
+        fn waiters_that_went_to_sleep_are_all_woken() {
+            let counter = Arc::new(native_std::Mutex::new(0u64));
+            for _ in 0..20 {
+                let held = counter.lock();
+                let waiters: Vec<_> = (0..4)
+                    .map(|_| {
+                        let counter = Arc::clone(&counter);
+                        thread::spawn(move || {
+                            for _ in 0..100 {
+                                *counter.lock() += 1;
+                            }
+                        })
+                    })
+                    .collect();
+                thread::sleep(std::time::Duration::from_millis(2));
+                drop(held);
+                for waiter in waiters {
+                    waiter.join().expect("a waiter panicked");
+                }
+            }
+            assert_eq!(*counter.lock(), 20 * 4 * 100);
         }
 
         #[test]
