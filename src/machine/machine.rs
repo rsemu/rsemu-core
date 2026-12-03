@@ -330,6 +330,10 @@ impl LazyDevice for LazyAdapter {
     fn sampled_every_cycle(&self) -> bool {
         self.inner.sampled_every_cycle()
     }
+
+    fn quiet_between_events(&self) -> bool {
+        self.inner.quiet_between_events()
+    }
 }
 
 /// A realized machine: spaces, clocks, wires and devices, ready to run.
@@ -530,6 +534,11 @@ impl Machine {
     /// handler pushes runs before the next device is touched, in the order it
     /// was pushed.
     pub fn reset(&mut self, kind: ResetKind) {
+        // Every lazily advanced device from where a round's close that left
+        // none behind would have it (`Scheduler::sync_lazy_devices`): a reset
+        // that keeps a counter running counts on from there. Ignored for the
+        // reason the clock requests below are.
+        let _ = self.sched.sync_every_lazy_device();
         for i in 0..self.devices.len() {
             let device = Arc::clone(&self.devices[i].device);
             device.reset(kind);
@@ -544,6 +553,7 @@ impl Machine {
         // where a caller can see it.
         let _ = self.sched.apply_clock_requests();
         self.sweep();
+        self.sched.lazy_events_moved();
     }
 
     /// Tell every device that a debugger has stopped the machine, or let it go.
@@ -980,6 +990,9 @@ impl Machine {
     ///
     /// Whatever a device's `save` reports, or a duplicate instance path.
     pub fn save(&self) -> Result<Vec<u8>> {
+        // A device a round's close passed by is saved where one caught up at
+        // every close would stand (`Scheduler::sync_lazy_devices`).
+        self.sched.sync_every_lazy_device()?;
         let mut w = StateWriter::new(self.shape.clone());
         for entry in &self.devices {
             let mut chunk = w.chunk(&entry.path, entry.class.name, entry.class.version)?;

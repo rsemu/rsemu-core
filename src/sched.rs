@@ -2608,6 +2608,18 @@ pub trait LazyDevice: Send + Sync {
     fn sampled_every_cycle(&self) -> bool {
         false
     }
+
+    /// Whether a round's close may leave this device where it stands when
+    /// nothing has reached it during the round and no event of its own is
+    /// due — see [`Scheduler::sync_lazy_devices`], which states the contract,
+    /// and [`crate::core::device::Device::quiet_between_events`], which is
+    /// where a device declares it.
+    ///
+    /// Default false: such a device is caught up at every round's close, as
+    /// every device always was.
+    fn quiet_between_events(&self) -> bool {
+        false
+    }
 }
 
 /// Why a device is being accessed.
@@ -3157,6 +3169,19 @@ struct LazySlot {
     /// ([`LazyHandle::ends_runs`]): the mode it was made in, which never
     /// changes.
     ends_runs: bool,
+    /// The device said it may be left behind by a round's close
+    /// ([`LazyDevice::quiet_between_events`]). Asked once, at registration.
+    quiet: bool,
+    /// The device's next event as the scheduler last read it, `u64::MAX` for
+    /// none: what a round's close and [`Scheduler::lazy_deadline`] go by for
+    /// a quiet device nothing has reached since. Derived state, in no
+    /// snapshot.
+    event: AtomicU64,
+    /// Something may have moved `event` since it was read: the device was
+    /// reached by an access, a wire, a catch-up or a reset, or said its event
+    /// moved ([`LazyHandle::event_moved`]). Set by everything that can, and
+    /// cleared only by the round's close that reads the event again.
+    dirty: AtomicBool,
 }
 
 impl LazySlot {
@@ -3213,6 +3238,56 @@ impl LazySlot {
         let mark = self.touched.load(AtomicOrdering::Relaxed);
         self.touched
             .store(mark | touch_bit(self.id), AtomicOrdering::Relaxed);
+        self.dirty.store(true, AtomicOrdering::Relaxed);
+    }
+
+    /// Whether a round's close may pass this device by: it is quiet, nothing
+    /// has reached it since its event was last read, and that event is not
+    /// due by `reached` ([`Scheduler::sync_lazy_devices`]).
+    fn may_pass(&self, forest: &ClockForest, reached: GlobalTime) -> bool {
+        if !self.quiet || self.dirty.load(AtomicOrdering::Relaxed) {
+            return false;
+        }
+        let event = self.event.load(AtomicOrdering::Relaxed);
+        event == u64::MAX
+            || forest
+                .global_time_of_tick(self.domain, event)
+                .is_ok_and(|at| at > reached)
+    }
+
+    /// A round's close has read the device's next event, with nothing left
+    /// to happen to it before the next round.
+    fn closed(&self, event: Option<u64>) {
+        self.event
+            .store(event.unwrap_or(u64::MAX), AtomicOrdering::Relaxed);
+        self.dirty.store(false, AtomicOrdering::Relaxed);
+    }
+
+    /// The invariant a quiet device that a round's close passed by is held
+    /// to, checked in debug builds: its event is the one last read. A device
+    /// that fails this changed its event without anything telling the
+    /// scheduler — no access through its handle or link, no
+    /// [`LazyHandle::event_moved`] — and would have its event delivered late,
+    /// or not bound a round it should end.
+    #[cfg(debug_assertions)]
+    fn check_passed(&self) {
+        let event = self
+            .state
+            .lock()
+            .device
+            .as_ref()
+            .map(|d| d.next_event_tick().unwrap_or(u64::MAX));
+        if let Some(event) = event {
+            let cached = self.event.load(AtomicOrdering::Relaxed);
+            assert_eq!(
+                event, cached,
+                "lazily advanced device {:?} declares itself quiet between events, and its next \
+                 event moved from {cached} to {event} with nothing telling the scheduler: an \
+                 access must reach it through its handle or link, or it must call \
+                 `LazyHandle::event_moved`",
+                self.id
+            );
+        }
     }
 
     /// Records where the slot's domain has got to.
@@ -3233,6 +3308,20 @@ impl LazySlot {
     fn unsee(&self) {
         if let Some(gate) = &self.state.lock().gate {
             gate.seen_valid.store(false, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// A round's close has read `event` as the device's next one: a link
+    /// marks the device again only when an access leaves it with another
+    /// ([`LazyLink::settle`]), which is what keeps [`LazySlot::dirty`] true
+    /// to its word for a device that is caught up through its link without
+    /// the slot. The next `run` call that builds a stop view starts from
+    /// nothing seen, as it always did.
+    fn note_closed(state: &LazyState, event: Option<u64>) {
+        if let Some(gate) = &state.gate {
+            gate.seen
+                .store(event.unwrap_or(u64::MAX), AtomicOrdering::Relaxed);
+            gate.seen_valid.store(true, AtomicOrdering::Relaxed);
         }
     }
 
@@ -3367,7 +3456,9 @@ impl LazySlot {
             }
             if target <= from {
                 let event = if EVENT {
-                    device.next_event_tick()
+                    let event = device.next_event_tick();
+                    Self::note_closed(&state, event);
+                    event
                 } else {
                     None
                 };
@@ -3377,6 +3468,7 @@ impl LazySlot {
                 return Ok((from, event));
             }
             state.vacate();
+            self.dirty.store(true, AtomicOrdering::Relaxed);
             let device = state.device.take().expect("borrowed successfully above");
             break (device, from, target);
         };
@@ -3410,6 +3502,9 @@ impl LazySlot {
         {
             let mut state = self.state.lock();
             state.device = Some(device);
+            if EVENT {
+                Self::note_closed(&state, event);
+            }
             if LINKED {
                 self.freshen(&state, to);
             }
@@ -3515,6 +3610,7 @@ impl LazySlot {
                 return Ok(from);
             }
             state.vacate();
+            self.dirty.store(true, AtomicOrdering::Relaxed);
             let device = state.device.take().expect("borrowed successfully above");
             break (device, from);
         };
@@ -5102,6 +5198,7 @@ impl Scheduler {
         // position either way, since nothing has been simulated yet.
         let present = self.forest.ticks(domain).unwrap_or(0);
         let contended = self.contended();
+        let quiet = device.quiet_between_events();
         self.lazy.push(Arc::new(LazySlot {
             id,
             domain,
@@ -5116,6 +5213,9 @@ impl Scheduler {
             readers: Arc::clone(&self.readers),
             touched: Arc::clone(&self.touched),
             ends_runs: self.config.mode == ThreadingMode::Deterministic,
+            quiet,
+            event: AtomicU64::new(u64::MAX),
+            dirty: AtomicBool::new(true),
         }));
         self.lazy_snapshot = None;
         self.tree_slots = None;
@@ -5354,6 +5454,47 @@ impl Scheduler {
     /// delivering it here is what an event dispatcher already does for a
     /// queued one ([`Scheduler::sync_to_tick`]), for the same reason.
     ///
+    /// # A device with no business at the close is passed by
+    ///
+    /// Not every device is caught up here. One that **declared itself quiet
+    /// between events** ([`LazyDevice::quiet_between_events`]) is left where
+    /// it stands when all three hold:
+    ///
+    /// * nothing reached it since its event was last read here — no guest
+    ///   access through its handle or link, no wire into it, no catch-up from
+    ///   a runnable's cursor, no [`LazyHandle::event_moved`], no reset or
+    ///   restored snapshot;
+    /// * its next event, as last read, is not due by [`Scheduler::reached`];
+    /// * it did not decline (the default declines).
+    ///
+    /// It is caught up instead by whatever reaches it next — an access, its
+    /// event bounding a round, [`Scheduler::sync_every_lazy_device`] before a
+    /// snapshot or a reset — over the whole interval in one walk where it
+    /// would have taken one a round. What a device promises by declaring is
+    /// what makes that the same thing:
+    ///
+    /// 1. **Nothing outside it moves between its events.** `advance_to` to a
+    ///    tick short of its next event drives no wire and no pin it was not
+    ///    already driving, touches no memory and no other device, asks for no
+    ///    clock, and changes nothing another component reads without
+    ///    catching it up first.
+    /// 2. **Advancing composes.** Two catch-ups to `a` and then `b` leave it
+    ///    exactly as one to `b` does, when no event of its own lies between:
+    ///    no remainder rounded per call, nothing sampled from outside at the
+    ///    moment of the call.
+    /// 3. **Its event moves only through the scheduler.** An access reaches
+    ///    it through its [`LazyHandle`] or [`LazyLink`] (whose
+    ///    [`LazyLink::settle`] reports an event that changed), a wire through
+    ///    [`LazyLink::sync_marked`], anything else through
+    ///    [`LazyHandle::event_moved`].
+    ///
+    /// The third is checked: a debug build asserts, for every device the
+    /// close passes by, that its event is still the one last read. The first
+    /// two are the device's word, given per class after reading what its
+    /// `advance_to` does; a device that has not given it is caught up here
+    /// every round as every device always was, so a new device cannot break
+    /// this by saying nothing.
+    ///
     /// # Errors
     ///
     /// [`SchedError::Clock`] for a domain the forest does not know,
@@ -5361,18 +5502,56 @@ impl Scheduler {
     /// the stack, or [`SchedError::NonMonotonicDevice`].
     pub fn sync_lazy_devices(&self) -> SchedResult<()> {
         for (index, slot) in self.lazy.iter().enumerate() {
-            let id = LazyId(index as u32);
-            let present = self.forest.ticks(slot.domain)?;
-            let mut last = None;
-            let stands = loop {
-                let (at, event) = slot.sync_with_event(id, present)?;
-                if at >= present || Some(at) == last {
-                    break (at, event);
-                }
-                last = Some(at);
-            };
-            self.deliver_due_events(id, slot, stands)?;
+            if slot.may_pass(&self.forest, self.reached) {
+                #[cfg(debug_assertions)]
+                slot.check_passed();
+                continue;
+            }
+            self.visit_lazy(LazyId(index as u32), slot)?;
         }
+        Ok(())
+    }
+
+    /// [`Scheduler::sync_lazy_devices`] passing nobody by: every
+    /// lazily-advanced device caught up to the present.
+    ///
+    /// What a snapshot is taken after and what a reset starts from, so that
+    /// a device a round's close left behind is saved, hashed and reset where
+    /// one caught up every round would be.
+    ///
+    /// # Errors
+    ///
+    /// As [`Scheduler::sync_lazy_devices`].
+    pub fn sync_every_lazy_device(&self) -> SchedResult<()> {
+        for (index, slot) in self.lazy.iter().enumerate() {
+            self.visit_lazy(LazyId(index as u32), slot)?;
+        }
+        Ok(())
+    }
+
+    /// Something outside the scheduler's sight may have moved every
+    /// lazily-advanced device's next event — a machine reset, a restored
+    /// snapshot — so the next round's close reads all of them again.
+    pub fn lazy_events_moved(&self) {
+        for slot in &self.lazy {
+            slot.dirty.store(true, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// One device at a round's close: caught up to the present, then through
+    /// every event of its own that is due, and its next event noted.
+    fn visit_lazy(&self, id: LazyId, slot: &LazySlot) -> SchedResult<()> {
+        let present = self.forest.ticks(slot.domain)?;
+        let mut last = None;
+        let stands = loop {
+            let (at, event) = slot.sync_with_event(id, present)?;
+            if at >= present || Some(at) == last {
+                break (at, event);
+            }
+            last = Some(at);
+        };
+        let event = self.deliver_due_events(id, slot, stands)?;
+        slot.closed(event);
         Ok(())
     }
 
@@ -5391,35 +5570,43 @@ impl Scheduler {
     /// what the first turn of the walk would otherwise take the slot's lock
     /// twice to ask again. Nearly every device has no event due, so nearly
     /// every walk ends on that answer.
+    ///
+    /// Returns the device's next event as the walk leaves it.
     fn deliver_due_events(
         &self,
         id: LazyId,
         slot: &LazySlot,
         stands: (u64, Option<u64>),
-    ) -> SchedResult<()> {
+    ) -> SchedResult<Option<u64>> {
         let mut known = Some(stands);
-        loop {
+        let mut walked = false;
+        let last = loop {
             let (from, event) = match known.take() {
                 Some(stands) => stands,
                 None => {
                     let event = slot.next_event_tick();
                     if event.is_none() {
-                        break;
+                        break None;
                     }
                     (slot.current_tick(id)?, event)
                 }
             };
             let Some(tick) = event else {
-                break;
+                break None;
             };
             if tick <= from || self.forest.global_time_of_tick(slot.domain, tick)? > self.reached {
-                break;
+                break event;
             }
+            walked = true;
             if slot.sync_to_tick(id, tick)? <= from {
-                break;
+                break slot.next_event_tick();
             }
+        };
+        if walked {
+            // The catch-up noted the event it left; the walk has moved it.
+            LazySlot::note_closed(&slot.state.lock(), last);
         }
-        Ok(())
+        Ok(last)
     }
 
     /// The earliest instant at which some lazily-advanced device's own next
@@ -5440,7 +5627,14 @@ impl Scheduler {
     pub fn lazy_deadline(&self) -> Option<GlobalTime> {
         let mut best: Option<GlobalTime> = None;
         for slot in &self.lazy {
-            let Some(tick) = slot.next_event_tick() else {
+            // A quiet device nothing has reached since the last close is
+            // where that close read it ([`Scheduler::sync_lazy_devices`]).
+            let event = if slot.quiet && !slot.dirty.load(AtomicOrdering::Relaxed) {
+                Some(slot.event.load(AtomicOrdering::Relaxed)).filter(|&e| e != u64::MAX)
+            } else {
+                slot.next_event_tick()
+            };
+            let Some(tick) = event else {
                 continue;
             };
             let Ok(at) = self.forest.global_time_of_tick(slot.domain, tick) else {
@@ -7481,6 +7675,8 @@ impl Scheduler {
         self.reached = snapshot.reached;
         self.cursor = snapshot.cursor;
         self.publish_lazy_positions();
+        // Every device has just been loaded from the snapshot.
+        self.lazy_events_moved();
         // A restored machine is at whatever instant its snapshot says. Keeping
         // the old anchor would make the first accelerated round jump by the
         // difference between the two, in whichever direction.
@@ -9708,6 +9904,127 @@ mod tests {
         // what makes a `$2002` read see the right vblank flag.
         let at = sched.sync_for_access(dev, AccessKind::Guest).unwrap();
         assert_eq!(at, cpu_ticks * 3);
+    }
+
+    // -- what a round's close passes by -------------------------------------
+
+    /// A device whose numbers a test can read and move from outside, and
+    /// which says whether it is quiet between events.
+    #[derive(Debug, Default)]
+    struct Watched {
+        tick: AtomicU64,
+        /// `u64::MAX` for none. Cleared when the device reaches it.
+        event: AtomicU64,
+        advances: AtomicU32,
+    }
+
+    #[derive(Debug)]
+    struct WatchedDevice(Arc<Watched>, bool);
+
+    impl LazyDevice for WatchedDevice {
+        fn current_tick(&self) -> u64 {
+            self.0.tick.load(AtomicOrdering::Relaxed)
+        }
+        fn advance_to(&mut self, tick: u64) {
+            let w = &self.0;
+            assert!(tick >= w.tick.load(AtomicOrdering::Relaxed));
+            w.tick.store(tick, AtomicOrdering::Relaxed);
+            w.advances.fetch_add(1, AtomicOrdering::Relaxed);
+            if tick >= w.event.load(AtomicOrdering::Relaxed) {
+                w.event.store(u64::MAX, AtomicOrdering::Relaxed);
+            }
+        }
+        fn next_event_tick(&self) -> Option<u64> {
+            Some(self.0.event.load(AtomicOrdering::Relaxed)).filter(|&e| e != u64::MAX)
+        }
+        fn quiet_between_events(&self) -> bool {
+            self.1
+        }
+    }
+
+    fn watched(sched: &mut Scheduler, domain: DomainId, quiet: bool) -> (LazyId, Arc<Watched>) {
+        let w = Arc::new(Watched {
+            event: AtomicU64::new(u64::MAX),
+            ..Watched::default()
+        });
+        let id = sched.add_lazy_device(domain, Box::new(WatchedDevice(Arc::clone(&w), quiet)));
+        (id, w)
+    }
+
+    /// One round and its close, as `Machine::run_quantum` runs them.
+    fn round(sched: &mut Scheduler) {
+        sched.run_quantum().unwrap();
+        sched.sync_lazy_devices().unwrap();
+    }
+
+    #[test]
+    fn a_round_close_passes_a_quiet_device_by_until_something_reaches_it() {
+        let (mut sched, cpu, ppu) = nes_scheduler();
+        sched.add_runnable(cpu, Box::new(Cpu::default()));
+        let (quiet, q) = watched(&mut sched, ppu, true);
+        let (_, loud) = watched(&mut sched, ppu, false);
+        // The first close reads every device: nothing has been read yet.
+        round(&mut sched);
+        let (q_at, loud_advances) = (
+            q.tick.load(AtomicOrdering::Relaxed),
+            loud.advances.load(AtomicOrdering::Relaxed),
+        );
+        assert_eq!(q_at, sched.forest().ticks(ppu).unwrap());
+        for _ in 0..3 {
+            round(&mut sched);
+        }
+        // The device that said nothing is caught up at every close, as it
+        // always was; the quiet one is where the first close left it.
+        assert_eq!(
+            loud.advances.load(AtomicOrdering::Relaxed),
+            loud_advances + 3
+        );
+        assert_eq!(q.tick.load(AtomicOrdering::Relaxed), q_at);
+        // An access reaches it, and it is where the access is.
+        let handle = sched.lazy_handle(quiet).unwrap();
+        let present = sched.forest().ticks(ppu).unwrap();
+        assert_eq!(handle.sync(AccessKind::Guest).unwrap(), present);
+        // A snapshot or a reset starts from every device caught up.
+        round(&mut sched);
+        round(&mut sched);
+        assert!(q.tick.load(AtomicOrdering::Relaxed) < sched.forest().ticks(ppu).unwrap());
+        sched.sync_every_lazy_device().unwrap();
+        assert_eq!(
+            q.tick.load(AtomicOrdering::Relaxed),
+            sched.forest().ticks(ppu).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_quiet_device_still_has_its_event_bound_a_round_and_delivered() {
+        let (mut sched, cpu, ppu) = nes_scheduler();
+        sched.add_runnable(cpu, Box::new(Cpu::default()));
+        let (quiet, q) = watched(&mut sched, ppu, true);
+        round(&mut sched);
+        round(&mut sched);
+        // An event a quarter of a round ahead, which the device says it took
+        // on, as a write through its handle would.
+        let event = sched.forest().ticks(ppu).unwrap() + 1_000;
+        q.event.store(event, AtomicOrdering::Relaxed);
+        sched.lazy_handle(quiet).unwrap().event_moved();
+        round(&mut sched);
+        // The round ended on it and its close delivered it.
+        assert_eq!(q.tick.load(AtomicOrdering::Relaxed), event);
+        assert_eq!(q.event.load(AtomicOrdering::Relaxed), u64::MAX);
+        assert!(sched.forest().ticks(ppu).unwrap() <= event);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "declares itself quiet between events")]
+    fn a_quiet_device_whose_event_moves_behind_the_schedulers_back_is_caught() {
+        let (mut sched, cpu, ppu) = nes_scheduler();
+        sched.add_runnable(cpu, Box::new(Cpu::default()));
+        let (_, q) = watched(&mut sched, ppu, true);
+        round(&mut sched);
+        // Nothing tells the scheduler.
+        q.event.store(u64::MAX - 1, AtomicOrdering::Relaxed);
+        round(&mut sched);
     }
 
     /// A core that publishes its position and samples a lazy device mid-run.

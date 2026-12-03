@@ -1125,6 +1125,23 @@ pub trait Device: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether a scheduler round's close may leave this device where it
+    /// stands while nothing reaches it and no event of its own is due,
+    /// rather than catch it up every round.
+    ///
+    /// Saying yes is three promises, which
+    /// [`Scheduler::sync_lazy_devices`](crate::core::sched::Scheduler::sync_lazy_devices)
+    /// spells out: `advance_to` short of the next event changes nothing
+    /// outside the device; two catch-ups compose into one; and the next event
+    /// moves only through the device's own handle or link, or
+    /// [`LazyHandle::event_moved`]. The third is asserted in debug builds.
+    ///
+    /// Default false — caught up at every round's close, as every device
+    /// always was — so a device that says nothing keeps that behaviour.
+    fn quiet_between_events(&self) -> bool {
+        false
+    }
+
     /// Told the handle that catches this device up.
     ///
     /// This is how sync-on-access reaches the code that answers an access:
