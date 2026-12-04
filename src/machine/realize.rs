@@ -627,7 +627,19 @@ impl Bindings {
 /// [`ValueKind::Media`]; the realizer looks at nothing else.
 ///
 /// A slot nothing is bound to is an error naming the slot, not a device that
-/// quietly comes up empty.
+/// quietly comes up empty — unless the machine file says the slot is
+/// **optional** by ending its name with `?`:
+///
+/// ```text
+/// object sysmem "rom" { size = 28K, fill = 0xff, image = "sysmem?" }
+/// ```
+///
+/// binds `sysmem` if the caller bound it, and otherwise drops the property, so
+/// the device builds as if the file had not written it (here: a `rom` holding
+/// its fill). The `?` is the file's, never the caller's: `--media
+/// sysmem=dump.bin` names the slot without it. [`media_slots`] leaves
+/// optional slots out, because nothing has to bind them;
+/// [`optional_media_slots`] lists them.
 #[derive(Debug, Clone, Default)]
 pub struct MediaTable {
     entries: BTreeMap<String, Media>,
@@ -703,9 +715,41 @@ pub fn media_slots(machine: &Resolved, registry: &Registry) -> Vec<String> {
             .filter(|p| p.kind == ValueKind::Media)
         {
             if let Some(Value::Str(slot)) = object.props.get(spec.name)
+                && !slot.ends_with(OPTIONAL_SLOT)
                 && !out.iter().any(|had| had == slot)
             {
                 out.push(slot.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The suffix that makes a media slot optional (see [`MediaTable`]).
+const OPTIONAL_SLOT: char = '?';
+
+/// The optional media slots `machine` names, without their `?`: what a
+/// caller *may* bind, where [`media_slots`] is what it must.
+///
+/// Each slot once, in the order the description's objects name them, read as
+/// [`media_slots`] reads the required ones.
+#[must_use]
+pub fn optional_media_slots(machine: &Resolved, registry: &Registry) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for object in &machine.objects {
+        let Some(class) = registry.get(&object.class) else {
+            continue;
+        };
+        for spec in class
+            .properties
+            .iter()
+            .filter(|p| p.kind == ValueKind::Media)
+        {
+            if let Some(Value::Str(slot)) = object.props.get(spec.name)
+                && let Some(slot) = slot.strip_suffix(OPTIONAL_SLOT)
+                && !out.iter().any(|had| had == slot)
+            {
+                out.push(String::from(slot));
             }
         }
     }
@@ -1287,6 +1331,17 @@ impl<'a> Realizer<'a> {
                     ));
                 }
             };
+            let (slot, optional) = match slot.strip_suffix(OPTIONAL_SLOT) {
+                Some(name) => (name, true),
+                None => (slot.as_str(), false),
+            };
+            if optional && self.options.media.get(slot).is_none() {
+                // Nothing bound to an optional slot: the device builds as if
+                // the file had not named one.
+                out.get_or_insert_with(|| object.props.clone())
+                    .remove(spec.name);
+                continue;
+            }
             let media = self.options.media.get(slot).ok_or_else(|| {
                 let bound: Vec<&str> = self.options.media.slots().collect();
                 config(
@@ -3085,6 +3140,47 @@ machine "handheld" {
             MediaTable::new().with("rom", image).with("battery", image),
         )
         .expect("every named slot is bound");
+    }
+
+    #[test]
+    fn an_optional_slot_binds_if_bound_and_drops_its_property_if_not() {
+        let source = r#"
+machine "handheld" {
+  space bus { width = 16, unassigned = read-as-ones }
+  object cart "test.cart" { image = "rom?" }
+  map bus 0x8000 size 4 = cart
+}
+"#;
+        let resolved = crate::machine::resolve_file(
+            "handheld.machine",
+            source,
+            &crate::machine::ResolveOptions::new(),
+        )
+        .expect("it resolves");
+        assert!(
+            media_slots(&resolved, &registry()).is_empty(),
+            "nothing has to be bound"
+        );
+        assert_eq!(optional_media_slots(&resolved, &registry()), ["rom"]);
+
+        // Bound under its name without the `?`, it is an ordinary slot.
+        let image: &[u8] = &[0xde, 0xad, 0xbe, 0xef];
+        let machine = build_with_media(source, MediaTable::new().with("rom", image))
+            .expect("a bound optional slot");
+        let space = machine.space("bus").expect("bus");
+        assert_eq!(
+            space
+                .read(0x8000, Width::U8, MemAttrs::DEFAULT)
+                .expect("mapped"),
+            0xde
+        );
+
+        // Unbound, the property is gone, so this class — which requires it —
+        // says so, rather than naming an unbound slot.
+        let e = build_with_media(source, MediaTable::new())
+            .expect_err("`test.cart` requires an image")
+            .to_string();
+        assert!(e.contains("missing required property `image`"), "{e}");
     }
 
     #[test]
