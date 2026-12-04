@@ -191,6 +191,16 @@ pub struct PropSchema {
     pub values: Vec<String>,
     /// An inclusive range, for an integer-valued property.
     pub range: Option<(u64, u64)>,
+    /// Whether a link to a declared object is accepted in place of the
+    /// string `kind` asks for.
+    ///
+    /// For a property that *names an object* and predates links: `st.rcc`'s
+    /// `sysclk = "sysclk"`. A quoted name is a plain string and is never
+    /// namespaced, so inside a `template` it names the machine-level object
+    /// rather than the instance's own; a bare `sysclk = sysclk` resolves in
+    /// the instance first (`resolver`'s rules) and arrives as a
+    /// [`Value::Link`] carrying the full path. Both spellings stay legal.
+    pub or_link: bool,
 }
 
 impl PropSchema {
@@ -202,7 +212,16 @@ impl PropSchema {
             required: false,
             values: Vec::new(),
             range: None,
+            or_link: false,
         }
+    }
+
+    /// Accept a link to a declared object as well as the declared kind; see
+    /// [`PropSchema::or_link`].
+    #[must_use]
+    pub fn or_link(mut self) -> PropSchema {
+        self.or_link = true;
+        self
     }
 
     /// The same, but it must be given.
@@ -838,6 +857,9 @@ fn check_props(
             continue;
         };
         let span = spans.get_or(&prop.name, fallback);
+        if prop.or_link && matches!(value, Value::Link(_)) {
+            continue;
+        }
         check_kind(value, prop.kind, &prop.name).map_err(|m| Diagnostic::new(span, m))?;
         if !prop.values.is_empty() {
             let allowed: Vec<&str> = prop.values.iter().map(String::as_str).collect();
