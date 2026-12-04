@@ -1135,6 +1135,13 @@ pub struct TickCursor {
 struct CursorInner {
     /// The runnable's own tick counter.
     ticks: AtomicU64,
+    /// Zero, or the tick of the runnable's own domain that the access it is
+    /// making holds it to: a target that answers only once something it is
+    /// busy with has finished stalls the bus until then. Set by the device
+    /// through [`LazyHandle::stall_requester`] and consumed by the core after
+    /// the access ([`TickCursor::take_stall`]). Beside `ticks`, which the
+    /// core has just written for the same access.
+    stall: AtomicU64,
     /// The first tick at which some lazily-advanced device has an event of its
     /// own, in the *runnable's* ticks. `u64::MAX` when none has one.
     deadline: AtomicU64,
@@ -1254,6 +1261,7 @@ impl TickCursor {
         TickCursor {
             inner: Arc::new(CursorInner {
                 ticks: AtomicU64::new(0),
+                stall: AtomicU64::new(0),
                 deadline: AtomicU64::new(u64::MAX),
                 event: AtomicU64::new(u64::MAX),
                 quiet: AtomicU64::new(u64::MAX),
@@ -1371,6 +1379,37 @@ impl TickCursor {
     #[must_use]
     pub fn get(&self) -> u64 {
         self.inner.ticks.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Hold the access this runnable is making until its own tick `until`:
+    /// a **bus stall**, the target having made the access wait.
+    ///
+    /// The one way a device answering an access tells the processor that made
+    /// it that the access took longer than the processor charges for it —
+    /// a flash interface that does not answer a read of its array until the
+    /// program or erase it is busy with has finished (ST RM0090 §3.5) is the
+    /// case it was written for. A device reaches it through
+    /// [`LazyHandle::stall_requester`], which converts from the device's
+    /// domain; the core collects it with [`TickCursor::take_stall`] once the
+    /// access returns and charges itself the difference, so the stall is
+    /// per-access cycle accounting like every other cycle it spends
+    /// (`CLAUDE.md`, "CPU cores"). Two stalls in one access keep the later.
+    pub fn stall_until(&self, until: u64) {
+        self.inner.stall.fetch_max(until, AtomicOrdering::Relaxed);
+    }
+
+    /// The tick the access just made was held to ([`TickCursor::stall_until`]),
+    /// clearing it, or zero for none.
+    ///
+    /// One relaxed load in the common case, on the line the core has just
+    /// published its position on.
+    #[inline]
+    #[must_use]
+    pub fn take_stall(&self) -> u64 {
+        if self.inner.stall.load(AtomicOrdering::Relaxed) == 0 {
+            return 0;
+        }
+        self.inner.stall.swap(0, AtomicOrdering::Relaxed)
     }
 
     /// The first tick, in the runnable's own domain, at which a
@@ -4509,6 +4548,55 @@ impl LazyHandle {
         };
         let seen = cursor.tick_in(self.id, cursor.get())?;
         Some(seen.max(present))
+    }
+
+    /// Stall the access the runnable whose accesses carry `requester` is
+    /// making until this device's domain reaches `until` — the device has
+    /// made the bus wait ([`TickCursor::stall_until`]).
+    ///
+    /// The device does whatever the wait was for at once, at the access, and
+    /// this charges the time to the requester: catch-up has put the device at
+    /// the requester's position, so the requester comes out of the access
+    /// standing where the device's work ends, which is what a stalled bus
+    /// does. The device's own tick is not moved; the requester's next access
+    /// catches it up as any access does.
+    ///
+    /// Converted through the live view that catch-up used, or else the
+    /// runnable's read view ([`LazyHandle::read_at_readers`]). Returns whether
+    /// a stall could be charged: `false` for an anonymous requester, one
+    /// outside a `run` call, or one with no line to this device — the access
+    /// then completes without costing its requester anything, which is what
+    /// it did before this existed. A tick the requester has already reached
+    /// charges nothing and answers `true`.
+    pub fn stall_requester(&self, requester: u32, until: u64) -> bool {
+        let Some(cursor) = self.slot.readers.cursor_of(requester) else {
+            return false;
+        };
+        let live = {
+            let state = self.slot.state.lock();
+            state.live.as_ref().and_then(|live| {
+                (live.cursor.is_same(&cursor) && live.ratio.num != 0).then(|| {
+                    live.base_cursor
+                        .saturating_add(live.ratio.backward(until.saturating_sub(live.base_tick)))
+                })
+            })
+        };
+        let target = match live {
+            Some(target) => target,
+            None => {
+                let Some(line) = cursor.line_in(self.id) else {
+                    return false;
+                };
+                let Some(ahead) = line.line.reach(until) else {
+                    return false;
+                };
+                line.base_cursor.saturating_add(ahead)
+            }
+        };
+        if target > cursor.get() {
+            cursor.stall_until(target);
+        }
+        true
     }
 }
 
