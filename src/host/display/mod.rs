@@ -100,8 +100,19 @@ pub mod mac;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nes-ppu")))]
 pub mod nes;
 
-#[cfg(any(feature = "dev-ssd1306", feature = "dev-st77xx"))]
-#[cfg_attr(docsrs, doc(cfg(any(feature = "dev-ssd1306", feature = "dev-st77xx"))))]
+#[cfg(any(
+    feature = "dev-ssd1306",
+    feature = "dev-st77xx",
+    feature = "dev-uc81xx"
+))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(
+        feature = "dev-ssd1306",
+        feature = "dev-st77xx",
+        feature = "dev-uc81xx"
+    )))
+)]
 pub mod panel;
 
 #[cfg(feature = "dev-pc-video")]
