@@ -942,6 +942,28 @@ pub trait MemOps: fmt::Debug + Send + Sync {
         false
     }
 
+    /// [`steady_read`](MemOps::steady_read) for an instruction **fetch** of
+    /// the `len` bytes at region-relative `offset`, made now.
+    ///
+    /// A separate question because a fetch and a load of one address need not
+    /// be the same access to everything on the bus: a filter that watches
+    /// where the processor executes (the STM32 Firewall leaves its protected
+    /// code on the first fetch outside it) moves its own state on a fetch
+    /// that a load of the same bytes leaves alone. The default is
+    /// `steady_read`'s answer, which is right for every region that does not
+    /// tell the two apart.
+    ///
+    /// [`core::idle`](crate::core::idle) asks this of every fetch while it
+    /// records an iteration, and of the loop's **head** alone before it lets
+    /// a kept confirmation stand. So an implementation whose answer can
+    /// change other than through a write on the bus — a filter whose state
+    /// the processor's own fetches move — has to answer so that any such
+    /// change is visible at the head of every loop whose fetches it called
+    /// steady. `st.firewall`'s filter makes that argument in its docs.
+    fn steady_fetch(&self, offset: u64, len: u64) -> bool {
+        self.steady_read(offset, len)
+    }
+
     /// Whether a write of the `len` bytes at region-relative `offset`, made
     /// **now**, is *plain*: it only stores the value — no side effect, nothing
     /// started, cleared or sent — a side-effect-free read of the same bytes

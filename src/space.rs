@@ -526,6 +526,10 @@ impl crate::core::idle::Memory for AddressSpace {
         Width::from_bytes(u64::from(width)).is_some_and(|w| self.steady_read(addr, w))
     }
 
+    fn steady_fetch(&self, addr: u64, width: u8) -> bool {
+        Width::from_bytes(u64::from(width)).is_some_and(|w| self.steady_fetch(addr, w))
+    }
+
     fn kind(&self, addr: u64, width: u8) -> crate::core::idle::StoreKind {
         Width::from_bytes(u64::from(width)).map_or(crate::core::idle::StoreKind::Other, |w| {
             self.store_kind(addr, w)
@@ -1240,6 +1244,15 @@ impl AddressSpace {
         self.try_view().is_some_and(|v| v.steady_read(addr, width))
     }
 
+    /// [`steady_read`](AddressSpace::steady_read) for an instruction fetch:
+    /// the same, but a device is asked [`MemOps::steady_fetch`]. What
+    /// [`core::idle`](crate::core::idle) asks of a poll loop's fetches from
+    /// anything that is not plain memory.
+    #[must_use]
+    pub fn steady_fetch(&self, addr: u64, width: Width) -> bool {
+        self.try_view().is_some_and(|v| v.steady_fetch(addr, width))
+    }
+
     /// Whether writing `value` (`width` bytes) at `addr` would change
     /// nothing: the target is plain RAM that already holds it. What
     /// [`core::idle`](crate::core::idle) asks of a poll loop's stores — a
@@ -1555,6 +1568,16 @@ impl SpaceView<'_> {
     /// [`AddressSpace::steady_read`] under this view.
     #[must_use]
     pub fn steady_read(&self, addr: u64, width: Width) -> bool {
+        self.steady(addr, width, false)
+    }
+
+    /// [`AddressSpace::steady_fetch`] under this view.
+    #[must_use]
+    pub fn steady_fetch(&self, addr: u64, width: Width) -> bool {
+        self.steady(addr, width, true)
+    }
+
+    fn steady(&self, addr: u64, width: Width, fetch: bool) -> bool {
         let Some(i) = self.locate(addr) else {
             return false;
         };
@@ -1568,6 +1591,7 @@ impl SpaceView<'_> {
         let Some(leaf) = e.leaf() else { return false };
         match leaf.target() {
             FlatTarget::Ram(_) | FlatTarget::Rom { .. } => true,
+            FlatTarget::Io(ops, _) if fetch => ops.steady_fetch(leaf.offset_of(rel), width.bytes()),
             FlatTarget::Io(ops, _) => ops.steady_read(leaf.offset_of(rel), width.bytes()),
         }
     }

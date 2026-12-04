@@ -155,6 +155,11 @@ const MAX_BACKOFF: u32 = 1 << 16;
 /// last iteration before a bound always runs.
 const UNUSED: u32 = 8;
 
+/// The width of the head fetch a kept confirmation asks about again
+/// ([`Memory::steady_fetch`]): a halfword, the unit a Thumb core fetches in,
+/// and the smallest instruction of any processor this tracks.
+const HEAD_FETCH: u8 = 2;
+
 /// A diagnostic tally: `(address, how many times)` pairs, in address order.
 pub type Counts = Vec<(u64, u64)>;
 
@@ -222,6 +227,13 @@ pub trait Memory {
     /// Whether a load of `width` bytes at `addr` is steady now
     /// ([`MemOps::steady_read`](crate::core::space::MemOps::steady_read)).
     fn steady(&self, addr: u64, width: u8) -> bool;
+    /// Whether an instruction fetch of `width` bytes at `addr` is steady now
+    /// ([`MemOps::steady_fetch`](crate::core::space::MemOps::steady_fetch)).
+    /// [`steady`](Memory::steady)'s answer unless the memory tells a fetch
+    /// from a load.
+    fn steady_fetch(&self, addr: u64, width: u8) -> bool {
+        self.steady(addr, width)
+    }
     /// What a store of `width` bytes at `addr` would hit now.
     fn kind(&self, addr: u64, width: u8) -> StoreKind;
     /// Whether the bytes from `addr` up are plain RAM ([`StoreKind::Ram`])
@@ -1050,7 +1062,15 @@ impl<S: Clone + PartialEq> Tracker<S> {
             self.phase = Phase::Watching;
             return false;
         };
+        // The head's own fetch is asked again too. Every fetch of the
+        // confirmed iteration was steady when it was recorded, but one that
+        // a device answers may not be now: a bus filter that judges where
+        // the processor executes can have been opened or closed on the way
+        // back, with no store to say so. `MemOps::steady_fetch` is held to
+        // making such a change visible at a loop's head, which is the one
+        // fetch the next iteration is sure to make.
         let same = k.snap == now
+            && mem.steady_fetch(k.head, HEAD_FETCH)
             && k.seen.iter().all(|s| {
                 mem.steady(s.addr, s.width)
                     && (!s.input || mem.value(s.addr, s.width) == Some(s.value))
@@ -1136,6 +1156,25 @@ mod tests {
     struct Mem {
         over: alloc::vec::Vec<(u64, u64)>,
         steady: bool,
+    }
+
+    /// [`Mem`], with a fetch from `head` no longer steady: a bus filter
+    /// that has changed its mind about the loop's code.
+    struct Fenced(Mem, u64);
+
+    impl Memory for Fenced {
+        fn value(&self, addr: u64, width: u8) -> Option<u64> {
+            self.0.value(addr, width)
+        }
+        fn steady(&self, addr: u64, width: u8) -> bool {
+            self.0.steady(addr, width)
+        }
+        fn steady_fetch(&self, addr: u64, width: u8) -> bool {
+            addr != self.1 && self.0.steady(addr, width)
+        }
+        fn kind(&self, addr: u64, width: u8) -> StoreKind {
+            self.0.kind(addr, width)
+        }
     }
 
     impl Memory for Mem {
@@ -1328,6 +1367,19 @@ mod tests {
         t.restart();
         t.step(10, 12, 1, || 0, &m);
         assert!(!t.step(12, 10, 1, || 1, &m));
+        // ... or a fetch of its head is no longer steady, though every load
+        // still is: the next iteration's first fetch would not be the one
+        // that was recorded.
+        let fenced = Fenced(mem(), 10);
+        let mut t = confirmed(&m);
+        t.restart();
+        t.step(10, 12, 1, || 0, &fenced);
+        assert!(!t.step(12, 10, 1, || 0, &fenced));
+        let elsewhere = Fenced(mem(), 12);
+        let mut t = confirmed(&m);
+        t.restart();
+        t.step(10, 12, 1, || 0, &elsewhere);
+        assert!(t.step(12, 10, 1, || 0, &elsewhere));
         // An exception or a store with an effect on the way back drops it.
         let mut t = confirmed(&m);
         t.restart();
