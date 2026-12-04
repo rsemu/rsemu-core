@@ -97,6 +97,7 @@ impl PortDir {
 
 /// One pin — or one numbered *bank* of pins — a device class has.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PortSchema {
     /// Its name, as a `wire` statement spells it. For a bank this is the
     /// prefix the index is appended to.
@@ -180,6 +181,7 @@ pub fn port_index(port: &str, prefix: &str, count: u32) -> Option<u32> {
 
 /// One property a device class takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PropSchema {
     /// Its name.
     pub name: String,
@@ -249,6 +251,7 @@ impl PropSchema {
 /// What a device class accepts: properties, pins, regions, and whether it is
 /// combinational.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ClassSchema {
     /// The registry key, as `object cpu "mos6502"` writes it.
     pub class: String,
@@ -435,6 +438,7 @@ impl Classes for WireCombinators {
 
 /// What the validator insists on beyond the checks that are always run.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ValidateOptions {
     /// Fail when a device class is not in the table.
     ///

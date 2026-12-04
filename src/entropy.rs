@@ -79,6 +79,7 @@ pub struct EntropyMeter {
 /// device is drawing may see one count updated and not the next. Each count is
 /// monotonic on its own, which is all a display or a test needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct EntropyReading {
     /// Accesses that drew on the generator.
     pub draws: u64,

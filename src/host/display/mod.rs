@@ -235,6 +235,7 @@ impl fmt::Display for PixelFormat {
 /// What a [`Scanout`] answers when asked what it produces, so a host can
 /// allocate before the first frame exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SurfaceInfo {
     /// Visible width in pixels.
     pub width: u32,
