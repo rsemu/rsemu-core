@@ -4929,6 +4929,10 @@ pub struct Scheduler {
     /// runnable's cursor ([`TickCursor::couple`]). Derived state, as the
     /// touch mark is.
     turns: Arc<Turns>,
+    /// How many rounds a runnable has ended early, at an event a device took
+    /// on while it executed ([`Scheduler::mid_round_stops`]). A statistic of
+    /// this scheduler's life, not machine state: in no snapshot.
+    mid_round_stops: u64,
 }
 
 /// Break the reference cycle every lazily-advanced device is part of.
@@ -5024,6 +5028,7 @@ impl Scheduler {
             readers: Arc::new(Readers::default()),
             touched: Arc::new(AtomicU64::new(0)),
             turns: Arc::new(Turns::default()),
+            mid_round_stops: 0,
         }
     }
 
@@ -5285,6 +5290,26 @@ impl Scheduler {
     #[inline]
     pub const fn reached(&self) -> GlobalTime {
         self.reached
+    }
+
+    /// How many deterministic rounds have ended early because a runnable
+    /// stopped at an event a device took on while it executed
+    /// ([`TickCursor::settle`]) — a timer enabled, a comparator armed, a
+    /// transfer started in the middle of a round.
+    ///
+    /// Such a round reports [`Ended::LAZY`], as does a round planned to end
+    /// on a device's event from the start, so the report cannot tell the two
+    /// apart and this is what can. It exists so that a test of something that
+    /// should hold *across* such stops — record and replay, a run cut in
+    /// pieces — can show the stops were taken rather than pass on a run that
+    /// never took one.
+    ///
+    /// Counted over this scheduler's life and not machine state: no snapshot
+    /// carries it and a load leaves it alone, so two machines that reach one
+    /// state hash by different routes may disagree on it.
+    #[must_use]
+    pub const fn mid_round_stops(&self) -> u64 {
+        self.mid_round_stops
     }
 
     /// The configuration in force.
@@ -6141,6 +6166,7 @@ impl Scheduler {
                 if here < target {
                     target = here;
                     why = Ended::LAZY;
+                    self.mid_round_stops += 1;
                 }
             }
         }
