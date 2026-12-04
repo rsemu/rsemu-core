@@ -102,6 +102,7 @@ pub mod nes;
 
 #[cfg(any(
     feature = "dev-ssd1306",
+    feature = "dev-ssd16xx",
     feature = "dev-st77xx",
     feature = "dev-uc81xx",
     feature = "dev-ili9488"
@@ -110,6 +111,7 @@ pub mod nes;
     docsrs,
     doc(cfg(any(
         feature = "dev-ssd1306",
+        feature = "dev-ssd16xx",
         feature = "dev-st77xx",
         feature = "dev-uc81xx",
         feature = "dev-ili9488"
