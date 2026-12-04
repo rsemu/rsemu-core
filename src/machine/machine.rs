@@ -368,8 +368,8 @@ pub struct Machine {
     /// threading mode, and attaching one has to be able to fail — see
     /// [`Machine::set_recorder`].
     recorder: Option<Arc<Recorder>>,
-    /// The virtual instant the recorder was last drained at, if it has been
-    /// since it was attached or the machine was last loaded. See
+    /// The frontier the recorder was last drained at, if it has been since
+    /// it was attached or the machine was last loaded. See
     /// [`Machine::pump_inputs`] for the one case it exists for. A property of
     /// the run, like the recorder: not machine state and never snapshotted.
     pumped_at: Option<GlobalTime>,
@@ -1105,18 +1105,21 @@ impl Machine {
         // inside [`Timeline::rewind_to`](crate::machine::Timeline::rewind_to):
         // a debugger restoring a snapshot gets the same treatment.
         if let Some(recorder) = &self.recorder {
-            let now = self.sched.now();
-            if self.sched.reached() < now {
-                // The snapshot was taken after a round that ended early
-                // behind `now` (`Scheduler::reached`), so the round top
-                // standing on `now` has already been and gone: the input
-                // stamped with it was delivered before that round ran and is
-                // part of the state just loaded. Delivering it again would
-                // be delivering it twice.
-                recorder.rewind_past(now);
-                self.pumped_at = Some(now);
+            // Input is stamped with the frontier (`Machine::pump_inputs`).
+            let at = self.sched.frontier();
+            if self.sched.reached() != at {
+                // The snapshot was taken after a declined round
+                // (`Scheduler::frontier`), and a round is declined at a round
+                // top: the top standing on this frontier has already been and
+                // gone, and the input stamped with it is part of the state
+                // just loaded. Delivering it again would be delivering it
+                // twice.
+                recorder.rewind_past(at);
+                self.pumped_at = Some(at);
             } else {
-                recorder.rewind_to(now);
+                // The last round executed and nothing has stood on where it
+                // ended since: its input is still to come.
+                recorder.rewind_to(at);
                 self.pumped_at = None;
             }
         }
@@ -1194,7 +1197,8 @@ impl Machine {
     ///
     /// From here on, the top of every scheduling round drains the recorder:
     /// in [`Mode::Record`] whatever the host has posted since the last round is
-    /// stamped with the round's own instant, logged and delivered; in
+    /// stamped with the round's own instant ([`Scheduler::frontier`]), logged
+    /// and delivered; in
     /// [`Mode::Replay`] the logged events due at that instant are delivered and
     /// the host is ignored. [`core::record`](crate::core::record) argues why
     /// delivery has to happen there and nowhere else.
@@ -1276,36 +1280,44 @@ impl Machine {
         self.recorder.as_ref()
     }
 
-    /// Deliver the input due at this instant.
+    /// Deliver the input due at this round top.
     ///
     /// Called at the top of every scheduling round, which is the only place a
     /// non-deterministic input may enter a machine. Standing exactly on a round
     /// boundary is what makes the instant a function of the guest's timeline
     /// rather than of the host thread that posted.
     ///
-    /// # Once per instant
+    /// # Once per frontier, and stamped with it
     ///
-    /// An input is stamped with virtual time, and a replay delivers it at the
-    /// first round top whose virtual time has reached the stamp. That is the
-    /// same round only while no two round tops stand on one instant, and a
-    /// round that ends early behind an instant a caller had already stopped
-    /// at makes several of them do exactly that: virtual time stays where the
-    /// caller left it while the rounds underneath catch up to it
-    /// (`Scheduler::reached`). Draining at each of those tops would stamp
-    /// input taken at the second with the instant of the first, and the
-    /// replay would deliver it a round early — before guest code that, in the
-    /// recorded run, had already executed.
+    /// An input is stamped with an instant, and a replay delivers it at the
+    /// first round top that has reached the stamp. For that to be the top the
+    /// recording delivered it at, the instant has to be one every slicing of
+    /// the run agrees on, and virtual time is not: a caller's deadline inside
+    /// a round declines the round and moves virtual time to the deadline
+    /// with nothing executed, so a run sliced finely has round tops — one per
+    /// call — that a run taken whole does not, all of them before the round
+    /// that finally executes. Stamped with virtual time, an input taken at one
+    /// of those was stamped with the caller's deadline; a replay sliced more
+    /// coarsely first stood on that instant only *after* executing the round
+    /// the recording had delivered it before, and the guest saw it one round
+    /// late.
     ///
-    /// So the recorder is drained once per instant: a top standing where the
-    /// last one stood takes nothing, in either mode, and what the host posts
-    /// meanwhile waits for the first top at which virtual time has moved —
-    /// less than one quantum later, at an instant no other top shares.
+    /// The instant every slicing agrees on is where the last executed round
+    /// ended ([`Scheduler::frontier`]): it moves only when a round executes,
+    /// and the same rounds execute however the run is cut. Every top that
+    /// shares a frontier comes before the same round, and the recorder is
+    /// drained at the **first** of them only — in either mode — because a
+    /// declined round between two of them can still bring a lazily advanced
+    /// device up to the caller's deadline, and an input delivered after that
+    /// catch-up is not delivered where one delivered before it is. What the
+    /// host posts meanwhile waits for the next round to execute, and is
+    /// stamped with where that round ended.
     fn pump_inputs(&mut self) -> Result<()> {
         if let Some(recorder) = &self.recorder {
-            let now = self.sched.now();
-            if self.pumped_at != Some(now) {
-                recorder.deliver(now)?;
-                self.pumped_at = Some(now);
+            let at = self.sched.frontier();
+            if self.pumped_at != Some(at) {
+                recorder.deliver(at)?;
+                self.pumped_at = Some(at);
             }
         }
         Ok(())
@@ -1685,8 +1697,14 @@ fn save_sched(sched: &Scheduler, sink: &mut impl Sink) -> Result<()> {
     // instant*, which is every snapshot a build before this one wrote and
     // every one taken anywhere else, so neither their bytes nor their hashes
     // change. The precedent is `save_clocks`'s lead section.
-    if snapshot.reached != snapshot.now {
+    if snapshot.reached != snapshot.now || snapshot.frontier != snapshot.reached {
         sink.write_u128(snapshot.reached.raw())?;
+    }
+    // And where the last executed round ended, only when that is not
+    // `reached`: after a declined round (`Scheduler::frontier`). Absent
+    // means the same instant, by the same rule, and is read back as such.
+    if snapshot.frontier != snapshot.reached {
+        sink.write_u128(snapshot.frontier.raw())?;
     }
     Ok(())
 }
@@ -1716,9 +1734,15 @@ fn load_sched<'a>(sched: &mut Scheduler, src: &mut impl Source<'a>) -> Result<()
     } else {
         now
     };
+    let frontier = if src.remaining() > 0 {
+        GlobalTime::from_raw(src.read_u128()?)
+    } else {
+        reached
+    };
     sched.restore(&SchedulerSnapshot {
         now,
         reached,
+        frontier,
         next_seq,
         cursor,
         events,
@@ -1795,9 +1819,10 @@ mod tests {
         assert!(WIRE_PATH.starts_with('/'));
     }
 
-    /// The scheduler chunk grows by one instant only when the machine stands
-    /// behind virtual time, so a snapshot taken anywhere else keeps the bytes
-    /// — and the state hash — it has always had.
+    /// The scheduler chunk grows by one instant when the machine stands
+    /// behind virtual time and by two after a declined round, so a snapshot
+    /// taken anywhere else keeps the bytes — and the state hash — it has
+    /// always had.
     #[test]
     fn the_scheduler_chunk_carries_where_the_machine_ran_to_only_when_it_differs() {
         use crate::core::sched::SchedulerConfig;
@@ -1807,6 +1832,7 @@ mod tests {
         let at = |now: u64, reached: u64| SchedulerSnapshot {
             now: GlobalTime::from_nanos(now),
             reached: GlobalTime::from_nanos(reached),
+            frontier: GlobalTime::from_nanos(reached),
             next_seq: 7,
             cursor: 0,
             events: Vec::new(),
@@ -1826,9 +1852,22 @@ mod tests {
         assert_eq!(behind.len(), level.len() + 16);
         assert_eq!(behind[..level.len()], level[..]);
 
+        // After a declined round: `reached` is level with `now` and the last
+        // executed round ended before both (`Scheduler::frontier`). Both
+        // instants are written, so the reader never has to guess which one a
+        // lone trailing instant is.
+        let declined_at = SchedulerSnapshot {
+            frontier: GlobalTime::from_nanos(78_000),
+            ..at(500_000, 500_000)
+        };
+        let declined = bytes(&declined_at);
+        assert_eq!(declined.len(), level.len() + 32);
+        assert_eq!(declined[..level.len()], level[..]);
+
         for (saved, snapshot) in [
             (&level, at(500_000, 500_000)),
             (&behind, at(500_000, 78_000)),
+            (&declined, declined_at),
         ] {
             let mut sched = scheduler();
             load_sched(&mut sched, &mut SliceSource::new(saved)).unwrap();

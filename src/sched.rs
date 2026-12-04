@@ -4654,6 +4654,10 @@ pub struct SchedulerSnapshot {
     /// `now`, unless that round ended early behind an instant a caller had
     /// already stopped at. Never after `now`.
     pub reached: GlobalTime,
+    /// The instant the last round that executed ended at
+    /// ([`Scheduler::frontier`]): `reached`, unless a round has been declined
+    /// since. Never after `reached`.
+    pub frontier: GlobalTime,
     /// The sequence number the next posted event will carry.
     pub next_seq: u64,
     /// Where the round-robin resumes, as an index into the runnables.
@@ -4822,6 +4826,9 @@ pub struct Scheduler {
     /// The instant the last executed round ran to. See
     /// [`Scheduler::reached`].
     reached: GlobalTime,
+    /// The instant the last round that was *not* declined ended at. See
+    /// [`Scheduler::frontier`].
+    frontier: GlobalTime,
     config: SchedulerConfig,
     runnables: Vec<RunnableSlot>,
     lazy: Vec<Arc<LazySlot>>,
@@ -5003,6 +5010,7 @@ impl Scheduler {
             queue,
             now: GlobalTime::ZERO,
             reached: GlobalTime::ZERO,
+            frontier: GlobalTime::ZERO,
             config,
             runnables: Vec::new(),
             lazy: Vec::new(),
@@ -5290,6 +5298,36 @@ impl Scheduler {
     #[inline]
     pub const fn reached(&self) -> GlobalTime {
         self.reached
+    }
+
+    /// The instant the last round that was not declined ended at: where
+    /// the machine's own timeline stands, and so where the next round to
+    /// execute begins.
+    ///
+    /// Equal to [`Scheduler::reached`] except after a declined round.
+    /// Declining moves virtual time, and `reached` with it, to the caller's
+    /// deadline (`Scheduler::decline_round`) while nothing executes, so
+    /// several round tops can follow one another with the processors
+    /// standing still — as many as the caller makes calls before the round
+    /// fits. Those tops exist only because of how the caller sliced the run;
+    /// a run taken whole has one of them. This instant is the same at all of
+    /// them, and it is the same in every slicing of one run: it moves only
+    /// when a round executes, and which rounds execute, and where they end,
+    /// does not depend on the slicing (`Scheduler::run_quantum_until`).
+    ///
+    /// That is what the record/replay seam keys on
+    /// ([`Machine`](crate::machine::Machine)'s round top drains the recorder
+    /// once per frontier and stamps the input with it). Keyed on virtual
+    /// time instead, an input taken at a top a declined round had moved
+    /// virtual time to was stamped with the caller's deadline, and a replay
+    /// sliced differently first reached that stamp *after* executing the
+    /// round the recording had delivered it before.
+    ///
+    /// Never after `reached`, and never moves back.
+    #[must_use]
+    #[inline]
+    pub const fn frontier(&self) -> GlobalTime {
+        self.frontier
     }
 
     /// How many deterministic rounds have ended early because a runnable
@@ -6453,6 +6491,10 @@ impl Scheduler {
             // what every snapshot taken here has always recorded as the one
             // instant it carries. See [`Scheduler::reached`].
             self.reached = limit;
+            // The frontier stays where it is: nothing executed, and the next
+            // round to run still begins where the last one ended
+            // ([`Scheduler::frontier`]).
+            //
             // The positions are republished although no tree moved: a lazy
             // slot's `present` is derived from its tree, so this is a no-op
             // that keeps the "virtual time changed, so republish" rule in one
@@ -6492,6 +6534,7 @@ impl Scheduler {
         // caller's deadline had already moved virtual time to
         // ([`Scheduler::reached`]). Virtual time never goes back.
         self.reached = target;
+        self.frontier = target;
         self.now = self.now.max(target);
         // After every tree has been carried to `target` at the rate it ran the
         // round at, and before anything reads a position: this is the boundary
@@ -6906,6 +6949,7 @@ impl Scheduler {
         }
         self.now = target;
         self.reached = target;
+        self.frontier = target;
         // The same boundary [`Scheduler::close_round`] applies requests at.
         self.apply_clock_requests()?;
         self.publish_lazy_positions();
@@ -7654,6 +7698,7 @@ impl Scheduler {
         self.advance_undriven_trees(to)?;
         self.now = to;
         self.reached = to;
+        self.frontier = to;
         self.publish_lazy_positions();
         Ok(())
     }
@@ -7911,6 +7956,7 @@ impl Scheduler {
         SchedulerSnapshot {
             now: self.now,
             reached: self.reached,
+            frontier: self.frontier,
             next_seq: self.queue.next_seq(),
             cursor: self.cursor,
             events: self.queue.events(),
@@ -7946,10 +7992,16 @@ impl Scheduler {
                 "the machine cannot have been run past the instant virtual time is at",
             ));
         }
+        if snapshot.frontier > snapshot.reached {
+            return Err(SchedError::InvalidSnapshot(
+                "the last executed round cannot have ended past the instant the machine was run to",
+            ));
+        }
         self.queue
             .restore(snapshot.now, snapshot.next_seq, &snapshot.events)?;
         self.now = snapshot.now;
         self.reached = snapshot.reached;
+        self.frontier = snapshot.frontier;
         self.cursor = snapshot.cursor;
         self.publish_lazy_positions();
         // Every device has just been loaded from the snapshot.
@@ -8586,6 +8638,52 @@ mod tests {
         // The next whole round pays for both halves.
         sched.run_quantum().unwrap();
         assert_eq!(sched.forest().ticks(cpu).unwrap(), 1_000_000);
+    }
+
+    /// A declined round moves virtual time and `reached` and leaves the
+    /// frontier where the last executed round ended — which is what the
+    /// record/replay seam stamps input with, so it must not depend on where
+    /// a caller stopped.
+    #[test]
+    fn a_declined_round_leaves_the_frontier_where_the_last_round_ended() {
+        let mut forest = ClockForest::new();
+        let osc = forest
+            .add_oscillator("core", Rational::integer(1_000_000_000))
+            .unwrap();
+        let cpu = forest.add_domain("cpu", osc, 1, 1).unwrap();
+        let mut sched = Scheduler::new(forest, SchedulerConfig::default());
+        sched.add_runnable(cpu, Box::new(Cpu::default()));
+        let ms = GlobalTime::from_nanos(1_000_000);
+
+        sched.run_quantum().unwrap();
+        assert_eq!((sched.reached(), sched.frontier()), (ms, ms));
+
+        for half in [1_250_000, 1_500_000, 1_750_000] {
+            let report = sched
+                .run_quantum_until(GlobalTime::from_nanos(half))
+                .unwrap();
+            assert_eq!(report.ended, Ended::DECLINED);
+            assert_eq!(sched.reached(), GlobalTime::from_nanos(half));
+            assert_eq!(sched.frontier(), ms, "nothing executed since 1 ms");
+        }
+
+        // Saved and restored there, it is still there.
+        let saved = sched.snapshot();
+        assert_eq!(saved.frontier, ms);
+        sched.restore(&saved).unwrap();
+        assert_eq!(sched.frontier(), ms);
+
+        sched.run_quantum().unwrap();
+        let two = GlobalTime::from_nanos(2_000_000);
+        assert_eq!((sched.reached(), sched.frontier()), (two, two));
+
+        // A frontier past where the machine was run to is not a state a
+        // scheduler can be in.
+        let bad = SchedulerSnapshot {
+            frontier: GlobalTime::from_nanos(3_000_000),
+            ..sched.snapshot()
+        };
+        assert!(sched.restore(&bad).is_err());
     }
 
     #[test]

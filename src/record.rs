@@ -150,6 +150,14 @@
 //! ([`Recorder::deliver`]), stamps everything drained with the round's own
 //! [`GlobalTime`], and only then hands it to the sink.
 //!
+//! "The round's own" instant is where the machine's timeline stands at that
+//! top — where the last round that executed ended
+//! ([`Scheduler::frontier`](crate::core::sched::Scheduler::frontier)) — and not
+//! virtual time, which a round declined at a caller's deadline moves with
+//! nothing executed. Only the first top on each frontier drains.
+//! `Machine::pump_inputs` has the argument; `tests/stm32l4_replay.rs` is the
+//! run that needed it.
+//!
 //! That indirection is the whole mechanism, and it is what a private per-device
 //! queue cannot give you. Delivering at the instant the host thread happened to
 //! call would make the *instant itself* a host-scheduling artefact: two runs of
