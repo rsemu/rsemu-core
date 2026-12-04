@@ -253,10 +253,31 @@ pub fn build(
     registry: &crate::core::Registry,
     options: &BuildOptions,
 ) -> crate::core::Result<Machine> {
+    build_with_includes(name, text, &mut sources::NoIncludes, registry, options)
+}
+
+/// [`build`], for a description that `include`s other files.
+///
+/// `loader` is the search path: a [`MemoryLoader`](sources::MemoryLoader) for
+/// files already in memory — which is how a board that carries
+/// `machines/stm32c011-chip.machine` beside another chip is assembled — or
+/// whatever an embedder's filesystem is. Diagnostics name whichever file they
+/// point into.
+///
+/// # Errors
+///
+/// As [`build`], plus whatever the loader refuses.
+pub fn build_with_includes(
+    name: &str,
+    text: &str,
+    loader: &mut dyn IncludeLoader,
+    registry: &crate::core::Registry,
+    options: &BuildOptions,
+) -> crate::core::Result<Machine> {
     let mut map = SourceMap::new();
     let root = map.add(name, text).map_err(|d| map.to_error(&d))?;
-    let resolved = resolve(&mut map, root, &mut sources::NoIncludes, &options.resolve)
-        .map_err(|d| map.to_error(&d))?;
+    let resolved =
+        resolve(&mut map, root, loader, &options.resolve).map_err(|d| map.to_error(&d))?;
     validate(&resolved, &options.classes, &options.validate).map_err(|d| map.to_error(&d))?;
     // A class the registry lacks is the one mistake `realize` would report
     // with no location at all — `registry: unknown device class …` — and it is
