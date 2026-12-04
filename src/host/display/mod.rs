@@ -105,7 +105,8 @@ pub mod nes;
     feature = "dev-ssd16xx",
     feature = "dev-st77xx",
     feature = "dev-uc81xx",
-    feature = "dev-ili9488"
+    feature = "dev-ili9488",
+    feature = "dev-stm32-ltdc"
 ))]
 #[cfg_attr(
     docsrs,
@@ -114,7 +115,8 @@ pub mod nes;
         feature = "dev-ssd16xx",
         feature = "dev-st77xx",
         feature = "dev-uc81xx",
-        feature = "dev-ili9488"
+        feature = "dev-ili9488",
+        feature = "dev-stm32-ltdc"
     )))
 )]
 pub mod panel;
