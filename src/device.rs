@@ -391,6 +391,13 @@ impl ExportId {
     /// Twenty is the v7-M coprocessor port and 21 the entropy meter.
     pub const NRF_EVENTS: ExportId = ExportId(22);
 
+    /// An STM32 flash interface's door for the system bootloader in the same
+    /// chip: program, erase and read the array under the interface's own
+    /// rules. Transported as [`Export::Opaque`]; the handle's type
+    /// (`dev::stm32::flash::FlashPort`) is a contract between `st.flash` and
+    /// `st.sysboot`, and lives behind their features.
+    pub const FLASH_PORT: ExportId = ExportId(23);
+
     /// The name this id is known by, for an error message.
     ///
     /// `None` for an id nothing in this crate defines, which an embedder's own
@@ -417,6 +424,7 @@ impl ExportId {
             ExportId::SNES_PPU_BEAM => Some("S-PPU beam position and counter latch"),
             ExportId::ENTROPY_METER => Some("entropy meter"),
             ExportId::NRF_EVENTS => Some("nRF52 PPI event fabric"),
+            ExportId::FLASH_PORT => Some("flash bootloader port"),
             _ => None,
         }
     }
