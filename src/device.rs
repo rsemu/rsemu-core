@@ -378,6 +378,19 @@ impl ExportId {
     /// the v7-M coprocessor port.
     pub const ENTROPY_METER: ExportId = ExportId(21);
 
+    /// A Nordic nRF52's event fabric: the PPI controller as the peripherals
+    /// that publish events into it see it. Transported as [`Export::Opaque`].
+    ///
+    /// Every nRF52 peripheral raises events by address, and the PPI decides at
+    /// run time which of them start which task anywhere on the chip — a
+    /// routing a wire cannot express, because the firmware writes it. `nrf.ppi`
+    /// publishes it and every `nrf.*` peripheral that names it (`ppi = ppi`)
+    /// holds it. The handle's type (`dev::nrf52::ppi::Fabric`) is a contract
+    /// among those classes.
+    ///
+    /// Twenty is the v7-M coprocessor port and 21 the entropy meter.
+    pub const NRF_EVENTS: ExportId = ExportId(22);
+
     /// The name this id is known by, for an error message.
     ///
     /// `None` for an id nothing in this crate defines, which an embedder's own
@@ -403,6 +416,7 @@ impl ExportId {
             ExportId::ACCESS_TIMING => Some("bus access timing"),
             ExportId::SNES_PPU_BEAM => Some("S-PPU beam position and counter latch"),
             ExportId::ENTROPY_METER => Some("entropy meter"),
+            ExportId::NRF_EVENTS => Some("nRF52 PPI event fabric"),
             _ => None,
         }
     }

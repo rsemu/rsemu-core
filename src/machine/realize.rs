@@ -3760,6 +3760,7 @@ machine "exports" {
             ExportId::PORT_PASSTHROUGH,
             ExportId::CLOCK_TREE,
             ExportId::SNES_PPU_BEAM,
+            ExportId::NRF_EVENTS,
         ] {
             assert!(id.name().is_some(), "{id:?} has no name");
         }
