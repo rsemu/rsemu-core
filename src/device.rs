@@ -367,6 +367,17 @@ impl ExportId {
     /// classes. Ids 16-18 are allocated to the other SNES chips.
     pub const SNES_PPU_BEAM: ExportId = ExportId(19);
 
+    /// A device's running count of the randomness it has produced: draws,
+    /// bytes delivered to the requester and bytes consumed internally.
+    /// Transported as [`Export::Opaque`] carrying
+    /// [`EntropyMeter`](crate::core::entropy::EntropyMeter).
+    ///
+    /// Published by every device with a random source, and read by a front
+    /// end or a test rather than by another device — observation only, under
+    /// the rules [`core::entropy`](crate::core::entropy) states. Twenty is
+    /// the v7-M coprocessor port.
+    pub const ENTROPY_METER: ExportId = ExportId(21);
+
     /// The name this id is known by, for an error message.
     ///
     /// `None` for an id nothing in this crate defines, which an embedder's own
@@ -391,6 +402,7 @@ impl ExportId {
             ExportId::INTERRUPT_REQUEST => Some("interrupt request"),
             ExportId::ACCESS_TIMING => Some("bus access timing"),
             ExportId::SNES_PPU_BEAM => Some("S-PPU beam position and counter latch"),
+            ExportId::ENTROPY_METER => Some("entropy meter"),
             _ => None,
         }
     }

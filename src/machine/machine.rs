@@ -91,7 +91,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::core::clock::{ClockForest, DomainId, GlobalTime};
-use crate::core::device::{Deferred, Device, DeviceClass, ResetKind};
+use crate::core::device::{Deferred, Device, DeviceClass, ExportId, ResetKind};
+use crate::core::entropy::EntropyMeter;
 use crate::core::error::{Error, Result};
 use crate::core::record::{Mode, Recorder};
 use crate::core::sched::{
@@ -472,6 +473,37 @@ impl Machine {
     /// One device by instance path.
     pub fn device(&self, path: &str) -> Option<&DeviceEntry> {
         self.by_path.get(path).and_then(|i| self.devices.get(*i))
+    }
+
+    /// The entropy meter the device at `path` publishes, if there is such a
+    /// device and it has a random source.
+    ///
+    /// Observation only ([`core::entropy`](crate::core::entropy)): reading it
+    /// changes nothing about the run, and it is in no snapshot and not in
+    /// [`Machine::state_hash`].
+    #[must_use]
+    pub fn entropy_meter(&self, path: &str) -> Option<Arc<EntropyMeter>> {
+        let export = self
+            .device(path)?
+            .device()
+            .export(ExportId::ENTROPY_METER)?;
+        EntropyMeter::from_export(&export)
+    }
+
+    /// Every device that publishes an entropy meter, with its instance path,
+    /// in declaration order.
+    ///
+    /// What a front end that shows one indicator per random source walks. A
+    /// machine with no random source answers with an empty list.
+    #[must_use]
+    pub fn entropy_meters(&self) -> Vec<(&str, Arc<EntropyMeter>)> {
+        self.devices
+            .iter()
+            .filter_map(|entry| {
+                let export = entry.device().export(ExportId::ENTROPY_METER)?;
+                Some((entry.path(), EntropyMeter::from_export(&export)?))
+            })
+            .collect()
     }
 
     /// The index of the device at `path`, for scheduling events against it.

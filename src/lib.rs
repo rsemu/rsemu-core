@@ -20,6 +20,7 @@
 //! | `sched` | event queue, execution budgets, threading modes (§4.2) |
 //! | `wire` | interrupt and GPIO lines (§4.3) |
 //! | `device` | the device trait, lifecycle, composition (§4.4) |
+//! | [`entropy`] | the per-device meter of how much randomness a source has produced |
 //! | `props` | dynamic property values and typed extraction (§4.4) |
 //! | [`rand`] | the seeded stream a device draws "random" bytes from, and how a board's one seed becomes a stream per instance |
 //! | [`record`] | the record/replay seam: non-deterministic input, timestamped (§4.5) |
@@ -39,6 +40,7 @@
 pub mod build;
 pub mod clock;
 pub mod device;
+pub mod entropy;
 pub mod error;
 pub mod exec;
 pub mod hosts;
@@ -57,6 +59,7 @@ pub mod value;
 pub mod wire;
 
 pub use device::{Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind};
+pub use entropy::{EntropyMeter, EntropyReading};
 pub use error::{BusError, Error, Result};
 pub use exec::{Access, Exit, ExitMask, ExitReason, ExitingCore, Run};
 pub use hosts::{Captured, HostKind, HostObjects, InputPolicy};
