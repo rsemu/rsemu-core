@@ -103,6 +103,7 @@ use crate::core::space::{AddressSpace, RequesterId};
 use crate::core::spin::Detector as SpinDetector;
 use crate::core::state::{MachineShape, Migrations, Sink, Source, StateReader, StateWriter};
 use crate::core::wire::{Drive, Wire, WireId};
+use crate::machine::builtin::Rail;
 use crate::machine::realize::Instance;
 
 /// The snapshot chunk holding the oscillator forest's tick counters.
@@ -219,6 +220,9 @@ impl DeviceEntry {
 pub struct Net {
     pub(crate) wire: Arc<Wire>,
     pub(crate) sources: Vec<PinRef>,
+    /// The supply rail the net is tied to, and the id it drives the net with.
+    /// A rail is no device's pin, so it is not among `sources`.
+    pub(crate) rail: Option<(Rail, WireId)>,
 }
 
 impl Net {
@@ -227,9 +231,16 @@ impl Net {
         &self.wire
     }
 
-    /// The pins driving it, in the order their ids were allocated.
+    /// The device pins driving it, in the order their ids were allocated.
     pub fn sources(&self) -> &[PinRef] {
         &self.sources
+    }
+
+    /// The supply rail it is tied to (`wire gnd -> …`), if any. A net with one
+    /// has no device among its [`sources`](Net::sources): the validator and
+    /// the realizer both refuse a second driver on a rail's copper.
+    pub fn rail(&self) -> Option<Rail> {
+        self.rail.map(|(rail, _)| rail)
     }
 }
 
@@ -666,6 +677,18 @@ impl Machine {
     /// [`realize_order`](crate::machine::validate::realize_order)'s, so a
     /// source announces before anything that forwards its level.
     pub fn sweep(&mut self) {
+        // The rails first: nothing drives them, so they are the roots of every
+        // order, and a combinator a rail feeds must see the rail before it
+        // announces its own output. Driven on every sweep rather than once at
+        // build because it costs nothing — a drive that does not move delivers
+        // nothing — and the refresh is what tells a sink that reset its own
+        // view of its inputs where the rail still is.
+        for net in &self.nets {
+            if let Some((rail, id)) = net.rail {
+                net.wire.drive(id, rail.drive());
+                net.wire.refresh();
+            }
+        }
         for pin in &self.sweep {
             if let Some(instance) = self.devices[pin.device].instance.as_ref() {
                 instance.announce(&pin.port);

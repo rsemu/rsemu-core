@@ -20,6 +20,11 @@
 //! with nothing to be named by, and so leaves a clock controller's `sysclk = …`
 //! with nothing to point at.
 //!
+//! `gnd` and `vcc` ([`Rail`]) go one step further: they are not even classes.
+//! Ground is the far side of every push-button on every board and nothing
+//! drives it, so it is a net the language has rather than an object a file
+//! declares.
+//!
 //! These live here rather than in `dev/` for two reasons: they are always
 //! compiled, like the language itself, and they are described entirely by
 //! `core::space` and `core::clock` — no device model is involved, and inventing
@@ -412,6 +417,88 @@ pub static CLOCK_CLASS: DeviceClass = DeviceClass {
 #[must_use]
 pub fn clock_schema() -> ClassSchema {
     ClassSchema::new(CLOCK_CLASS_NAME)
+}
+
+// ---------------------------------------------------------------------------
+// gnd and vcc
+// ---------------------------------------------------------------------------
+
+/// A supply rail: `gnd` or `vcc`, the two nets every board has and no part
+/// drives.
+///
+/// The commonest input circuit there is — a push-button between a pin and
+/// ground, read through the pad's own pull-up — is a switch whose far side is
+/// *ground*, and ground is not a device: nothing on a board drives it, it has
+/// no registers, it does not reset, and there is nothing in it to snapshot. So
+/// it is not a class either. A machine file names it bare, as the source of a
+/// wire:
+///
+/// ```text
+/// object buttons "keypad.matrix" { rows = 1, cols = 2, layout = "left,right" }
+/// wire gnd -> buttons.row0          # the switches' common side is ground
+/// ```
+///
+/// and the realizer gives the net one more driver, at [`Rail::drive`], for
+/// ever. A rail is a source only: `wire x.out -> gnd` is refused, and so is a
+/// net with a rail on it that anything else drives, because on a board that is
+/// a short (or, for a driver that only ever pulls the same way, a driver that
+/// can do nothing). Both names are reserved — an object called `gnd` is an
+/// error rather than a shadow.
+///
+/// `vcc` is the same thing at the other rail, for a strap that ties a pin
+/// high.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Rail {
+    /// Ground: [`Drive::Low`](crate::core::wire::Drive::Low), for ever.
+    Gnd,
+    /// The supply: [`Drive::High`](crate::core::wire::Drive::High), for ever.
+    Vcc,
+}
+
+impl Rail {
+    /// Every rail, in the order a diagnostic lists them.
+    pub const ALL: [Rail; 2] = [Rail::Gnd, Rail::Vcc];
+
+    /// The rail a machine file means by `name`, if it names one.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Rail> {
+        Rail::ALL.into_iter().find(|r| r.name() == name)
+    }
+
+    /// The word a machine file writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Rail::Gnd => "gnd",
+            Rail::Vcc => "vcc",
+        }
+    }
+
+    /// What it presents on every net it is wired to: a strong drive, because a
+    /// rail is the strongest thing on a board and a pull resistor loses to it.
+    #[must_use]
+    pub const fn drive(self) -> crate::core::wire::Drive {
+        match self {
+            Rail::Gnd => crate::core::wire::Drive::Low,
+            Rail::Vcc => crate::core::wire::Drive::High,
+        }
+    }
+
+    /// What a diagnostic calls it.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Rail::Gnd => "the ground rail",
+            Rail::Vcc => "the supply rail",
+        }
+    }
+}
+
+impl core::fmt::Display for Rail {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// Add every built-in class to a registry.

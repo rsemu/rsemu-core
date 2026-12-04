@@ -17,7 +17,7 @@
 //!
 //! | Module | Role |
 //! | --- | --- |
-//! | [`builtin`] | the classes the language ships with: `ram` |
+//! | [`builtin`] | what the language ships with: `ram`, `rom`, `clock`, and the `gnd`/`vcc` rails |
 //! | [`catalog`] | what this build can emulate: classes, bindings, machines |
 //! | [`span`] | byte-offset spans, and mapping them to `file:line:col` |
 //! | [`diag`] | one precise error, rendered with the line and a caret |

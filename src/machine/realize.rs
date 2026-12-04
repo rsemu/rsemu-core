@@ -132,6 +132,7 @@ use crate::core::state::MachineShape;
 use crate::core::sync::AtomicU64;
 use crate::core::value::Endian;
 use crate::core::wire::{NetMode, Pull, Wire, WireId, WireIdAllocator, WireSource};
+use crate::machine::builtin::Rail;
 use crate::machine::machine::{
     DeviceEntry, LazyAdapter, Machine, MachineParts, Net, PinRef, RunAdapter,
 };
@@ -1697,6 +1698,32 @@ impl<'a> Realizer<'a> {
                 pulls.push((from, pull, index));
             }
         }
+        // `wire gnd -> keypad.row0`: the rail is one more driver of the net,
+        // interned under a key no object can have. Its statements are numbered
+        // after the wires' in a `pull` diagnostic, which is the order the
+        // resolver keeps them in.
+        for (offset, tie) in self.machine.ties.iter().enumerate() {
+            let index = self.machine.wires.len() + offset;
+            let from = pins.intern_rail(tie.rail);
+            let to = pins.intern(tie.to.object, &tie.to.port);
+            pins.drives[from] = true;
+            pins.receives[to] = true;
+            pins.union(from, to);
+            edges.push((from, to));
+            if let Some(value) = tie.props.get("pull") {
+                let word = value.as_str().unwrap_or_default();
+                let pull = Pull::from_name(word).ok_or_else(|| {
+                    config(
+                        format!("wire {} -> {}", tie.rail, tie.to.port),
+                        format!(
+                            "`pull = \"{word}\"` is not a resistor; expected `\"up\"`, \
+                             `\"down\"` or `\"none\"`"
+                        ),
+                    )
+                })?;
+                pulls.push((from, pull, index));
+            }
+        }
 
         let allocator = WireIdAllocator::new();
         let mut nets: Vec<Net> = Vec::new();
@@ -1715,6 +1742,7 @@ impl<'a> Realizer<'a> {
 
         for (root, group) in members {
             let sources: Vec<usize> = group.iter().copied().filter(|p| pins.drives[*p]).collect();
+            let rail = self.rail_of(&pins, &sources)?;
             for pin in &sources {
                 ids[*pin] = allocator.alloc();
             }
@@ -1797,6 +1825,11 @@ impl<'a> Realizer<'a> {
 
             let mut refs = Vec::with_capacity(sources.len());
             for pin in sources {
+                // A rail has no device to hand its source to: the machine
+                // holds the id and drives it in the sweep.
+                if pins.rails[pin].is_some() {
+                    continue;
+                }
                 let (object, port) = pins.pin(pin);
                 let built = self.device(object, "wire")?;
                 let instance = built.instance.as_ref().ok_or_else(|| {
@@ -1873,10 +1906,58 @@ impl<'a> Realizer<'a> {
             nets.push(Net {
                 wire,
                 sources: refs,
+                rail: rail.map(|(rail, pin)| (rail, ids[pin])),
             });
         }
 
         Ok((nets, self.sweep_order(&pins, &ids)?))
+    }
+
+    /// The supply rail a net's drivers include, and which of them it is.
+    ///
+    /// A rail is the only driver a net tied to it may have. The validator says
+    /// so first and points at both statements; this is the same rule, because
+    /// realize must not depend on having been validated, and it is what keeps a
+    /// short out of a built machine rather than leaving it to a contention
+    /// count.
+    fn rail_of(&self, pins: &Pins, sources: &[usize]) -> Result<Option<(Rail, usize)>> {
+        let mut rail: Option<(Rail, usize)> = None;
+        for pin in sources.iter().copied() {
+            if let Some(this) = pins.rails[pin] {
+                match rail {
+                    Some((first, _)) if first != this => {
+                        return Err(config(
+                            format!("wire {this}"),
+                            format!(
+                                "a net tied to `{first}` is also tied to `{this}`: the two \
+                                 rails are shorted together"
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => rail = Some((this, pin)),
+                }
+            }
+        }
+        let Some((rail, _)) = rail else {
+            return Ok(None);
+        };
+        if let Some(other) = sources.iter().copied().find(|p| pins.rails[*p].is_none()) {
+            let (object, port) = pins.pin(other);
+            let at = self.device(object, "wire")?.path.clone();
+            return Err(config(
+                at,
+                format!(
+                    "`{port}` drives a net that is tied to `{rail}`; a rail is the only driver a \
+                     net tied to it may have"
+                ),
+            ));
+        }
+        Ok(sources
+            .iter()
+            .copied()
+            .find(|p| pins.rails[*p].is_some())
+            .map(|p| (rail, p)))
     }
 
     /// The order the sweep announces levels in (§4.3), as pins.
@@ -1953,6 +2034,8 @@ struct Pins {
     parent: Vec<usize>,
     drives: Vec<bool>,
     receives: Vec<bool>,
+    /// Which pins are a supply rail rather than a device's pin.
+    rails: Vec<Option<Rail>>,
 }
 
 impl Pins {
@@ -1967,6 +2050,17 @@ impl Pins {
         self.parent.push(i);
         self.drives.push(false);
         self.receives.push(false);
+        self.rails.push(None);
+        i
+    }
+
+    /// A supply rail, as one pin however many statements name it.
+    ///
+    /// Keyed past every object id the resolver can hand out, so it cannot
+    /// collide with a device's pin; [`Pins::rails`] is what says it is not one.
+    fn intern_rail(&mut self, rail: Rail) -> usize {
+        let i = self.intern(ObjectId(u32::MAX), rail.name());
+        self.rails[i] = Some(rail);
         i
     }
 
@@ -3859,5 +3953,124 @@ machine "two" {
         let options = BuildOptions::new().with_bindings(bindings());
         let machine = build("plain.machine", PLAIN, &registry(), &options).expect("builds");
         assert_eq!(machine.nets()[0].wire().mode(), NetMode::PerSink);
+    }
+
+    /// Two inverters, one on each rail: one drives a CPU interrupt input, the
+    /// other a third inverter.
+    const RAILS: &str = r#"
+machine "rails" {
+  osc master = 1000000 Hz
+  space cpubus { width = 16 }
+  object cpu "test.cpu" { clock = master / 4, space = cpubus }
+  object lo  "test.not" { }
+  object hi  "test.not" { }
+  object end "test.not" { }
+  wire gnd    -> lo.in
+  wire vcc    -> hi.in
+  wire lo.out -> cpu.irq
+  wire hi.out -> end.in
+}
+"#;
+
+    /// The net `object.port` drives.
+    fn net_driven_by<'m>(machine: &'m Machine, object: &str, port: &str) -> &'m Net {
+        let device = machine
+            .devices()
+            .iter()
+            .position(|d| d.path() == object)
+            .expect("the object");
+        machine
+            .nets()
+            .iter()
+            .find(|n| {
+                n.sources()
+                    .iter()
+                    .any(|p| p.device == device && p.port == port)
+            })
+            .expect("a net it drives")
+    }
+
+    #[test]
+    fn a_rail_drives_its_net_for_ever_and_through_whatever_it_feeds() {
+        let options = BuildOptions::new().with_bindings(bindings());
+        let mut machine = build("rails.machine", RAILS, &registry(), &options).expect("builds");
+        let rails: Vec<_> = machine.nets().iter().filter_map(Net::rail).collect();
+        assert_eq!(
+            rails,
+            [Rail::Gnd, Rail::Vcc],
+            "one net per rail, in file order"
+        );
+        for net in machine.nets().iter().filter(|n| n.rail().is_some()) {
+            assert!(net.sources().is_empty(), "a rail is no device's pin");
+            let want = match net.rail() {
+                Some(Rail::Vcc) => Level::High,
+                _ => Level::Low,
+            };
+            assert_eq!(net.wire().resolve_net(), want);
+        }
+        // The sweep drove the rails before the inverters announced, so each
+        // inverter's output is the opposite of its rail from the first instant.
+        assert_eq!(
+            net_driven_by(&machine, "lo", "out").wire().resolve_net(),
+            Level::High
+        );
+        assert_eq!(
+            net_driven_by(&machine, "hi", "out").wire().resolve_net(),
+            Level::Low
+        );
+
+        // And a reset, and a snapshot load, leave it so.
+        machine.reset(ResetKind::Cold);
+        let saved = machine.save().expect("a snapshot");
+        let mut restored =
+            build("rails.machine", RAILS, &registry(), &options).expect("builds twice");
+        restored.load(&saved).expect("it loads");
+        assert_eq!(
+            restored.state_hash().expect("a hash"),
+            machine.state_hash().expect("a hash")
+        );
+        assert_eq!(
+            net_driven_by(&restored, "lo", "out").wire().resolve_net(),
+            Level::High
+        );
+    }
+
+    #[test]
+    fn realize_refuses_a_driver_on_a_rail_net_without_the_validator() {
+        // The validator says this first, with a caret; `realize` must not
+        // depend on having been validated, so it says it too.
+        let resolve = |text: &str| {
+            crate::machine::resolve_file("short.machine", text, &Default::default())
+                .expect("it resolves")
+        };
+        let options = RealizeOptions::new();
+        let driven = resolve(
+            r#"
+machine "short" {
+  object a "test.not" { }
+  object b "test.not" { }
+  wire gnd   -> b.in
+  wire a.out -> b.in
+}
+"#,
+        );
+        let e = realize_with(&driven, &registry(), &bindings(), &options)
+            .expect_err("a push-pull output on ground")
+            .to_string();
+        assert!(e.contains("tied to `gnd`"), "{e}");
+
+        let shorted = resolve(
+            r#"
+machine "short" {
+  object b "test.not" { }
+  wire gnd -> b.in
+  wire vcc -> b.in
+}
+"#,
+        );
+        let e = realize_with(&shorted, &registry(), &bindings(), &options)
+            .expect_err("both rails on one net")
+            .to_string();
+        assert!(e.contains("shorted together"), "{e}");
     }
 }

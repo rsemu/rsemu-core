@@ -107,6 +107,7 @@ use crate::machine::ast::{
     BinOp, Expr, ForStmt, InstanceStmt, MapStmt, Name, NamePart, ObjectDecl, OscDecl, ParamDecl,
     Path, Property, SpaceDecl, Stmt, TemplateDecl, ThreadingStmt, UnOp, WireStmt,
 };
+use crate::machine::builtin::Rail;
 use crate::machine::diag::Diagnostic;
 use crate::machine::lexer::{NumLit, NumUnit, Radix};
 use crate::machine::rational::Rational;
@@ -441,6 +442,29 @@ pub struct Wire {
     pub span: Span,
 }
 
+/// `wire gnd -> keypad.row0`: a pin tied to a supply rail ([`Rail`]).
+///
+/// Kept apart from [`Wire`] because a rail is not an object: it has no
+/// [`ObjectId`], no class and no pins, and every consumer of [`Resolved::wires`]
+/// may go on assuming both ends of a wire are devices. The realizer folds ties
+/// into the same nets as the wires, so a tie and a wire that share a pin are one
+/// piece of copper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tie {
+    /// The rail driving the net.
+    pub rail: Rail,
+    /// Where the rail was named.
+    pub rail_span: Span,
+    /// The pin it is tied to.
+    pub to: Pin,
+    /// Attributes of the net, exactly as on a [`Wire`].
+    pub props: Props,
+    /// Where each of those attributes was written.
+    pub prop_spans: PropSpans,
+    /// The whole statement.
+    pub span: Span,
+}
+
 /// A machine description with every name resolved and every value evaluated.
 ///
 /// The realizer's input. Ids index the vectors directly, and the vectors are
@@ -464,6 +488,8 @@ pub struct Resolved {
     pub maps: Vec<Mapping>,
     /// The wires, in file order.
     pub wires: Vec<Wire>,
+    /// The `wire` statements whose source is a supply rail, in file order.
+    pub ties: Vec<Tie>,
     /// Where the machine's name was written.
     pub name_span: Span,
     /// The threading mode the board declared with a `threading` statement, if
@@ -1534,6 +1560,19 @@ impl Resolver<'_> {
                 }
                 _ => continue,
             };
+            if matches!(decl, Decl::Object(_))
+                && let Some(rail) = Rail::from_name(name)
+            {
+                return Err(Diagnostic::new(
+                    span,
+                    format!(
+                        "`{rail}` is a reserved name: it is {}, which every machine has and a \
+                         `wire` statement names bare (`wire {rail} -> keypad.row0`); call this \
+                         object something else",
+                        rail.describe()
+                    ),
+                ));
+            }
             let full = format!("{scope}{name}");
             // One name cannot mean two things. A parameter and a declaration
             // sharing a name is the case §5 leaves open; it is refused here
@@ -1598,6 +1637,18 @@ impl Resolver<'_> {
     }
 }
 
+/// The rail a wire endpoint names, when it is one bare word that names one.
+///
+/// Only the bare word: `gnd` is the rail, and a longer path is a pin of some
+/// object, which [`Resolver::pin`] refuses with a hint when it starts with a
+/// rail's name.
+fn bare_rail(path: &Path) -> Option<Rail> {
+    match path.segments.as_slice() {
+        [only] => only.as_literal().and_then(Rail::from_name),
+        _ => None,
+    }
+}
+
 /// The namespaces a reference in `scope` searches, innermost first.
 ///
 /// `"a.b."` searches `a.b.`, then `a.`, then the machine's own namespace.
@@ -1634,6 +1685,7 @@ impl Resolver<'_> {
             objects: Vec::new(),
             maps: Vec::new(),
             wires: Vec::new(),
+            ties: Vec::new(),
             name_span: machine.name.span,
             threading: None,
             threading_span: None,
@@ -1667,7 +1719,10 @@ impl Resolver<'_> {
         for Scoped { scope, stmt } in stmts {
             match stmt {
                 Stmt::Map(m) => out.maps.push(self.mapping(m, scope)?),
-                Stmt::Wire(w) => out.wires.push(self.wire(w, scope)?),
+                Stmt::Wire(w) => match self.rail_source(w, scope)? {
+                    Some(tie) => out.ties.push(tie),
+                    None => out.wires.push(self.wire(w, scope)?),
+                },
                 Stmt::Threading(t) => self.threading(t, &mut out)?,
                 _ => {}
             }
@@ -1879,6 +1934,44 @@ impl Resolver<'_> {
         }
     }
 
+    /// A `wire` statement that starts at a supply rail, as a [`Tie`]; `None`
+    /// for one that starts at a pin.
+    ///
+    /// Also where a rail written as a *destination* is refused: nothing on a
+    /// board drives ground, and a wire into it would be a short the machine
+    /// file had asked for.
+    fn rail_source(&self, stmt: &WireStmt, scope: &str) -> Result<Option<Tie>, Diagnostic> {
+        if let Some(rail) = bare_rail(&stmt.to) {
+            let hint = match bare_rail(&stmt.from) {
+                Some(_) => String::from("two rails wired together are a short"),
+                None => format!(
+                    "to tie a pin to it, write the rail as the source: `wire {rail} -> {}`",
+                    stmt.from.as_literal().unwrap_or_default()
+                ),
+            };
+            return Err(Diagnostic::new(
+                stmt.to.span,
+                format!(
+                    "`{rail}` is {}: it drives every net it is wired to and nothing drives it, \
+                     so it cannot be a wire's destination; {hint}",
+                    rail.describe()
+                ),
+            ));
+        }
+        let Some(rail) = bare_rail(&stmt.from) else {
+            return Ok(None);
+        };
+        let (props, prop_spans) = self.props(&stmt.props, scope)?;
+        Ok(Some(Tie {
+            rail,
+            rail_span: stmt.from.span,
+            to: self.pin(&stmt.to, scope)?,
+            props,
+            prop_spans,
+            span: stmt.span,
+        }))
+    }
+
     fn wire(&self, stmt: &WireStmt, scope: &str) -> Result<Wire, Diagnostic> {
         let (props, prop_spans) = self.props(&stmt.props, scope)?;
         Ok(Wire {
@@ -1942,6 +2035,23 @@ impl Resolver<'_> {
     }
 
     fn pin(&self, path: &Path, scope: &str) -> Result<Pin, Diagnostic> {
+        // A rail with a pin after it — `gnd.out` — would otherwise get "no
+        // object named `gnd`", which says nothing about what to write.
+        if let Some(rail) = path
+            .segments
+            .first()
+            .and_then(Name::as_literal)
+            .and_then(Rail::from_name)
+        {
+            return Err(Diagnostic::new(
+                path.span,
+                format!(
+                    "`{rail}` is {} and has no pins; write it bare, as in `wire {rail} -> \
+                     keypad.row0`",
+                    rail.describe()
+                ),
+            ));
+        }
         if path.segments.len() < 2 {
             return Err(Diagnostic::new(
                 path.span,
@@ -3079,6 +3189,104 @@ error: a wire endpoint must name a pin, as in `cpu.nmi`
 3 |   wire cpu -> cpu
   |        ^^^"
         );
+    }
+
+    #[test]
+    fn a_wire_from_a_rail_is_a_tie_and_not_a_wire() {
+        let m = machine(
+            "machine \"m\" {\n  \
+               object pad \"keypad.matrix\" { }\n  \
+               object cpu \"mos6502\" { }\n  \
+               wire gnd -> pad.row0 { pull = \"up\" }\n  \
+               wire vcc -> cpu.irq\n  \
+               wire pad.col0 -> cpu.nmi\n\
+             }\n",
+        );
+        assert_eq!(m.wires.len(), 1, "only the device-to-device statement");
+        assert_eq!(m.ties.len(), 2);
+        assert_eq!(m.ties[0].rail, Rail::Gnd);
+        assert_eq!(m.ties[0].to.object, ObjectId(0));
+        assert_eq!(m.ties[0].to.port, "row0");
+        assert_eq!(
+            m.ties[0].props.get("pull").and_then(Value::as_str),
+            Some("up"),
+            "a tie's block is a net's block"
+        );
+        assert_eq!(m.ties[1].rail, Rail::Vcc);
+        assert_eq!(m.ties[1].to.port, "irq");
+    }
+
+    #[test]
+    fn a_rail_is_global_inside_a_template() {
+        // A template's names are scoped, and a rail is not a name anything
+        // declares: `gnd` inside an instance is the same ground as outside.
+        let m = machine(
+            "template button() {\n  \
+               object pad \"keypad.matrix\" { }\n  \
+               wire gnd -> pad.row0\n\
+             }\n\
+             machine \"m\" {\n  \
+               instance left = button()\n  \
+               instance right = button()\n\
+             }\n",
+        );
+        assert_eq!(m.ties.len(), 2);
+        assert!(m.ties.iter().all(|t| t.rail == Rail::Gnd));
+        assert_eq!(m.objects[m.ties[1].to.object.0 as usize].name, "right.pad");
+    }
+
+    #[test]
+    fn golden_a_rail_cannot_be_driven() {
+        assert_eq!(
+            error("machine \"m\" {\n  object cpu \"mos6502\" { }\n  wire cpu.sync -> gnd\n}\n"),
+            "\
+error: `gnd` is the ground rail: it drives every net it is wired to and nothing drives it, so \
+it cannot be a wire's destination; to tie a pin to it, write the rail as the source: `wire gnd \
+-> cpu.sync`
+ --> m.machine:3:20
+  |
+3 |   wire cpu.sync -> gnd
+  |                    ^^^"
+        );
+        let both = error("machine \"m\" {\n  wire vcc -> gnd\n}\n");
+        assert!(
+            both.contains("two rails wired together are a short"),
+            "{both}"
+        );
+    }
+
+    #[test]
+    fn golden_a_rail_has_no_pins() {
+        assert_eq!(
+            error("machine \"m\" {\n  object cpu \"mos6502\" { }\n  wire vcc.out -> cpu.irq\n}\n"),
+            "\
+error: `vcc` is the supply rail and has no pins; write it bare, as in `wire vcc -> keypad.row0`
+ --> m.machine:3:8
+  |
+3 |   wire vcc.out -> cpu.irq
+  |        ^^^^^^^"
+        );
+    }
+
+    #[test]
+    fn golden_gnd_and_vcc_are_reserved_object_names() {
+        assert_eq!(
+            error("machine \"m\" {\n  object gnd \"ram\" { size = 1K }\n}\n"),
+            "\
+error: `gnd` is a reserved name: it is the ground rail, which every machine has and a `wire` \
+statement names bare (`wire gnd -> keypad.row0`); call this object something else
+ --> m.machine:2:10
+  |
+2 |   object gnd \"ram\" { size = 1K }
+  |          ^^^"
+        );
+        // Inside a template too: there, a bare `gnd` would still be the rail,
+        // and the object would be unreachable by the name it was given.
+        let scoped = error(
+            "template t() { object vcc \"ram\" { size = 1K } }\n\
+             machine \"m\" {\n  instance a = t()\n}\n",
+        );
+        assert!(scoped.contains("`vcc` is a reserved name"), "{scoped}");
     }
 
     #[test]

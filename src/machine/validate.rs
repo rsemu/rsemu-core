@@ -10,6 +10,8 @@
 //!   that makes sense?
 //! * does `map cpubus 0xf000 size 0x2000` fit in a 16-bit space?
 //! * does the wire graph settle, or has someone built an inverter ring?
+//! * is a net tied to `gnd` or `vcc` also driven by something, or tied to
+//!   both — a short?
 //!
 //! Everything property-shaped goes through [`core::props`], which already
 //! produces the messages `ROADMAP.md` §4.4 asks for — "unknown property `clok`
@@ -55,6 +57,7 @@ use alloc::vec::Vec;
 
 use crate::core::props::{Props, Value, ValueKind, check_enum, check_range};
 use crate::core::wire::Pull;
+use crate::machine::builtin::Rail;
 use crate::machine::diag::Diagnostic;
 use crate::machine::resolver::{MapTarget, ObjectId, PropSpans, Resolved, SpaceId};
 use crate::machine::span::Span;
@@ -539,8 +542,122 @@ pub fn validate(
     for wire in &machine.wires {
         check_wire(machine, wire, classes)?;
     }
+    for tie in &machine.ties {
+        check_pin(machine, &tie.to, classes, false)?;
+        check_net_props(&tie.props, &tie.prop_spans, tie.span)?;
+    }
+    check_rails(machine)?;
 
     realize_order(machine, classes)?;
+    Ok(())
+}
+
+/// A net tied to a supply rail has that rail as its only driver.
+///
+/// A rail holds its net for ever, so anything else driving it is either a
+/// short — a push-pull stage, or the other rail — or a driver that can never
+/// change what the net is at. Either way the machine file has said something
+/// it did not mean, and saying so here, with both statements pointed at, beats
+/// a [`Wire::contention`](crate::core::wire::Wire::contention) count nobody
+/// reads. `wire gnd -> a.in` written twice, or into two pins of one net, is the
+/// same tie and is fine.
+///
+/// The net is the connected component of the `wire` statements, as everywhere
+/// else (`realize`'s `build_wires`): a pin a rail reaches through another
+/// pin's statement is on the rail's copper too.
+fn check_rails(machine: &Resolved) -> Result<(), Diagnostic> {
+    if machine.ties.is_empty() {
+        return Ok(());
+    }
+    // Interned pins, rails first so a rail's node number is its index in
+    // `Rail::ALL`, with a union-find over them. A `BTreeMap`, so nothing here
+    // depends on a hash order (`CLAUDE.md`, determinism).
+    let mut index: alloc::collections::BTreeMap<(u32, String), usize> =
+        alloc::collections::BTreeMap::new();
+    let mut parent: Vec<usize> = (0..Rail::ALL.len()).collect();
+    let mut intern = |object: ObjectId, port: &str, parent: &mut Vec<usize>| -> usize {
+        *index
+            .entry((object.0, port.to_string()))
+            .or_insert_with(|| {
+                parent.push(parent.len());
+                parent.len() - 1
+            })
+    };
+    fn find(parent: &[usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            x = parent[x];
+        }
+        x
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let (ra, rb) = (find(parent, a), find(parent, b));
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[hi] = lo;
+        }
+    }
+    let rail_node = |rail: Rail| Rail::ALL.iter().position(|r| *r == rail).unwrap_or(0);
+
+    let mut drivers: Vec<(usize, usize)> = Vec::with_capacity(machine.wires.len());
+    for (i, wire) in machine.wires.iter().enumerate() {
+        let from = intern(wire.from.object, &wire.from.port, &mut parent);
+        let to = intern(wire.to.object, &wire.to.port, &mut parent);
+        union(&mut parent, from, to);
+        drivers.push((from, i));
+    }
+    for tie in &machine.ties {
+        let to = intern(tie.to.object, &tie.to.port, &mut parent);
+        union(&mut parent, rail_node(tie.rail), to);
+    }
+
+    // The first tie of each rail, which is what a note points at.
+    let first_tie = |rail: Rail| machine.ties.iter().find(|t| t.rail == rail);
+    // Two rails on one net. With the rails at nodes 0 and 1, that is the two of
+    // them sharing a root.
+    if find(&parent, 0) == find(&parent, 1)
+        && let (Some(gnd), Some(vcc)) = (first_tie(Rail::Gnd), first_tie(Rail::Vcc))
+    {
+        let (first, second) = if gnd.span.start <= vcc.span.start {
+            (gnd, vcc)
+        } else {
+            (vcc, gnd)
+        };
+        return Err(Diagnostic::new(
+            second.span,
+            format!(
+                "this ties a net to `{}` that is already tied to `{}`: the two rails are \
+                 shorted together",
+                second.rail, first.rail
+            ),
+        )
+        .with_note(first.span, format!("tied to `{}` here", first.rail)));
+    }
+    for (from, i) in drivers {
+        let root = find(&parent, from);
+        let Some(rail) = Rail::ALL
+            .into_iter()
+            .find(|r| find(&parent, rail_node(*r)) == root)
+        else {
+            continue;
+        };
+        let wire = &machine.wires[i];
+        let object = machine
+            .object(wire.from.object)
+            .map_or("?", |o| o.name.as_str());
+        let mut d = Diagnostic::new(
+            wire.from.span,
+            format!(
+                "`{object}.{}` drives a net that is tied to `{rail}`; a rail is the only driver \
+                 a net tied to it may have — anything else is a short, or a driver that can \
+                 never move the line. To read the net, wire it into an input pin instead",
+                wire.from.port
+            ),
+        );
+        if let Some(tie) = first_tie(rail) {
+            d = d.with_note(tie.span, format!("tied to `{rail}` here"));
+        }
+        return Err(d);
+    }
     Ok(())
 }
 
@@ -737,7 +854,7 @@ fn check_wire(
 ) -> Result<(), Diagnostic> {
     check_pin(machine, &wire.from, classes, true)?;
     check_pin(machine, &wire.to, classes, false)?;
-    check_net_props(wire)
+    check_net_props(&wire.props, &wire.prop_spans, wire.span)
 }
 
 /// The attributes a `wire` statement's block may carry.
@@ -745,9 +862,9 @@ fn check_wire(
 /// A short closed list rather than a [`ClassSchema`], because a net has no
 /// class: it is copper, and what can be said about it is a property of the
 /// wire model rather than of anything plugged into it.
-fn check_net_props(wire: &crate::machine::resolver::Wire) -> Result<(), Diagnostic> {
-    for (name, value) in wire.props.iter() {
-        let span = wire.prop_spans.get_or(name, wire.span);
+fn check_net_props(props: &Props, prop_spans: &PropSpans, at: Span) -> Result<(), Diagnostic> {
+    for (name, value) in props.iter() {
+        let span = prop_spans.get_or(name, at);
         match name {
             "pull" => {
                 let Some(word) = value.as_str() else {
@@ -1426,5 +1543,150 @@ error: wire cycle through combinational devices: `n1` → `n2` → `n1`; one dev
 
         let wrong_kind = error(&machine(" { pull = 1 }"), &classes);
         assert!(wrong_kind.contains("`pull` is a word"), "{wrong_kind}");
+    }
+
+    /// A two-pin switch and a port, for the rail tests: `pad.row0`/`pad.col0`
+    /// both ways, `port.p0` an output, `port.in0` an input.
+    fn rail_classes() -> ClassTable {
+        ClassTable::new()
+            .with(
+                ClassSchema::new("keypad.matrix")
+                    .combinational()
+                    .port_bank("row", PortDir::InOut, 16)
+                    .port_bank("col", PortDir::InOut, 16),
+            )
+            .with(
+                ClassSchema::new("st.gpio")
+                    .port_bank("p", PortDir::Out, 16)
+                    .port_bank("in", PortDir::In, 16),
+            )
+    }
+
+    /// A machine with a keypad and a port, and `body` after them.
+    fn rail_machine(body: &str) -> String {
+        format!(
+            "machine \"m\" {{\n  \
+               object pad \"keypad.matrix\" {{ }}\n  \
+               object port \"st.gpio\" {{ }}\n\
+             {body}}}\n"
+        )
+    }
+
+    #[test]
+    fn a_push_button_to_ground_validates() {
+        // The circuit #96 asked for: the switch's common side on ground, the
+        // other side on a pad read through its own pull-up.
+        check(
+            &rail_machine(
+                "  wire gnd -> pad.row0\n  \
+                   wire port.p5 -> pad.col0 { pull = \"none\" }\n  \
+                   wire pad.col0 -> port.in5\n",
+            ),
+            &rail_classes(),
+            &ValidateOptions::new().requiring_known_classes(),
+        )
+        .expect("a button to ground is a legal machine");
+        // The same rail tied to two pins, and the same tie written twice, are
+        // one piece of copper with one driver.
+        check(
+            &rail_machine(
+                "  wire gnd -> pad.row0\n  \
+                   wire gnd -> pad.row1\n  \
+                   wire gnd -> pad.row0\n  \
+                   wire vcc -> port.in3\n",
+            ),
+            &rail_classes(),
+            &ValidateOptions::new(),
+        )
+        .expect("a rail may feed any number of inputs");
+    }
+
+    #[test]
+    fn golden_a_rail_tied_to_a_pin_that_cannot_receive() {
+        assert_eq!(
+            error(&rail_machine("  wire gnd -> port.p0\n"), &rail_classes()),
+            "\
+error: `port.p0` is an output and cannot be a wire's destination
+ --> m.machine:4:15
+  |
+4 |   wire gnd -> port.p0
+  |               ^^^^^^^"
+        );
+    }
+
+    #[test]
+    fn golden_a_net_tied_to_a_rail_that_something_else_drives() {
+        // The port drives `pad.col0`'s net, and `gnd` reaches the same net
+        // through the second statement: one piece of copper, two drivers.
+        assert_eq!(
+            error(
+                &rail_machine(
+                    "  wire port.p0 -> pad.col0\n  \
+                       wire gnd -> pad.col0\n"
+                ),
+                &rail_classes()
+            ),
+            "\
+error: `port.p0` drives a net that is tied to `gnd`; a rail is the only driver a net tied to it \
+may have — anything else is a short, or a driver that can never move the line. To read the net, \
+wire it into an input pin instead
+ --> m.machine:4:8
+  |
+4 |   wire port.p0 -> pad.col0
+  |        ^^^^^^^
+
+note: tied to `gnd` here
+ --> m.machine:5:3
+  |
+5 |   wire gnd -> pad.col0
+  |   ^^^^^^^^^^^^^^^^^^^^"
+        );
+        // Through a pin the rail never names directly: the keypad drives
+        // `port.in0` from `pad.row0`, and `pad.row0` is on `vcc`.
+        let indirect = error(
+            &rail_machine(
+                "  wire vcc -> pad.row0\n  \
+                   wire pad.row0 -> port.in0\n",
+            ),
+            &rail_classes(),
+        );
+        assert!(
+            indirect.contains("`pad.row0` drives a net that is tied to `vcc`"),
+            "{indirect}"
+        );
+    }
+
+    #[test]
+    fn golden_a_net_tied_to_both_rails_is_a_short() {
+        assert_eq!(
+            error(
+                &rail_machine(
+                    "  wire gnd -> port.in0\n  \
+                       wire vcc -> port.in0\n"
+                ),
+                &rail_classes()
+            ),
+            "\
+error: this ties a net to `vcc` that is already tied to `gnd`: the two rails are shorted together
+ --> m.machine:5:3
+  |
+5 |   wire vcc -> port.in0
+  |   ^^^^^^^^^^^^^^^^^^^^
+
+note: tied to `gnd` here
+ --> m.machine:4:3
+  |
+4 |   wire gnd -> port.in0
+  |   ^^^^^^^^^^^^^^^^^^^^"
+        );
+    }
+
+    #[test]
+    fn a_ties_block_is_checked_like_a_wires() {
+        let bad = error(
+            &rail_machine("  wire gnd -> pad.row0 { pull = \"sideways\" }\n"),
+            &rail_classes(),
+        );
+        assert!(bad.contains("is not a resistor"), "{bad}");
     }
 }
