@@ -40,7 +40,8 @@ x86 run, ending 900,000 virtual milliseconds in at the same `CS:RIP`, `CR2`,
 `CR3`, `CR4`, `EFER` and flags, having executed the same blocks from the same translations.
 
 **ARMv7-M has a frontend too** (`cpu-arm-v7m-lift`; `engine = "jit"` or
-`"jit-host"` on `cpu.arm.v7m`, and `-p engine=…` on the STM32L4 boards). Its
+`"jit-host"` on `cpu.arm.v7m`, and `-p engine=…` on the STM32L4, F205, F407,
+F427 and H743 boards). Its
 host is the interpreter itself: every access, fault and interworking branch
 is `exec`'s own code, and each instruction boundary closes the interpreter's
 step (SysTick, `DWT_CYCCNT`, `SEVONPEND`, the idle tracker) — so idle skipping,
