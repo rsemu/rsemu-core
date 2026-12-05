@@ -39,6 +39,24 @@ All three engines produce byte-identical guest output — 653 console lines on t
 x86 run, ending 900,000 virtual milliseconds in at the same `CS:RIP`, `CR2`,
 `CR3`, `CR4`, `EFER` and flags, having executed the same blocks from the same translations.
 
+**ARMv7-M has a frontend too** (`cpu-arm-v7m-lift`; `engine = "jit"` or
+`"jit-host"` on `cpu.arm.v7m`, and `-p engine=…` on the STM32L4 boards). Its
+host is the interpreter itself: every access, fault and interworking branch
+is `exec`'s own code, and each instruction boundary closes the interpreter's
+step (SysTick, `DWT_CYCCNT`, `SEVONPEND`, the idle tracker) — so idle skipping,
+the scheduler's mid-round stops, device stalls and the firewall's pass-through
+are exact by construction. `src/cpu/arm/v7m/liftdiff.rs` holds all three
+engines to one snapshot after every budget over random and directed programs
+and the built conformance corpus; the L4 idle-skip tests do the same for whole
+machines. Measured under `jit-host` on x86-64 (`benches/v7m_dispatch.rs`,
+`run_budget`, guest cycles a wall second against the interpreter): ALU loop
+1.67×, the same under a 1 kHz SysTick 1.63×, RAM loads and stores 1.10×,
+calls and returns 0.82×, a device-register poll 1.00×, single-precision FP
+(not lifted) 0.74×; the portable `jit` is three to four times slower than the
+interpreter. On `benches/l4_status_polls.rs`, whose time is in its device
+models, `jit-host` is within 5% of the interpreter either way. The interpreter
+stays the default.
+
 **A block now leaves on its tick allowance instead of being refused for a bound
 it might have exceeded.** A block used to have to prove its *worst case* fitted
 what remained of the scheduler quantum, so the last part of every quantum
