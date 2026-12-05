@@ -3322,6 +3322,13 @@ struct LazySlot {
     /// moved ([`LazyHandle::event_moved`]). Set by everything that can, and
     /// cleared only by the round's close that reads the event again.
     dirty: AtomicBool,
+    /// Whether the round being planned has two runnables on this device's
+    /// crystal ([`LazyHandle::crowded`]). Derived, in no snapshot.
+    crowded: AtomicBool,
+    /// Flags the device keeps equal to `crowded`, for a
+    /// [`LazyDevice::next_event_tick`] that may take no lock
+    /// ([`LazyHandle::mirror_crowded`]). Written only when `crowded` moves.
+    crowded_mirrors: Mutex<Vec<Arc<AtomicBool>>>,
 }
 
 impl LazySlot {
@@ -4401,6 +4408,36 @@ impl LazyHandle {
     #[must_use]
     pub fn ends_runs(&self) -> bool {
         self.slot.ends_runs
+    }
+
+    /// Whether the round being planned runs two or more runnables on this
+    /// device's crystal, taking turns (`Scheduler::shared_crystals`).
+    ///
+    /// Then *where a round ends* is behaviour: each runnable executes the
+    /// whole round before the next, so a round an edge long and a round a
+    /// frame long interleave a processor and a DMA controller differently,
+    /// and the guest can tell. A device that may let an instant pass without
+    /// an event — because nothing could see it — asks this from
+    /// [`next_event_tick`](crate::core::device::Device::next_event_tick) and
+    /// keeps every instant an event while it is true. Set before a round's
+    /// target is planned, from the same answer the round then runs with, so
+    /// the two cannot disagree; false in the dispatched modes, which plan
+    /// their rounds another way.
+    #[inline]
+    #[must_use]
+    pub fn crowded(&self) -> bool {
+        self.slot.crowded.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Keep `flag` equal to [`LazyHandle::crowded`] from now on.
+    ///
+    /// For the device that needs the answer where it may take no lock —
+    /// [`LazyDevice::next_event_tick`] is asked under the slot's — and so
+    /// cannot reach its handle there. The device owns the flag and reads it;
+    /// the scheduler writes it, before the round whose target it decides.
+    pub fn mirror_crowded(&self, flag: Arc<AtomicBool>) {
+        flag.store(self.crowded(), AtomicOrdering::Relaxed);
+        self.slot.crowded_mirrors.lock().push(flag);
     }
 
     /// Advances the device to a specific tick of its own domain.
@@ -5501,6 +5538,8 @@ impl Scheduler {
             quiet,
             event: AtomicU64::new(u64::MAX),
             dirty: AtomicBool::new(true),
+            crowded: AtomicBool::new(false),
+            crowded_mirrors: Mutex::new(Vec::new()),
         }));
         self.lazy_snapshot = None;
         self.tree_slots = None;
@@ -6153,10 +6192,16 @@ impl Scheduler {
         cut: Cut,
     ) -> SchedResult<QuantumReport> {
         let from = self.now;
-        let (mut natural, mut why) = self.natural_target();
         // Which runnables have nothing to do this round, asked once and
         // before any of them executes ([`Runnable::idle`]).
         let idle = self.idle_runnables();
+        // Crystals two runnables share this round. Nothing on one is given a
+        // live view — see [`Scheduler::shared_crystals`] — and a device on
+        // one is told so before the round's target is read from it
+        // ([`LazyHandle::crowded`]).
+        let shared = self.shared_crystals(idle);
+        self.mark_crowded(&shared);
+        let (mut natural, mut why) = self.natural_target();
         // How the coupled runnables stand, asked the same way, and what
         // that does to where the round ends ([`TickCursor::couple`]).
         // Nothing, with nothing asked, on a machine that couples none.
@@ -6176,9 +6221,6 @@ impl Scheduler {
 
         let mut consumed = Vec::with_capacity(self.runnables.len());
         let count = self.runnables.len();
-        // Crystals two runnables share this round. Nothing on one is given a
-        // live view — see [`Scheduler::shared_crystals`].
-        let shared = self.shared_crystals(idle);
         self.open_turns(coupled);
         // The round-robin's order, with every sleeper moved behind every
         // runnable that is not one — which on a machine with no sleeper, and
@@ -7821,6 +7863,25 @@ impl Scheduler {
             self.forest.advance_to_global(osc, to)?;
         }
         Ok(())
+    }
+
+    /// Tell every lazily advanced device whether its crystal is in `shared`
+    /// ([`LazyHandle::crowded`]). A slot whose answer moved is marked as
+    /// reached, so a close that would pass it by reads its event again.
+    fn mark_crowded(&self, shared: &[OscillatorId]) {
+        for slot in &self.lazy {
+            let crowded = !shared.is_empty()
+                && self
+                    .forest
+                    .root_of(slot.domain)
+                    .is_ok_and(|osc| shared.contains(&osc));
+            if slot.crowded.swap(crowded, AtomicOrdering::Relaxed) != crowded {
+                for mirror in slot.crowded_mirrors.lock().iter() {
+                    mirror.store(crowded, AtomicOrdering::Relaxed);
+                }
+                slot.dirty.store(true, AtomicOrdering::Relaxed);
+            }
+        }
     }
 
     /// The crystals two or more runnables drive this round.
