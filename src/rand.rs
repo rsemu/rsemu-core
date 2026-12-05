@@ -121,6 +121,15 @@ impl Stream {
         mix(self.state)
     }
 
+    /// Move on by `n` draws without computing them: what a generator that
+    /// overwrote `n` words nobody read has consumed. The same position as `n`
+    /// calls to [`Stream::next_u64`], in constant time — the generator's
+    /// state is a Weyl sequence, so `n` steps are one multiply.
+    #[inline]
+    pub const fn skip(&mut self, n: u64) {
+        self.state = self.state.wrapping_add(GAMMA.wrapping_mul(n));
+    }
+
     /// The next thirty-two bits — the low half of [`Stream::next_u64`].
     ///
     /// A 32-bit draw consumes a whole 64-bit step rather than handing out the
@@ -178,6 +187,18 @@ mod tests {
     fn the_same_seed_gives_the_same_stream_and_a_different_seed_does_not() {
         assert_eq!(take(42, 16), take(42, 16));
         assert_ne!(take(42, 16), take(43, 16));
+    }
+
+    #[test]
+    fn skipping_n_draws_lands_where_n_draws_do() {
+        let mut a = Stream::new(9);
+        for _ in 0..1000 {
+            a.next_u64();
+        }
+        let mut b = Stream::new(9);
+        b.skip(1000);
+        assert_eq!(a, b);
+        assert_eq!(a.next_u64(), b.next_u64());
     }
 
     #[test]
