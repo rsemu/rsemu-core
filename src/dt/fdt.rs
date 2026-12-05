@@ -1,4 +1,4 @@
-//! A writer for the flattened device tree (DTB) format.
+//! A writer, and a reader for editing, for the flattened device tree (DTB) format.
 //!
 //! # Source
 //!
@@ -290,6 +290,316 @@ impl FdtWriter {
     }
 }
 
+/// `FDT_NOP` (§5.4.1): a token a reader skips.
+const TOK_NOP: u32 = 0x0000_0004;
+
+/// A device tree read out of a DTB, as a tree of nodes that can be edited and
+/// written back.
+///
+/// The decoder half of this module, for the boards whose tree is *given* —
+/// a firmware's hand-off edits a tree that came with the operating system
+/// (`/chosen`, `/memory`) rather than generating one. Same chapter of the same
+/// specification: §5.2's header, §5.3's reservation block, §5.4's tokens and
+/// §5.5's strings. Property order and node order are kept, so a tree read and
+/// written back unedited carries the same nodes and properties in the same
+/// order (the strings block may be laid out differently: the writer interns in
+/// first-use order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FdtTree {
+    /// The root node, whose name is empty.
+    pub root: FdtNode,
+    /// The reservation block's `(address, size)` entries (§5.3).
+    pub reservations: Vec<(u64, u64)>,
+    /// The header's `boot_cpuid_phys`.
+    pub boot_cpu: u32,
+}
+
+/// One node of an [`FdtTree`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FdtNode {
+    /// The full name, `@unit-address` included.
+    pub name: String,
+    /// The properties, in the blob's order.
+    pub props: Vec<(String, Vec<u8>)>,
+    /// The children, in the blob's order.
+    pub children: Vec<FdtNode>,
+}
+
+impl FdtNode {
+    /// An empty node called `name`.
+    #[must_use]
+    pub fn new(name: &str) -> FdtNode {
+        FdtNode {
+            name: name.to_string(),
+            ..FdtNode::default()
+        }
+    }
+
+    /// The value of property `name`, if the node has one.
+    #[must_use]
+    pub fn prop(&self, name: &str) -> Option<&[u8]> {
+        self.props
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_slice())
+    }
+
+    /// Property `name` as a string: its bytes up to the first NUL.
+    #[must_use]
+    pub fn prop_str(&self, name: &str) -> Option<&str> {
+        let bytes = self.prop(name)?;
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        core::str::from_utf8(&bytes[..end]).ok()
+    }
+
+    /// Property `name` as one big-endian cell.
+    #[must_use]
+    pub fn prop_u32(&self, name: &str) -> Option<u32> {
+        let bytes = self.prop(name)?;
+        (bytes.len() == 4).then(|| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Set property `name` to `value`, replacing it in place if it exists and
+    /// appending it if not.
+    pub fn set(&mut self, name: &str, value: &[u8]) {
+        match self.props.iter_mut().find(|(n, _)| n == name) {
+            Some((_, v)) => *v = value.to_vec(),
+            None => self.props.push((name.to_string(), value.to_vec())),
+        }
+    }
+
+    /// Set property `name` to one NUL-terminated string.
+    pub fn set_str(&mut self, name: &str, value: &str) {
+        let mut bytes = value.as_bytes().to_vec();
+        bytes.push(0);
+        self.set(name, &bytes);
+    }
+
+    /// Set property `name` to a list of big-endian cells.
+    pub fn set_cells(&mut self, name: &str, cells: &[u32]) {
+        let bytes: Vec<u8> = cells.iter().flat_map(|c| c.to_be_bytes()).collect();
+        self.set(name, &bytes);
+    }
+
+    /// Remove property `name`, reporting whether there was one.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.props.len();
+        self.props.retain(|(n, _)| n != name);
+        self.props.len() != before
+    }
+
+    /// The child called `name` — matched exactly, or, when `name` has no
+    /// `@unit-address`, against the part of a child's name before its `@`.
+    #[must_use]
+    pub fn child(&self, name: &str) -> Option<&FdtNode> {
+        self.children.iter().find(|c| node_matches(&c.name, name))
+    }
+
+    /// As [`child`](FdtNode::child), mutably.
+    pub fn child_mut(&mut self, name: &str) -> Option<&mut FdtNode> {
+        self.children
+            .iter_mut()
+            .find(|c| node_matches(&c.name, name))
+    }
+
+    /// The child called `name`, created empty if there is none.
+    pub fn child_or_insert(&mut self, name: &str) -> &mut FdtNode {
+        let at = match self
+            .children
+            .iter()
+            .position(|c| node_matches(&c.name, name))
+        {
+            Some(at) => at,
+            None => {
+                self.children.push(FdtNode::new(name));
+                self.children.len() - 1
+            }
+        };
+        &mut self.children[at]
+    }
+}
+
+/// Whether a node called `actual` is what a path component `wanted` names.
+fn node_matches(actual: &str, wanted: &str) -> bool {
+    actual == wanted || (!wanted.contains('@') && actual.split('@').next() == Some(wanted))
+}
+
+impl FdtTree {
+    /// Decode a DTB.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] if the magic is wrong, an offset or length points
+    /// outside the blob, a token is unknown, or the nesting is unbalanced.
+    pub fn parse(dtb: &[u8]) -> Result<FdtTree> {
+        let word = |at: usize| -> Result<u32> {
+            dtb.get(at..at + 4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                .ok_or_else(|| malformed("the blob is truncated"))
+        };
+        if word(0)? != FDT_MAGIC {
+            return Err(malformed("not a flattened device tree: bad magic"));
+        }
+        let total = (word(4)? as usize).min(dtb.len());
+        let off_struct = word(8)? as usize;
+        let off_strings = word(12)? as usize;
+        let off_rsv = word(16)? as usize;
+        let boot_cpu = word(28)?;
+        let size_strings = word(32)? as usize;
+        let strings = dtb
+            .get(off_strings..off_strings.saturating_add(size_strings).min(total))
+            .ok_or_else(|| malformed("the strings block is outside the blob"))?;
+
+        let mut reservations = Vec::new();
+        let mut at = off_rsv;
+        loop {
+            let hi = |o: usize| -> Result<u64> {
+                Ok((u64::from(word(o)?) << 32) | u64::from(word(o + 4)?))
+            };
+            let (address, size) = (hi(at)?, hi(at + 8)?);
+            if address == 0 && size == 0 {
+                break;
+            }
+            reservations.push((address, size));
+            at += 16;
+        }
+
+        let mut stack: Vec<FdtNode> = Vec::new();
+        let mut root = None;
+        let mut at = off_struct;
+        loop {
+            let token = word(at)?;
+            at += 4;
+            match token {
+                TOK_BEGIN_NODE => {
+                    let rest = dtb.get(at..total).unwrap_or(&[]);
+                    let len = rest
+                        .iter()
+                        .position(|b| *b == 0)
+                        .ok_or_else(|| malformed("an unterminated node name"))?;
+                    let name = core::str::from_utf8(&rest[..len])
+                        .map_err(|_| malformed("a node name is not UTF-8"))?;
+                    stack.push(FdtNode::new(name));
+                    at = (at + len + 1 + 3) & !3;
+                }
+                TOK_END_NODE => {
+                    let node = stack
+                        .pop()
+                        .ok_or_else(|| malformed("an end-node with nothing open"))?;
+                    match stack.last_mut() {
+                        Some(parent) => parent.children.push(node),
+                        None => root = Some(node),
+                    }
+                }
+                TOK_PROP => {
+                    let len = word(at)? as usize;
+                    let name_off = word(at + 4)? as usize;
+                    at += 8;
+                    let value = dtb
+                        .get(at..at + len)
+                        .ok_or_else(|| malformed("a property runs off the blob"))?;
+                    let name_bytes = strings
+                        .get(name_off..)
+                        .ok_or_else(|| malformed("a property name is outside the strings"))?;
+                    let end = name_bytes
+                        .iter()
+                        .position(|b| *b == 0)
+                        .ok_or_else(|| malformed("an unterminated property name"))?;
+                    let name = core::str::from_utf8(&name_bytes[..end])
+                        .map_err(|_| malformed("a property name is not UTF-8"))?;
+                    stack
+                        .last_mut()
+                        .ok_or_else(|| malformed("a property outside every node"))?
+                        .props
+                        .push((name.to_string(), value.to_vec()));
+                    at = (at + len + 3) & !3;
+                }
+                TOK_NOP => {}
+                TOK_END => break,
+                other => return Err(malformed(&format!("unknown token {other:#x}"))),
+            }
+        }
+        if !stack.is_empty() {
+            return Err(malformed("the structure block ends with nodes open"));
+        }
+        Ok(FdtTree {
+            root: root.ok_or_else(|| malformed("no root node"))?,
+            reservations,
+            boot_cpu,
+        })
+    }
+
+    /// The node at `path` (`"/soc/serial@7e201000"`; `"/"` is the root).
+    #[must_use]
+    pub fn node(&self, path: &str) -> Option<&FdtNode> {
+        path.split('/')
+            .filter(|c| !c.is_empty())
+            .try_fold(&self.root, |node, c| node.child(c))
+    }
+
+    /// The node at `path`, mutably.
+    pub fn node_mut(&mut self, path: &str) -> Option<&mut FdtNode> {
+        path.split('/')
+            .filter(|c| !c.is_empty())
+            .try_fold(&mut self.root, |node, c| node.child_mut(c))
+    }
+
+    /// The node at `path`, creating every missing node on the way.
+    pub fn node_or_insert(&mut self, path: &str) -> &mut FdtNode {
+        let mut node = &mut self.root;
+        for c in path.split('/').filter(|c| !c.is_empty()) {
+            node = node.child_or_insert(c);
+        }
+        node
+    }
+
+    /// The path of the node whose `phandle` (or legacy `linux,phandle`) is
+    /// `phandle`.
+    #[must_use]
+    pub fn path_of_phandle(&self, phandle: u32) -> Option<String> {
+        fn walk(node: &FdtNode, path: &str, phandle: u32) -> Option<String> {
+            if node.prop_u32("phandle") == Some(phandle)
+                || node.prop_u32("linux,phandle") == Some(phandle)
+            {
+                return Some(if path.is_empty() {
+                    "/".to_string()
+                } else {
+                    path.to_string()
+                });
+            }
+            node.children
+                .iter()
+                .find_map(|c| walk(c, &format!("{path}/{}", c.name), phandle))
+        }
+        walk(&self.root, "", phandle)
+    }
+
+    /// Encode the tree as a DTB.
+    ///
+    /// # Errors
+    ///
+    /// As [`FdtWriter::finish`].
+    pub fn to_dtb(&self) -> Result<Vec<u8>> {
+        fn emit(w: &mut FdtWriter, node: &FdtNode) -> Result<()> {
+            w.begin_node(&node.name);
+            for (name, value) in &node.props {
+                w.prop_bytes(name, value);
+            }
+            for child in &node.children {
+                emit(w, child)?;
+            }
+            w.end_node()
+        }
+        let mut w = FdtWriter::new();
+        w.set_boot_cpu(self.boot_cpu);
+        for (address, size) in &self.reservations {
+            w.reserve(*address, *size);
+        }
+        emit(&mut w, &self.root)?;
+        w.finish()
+    }
+}
+
 /// Pad `bytes` out to a 4-byte boundary with zeros.
 ///
 /// Node names and property data in the structure block are 4-byte aligned
@@ -402,6 +712,61 @@ mod tests {
             dtb.windows(needle.len()).any(|w| w == needle),
             "the reg cells are not where the format says"
         );
+    }
+
+    #[test]
+    fn a_tree_reads_back_edits_and_writes_out_again() {
+        let mut w = FdtWriter::new();
+        w.set_boot_cpu(3);
+        w.reserve(0x1000, 0x2000);
+        w.begin_node("");
+        w.prop_u32("#address-cells", 1);
+        w.begin_node("soc");
+        w.begin_node("serial@7e201000");
+        w.prop_str("status", "disabled");
+        w.prop_u32("phandle", 0x1e);
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.begin_node("chosen");
+        w.prop_str("bootargs", "quiet");
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        let dtb = w.finish().unwrap();
+
+        let mut tree = FdtTree::parse(&dtb).unwrap();
+        assert_eq!(tree.boot_cpu, 3);
+        assert_eq!(tree.reservations, [(0x1000, 0x2000)]);
+        assert_eq!(
+            tree.to_dtb().unwrap(),
+            dtb,
+            "an unedited tree is the same bytes"
+        );
+        assert_eq!(
+            tree.path_of_phandle(0x1e).as_deref(),
+            Some("/soc/serial@7e201000")
+        );
+        let serial = tree
+            .node_mut("/soc/serial")
+            .expect("found without its unit address");
+        serial.set_str("status", "okay");
+        tree.node_or_insert("/memory@0")
+            .set_cells("reg", &[0, 0x1c00_0000]);
+        assert!(tree.node_mut("/chosen").unwrap().remove("bootargs"));
+
+        let again = FdtTree::parse(&tree.to_dtb().unwrap()).unwrap();
+        assert_eq!(
+            again
+                .node("/soc/serial@7e201000")
+                .unwrap()
+                .prop_str("status"),
+            Some("okay")
+        );
+        assert_eq!(
+            again.node("/memory@0").unwrap().prop("reg"),
+            Some(&[0, 0, 0, 0, 0x1c, 0, 0, 0][..])
+        );
+        assert!(again.node("/chosen").unwrap().prop("bootargs").is_none());
+        assert!(FdtTree::parse(b"not a tree at all, clearly").is_err());
     }
 
     #[test]
