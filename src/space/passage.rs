@@ -345,6 +345,90 @@ impl Passage {
     }
 }
 
+/// Where an access of `need` to `[addr, addr + len)` goes when the flat
+/// entry holding it is a passage the whole range is clear through: the
+/// space behind it, at which address, decoded in which byte order — under
+/// which generation of this space.
+///
+/// What [`SpaceView::through_passage`] answers, for a cache that resolves
+/// the memory behind a filter itself and keeps it by generation (a JIT's
+/// software TLB, which wants a store and an addend rather than a
+/// [`DirectSpan`](super::DirectSpan)).
+#[derive(Debug)]
+#[non_exhaustive]
+#[doc(hidden)]
+pub struct Through {
+    /// The space the filter forwards to.
+    pub down: Arc<AddressSpace>,
+    /// `addr` in that space.
+    pub addr: u64,
+    /// The byte order the filtered access is decoded in: the passage's.
+    pub endian: Endian,
+    /// This space's generation, read after the passage was adopted and
+    /// before the ranges were: what makes the answer exact is that it is
+    /// still the generation when the answer is used.
+    pub generation: u64,
+}
+
+impl super::SpaceView<'_> {
+    /// The memory behind the passage that flat entry `index` is, for an
+    /// access of `need` — [`Perms::READ`], [`Perms::WRITE`] or
+    /// [`Perms::EXEC`] — to every byte of `[addr, addr + len)`, if the
+    /// filter publishes all of it clear for that and the passage's mapping
+    /// grants it.
+    ///
+    /// The same rules a cache built by the space keeps (`passing_map`,
+    /// `passage_resolve`): only in a space that knows its own handle, the
+    /// passage adopted before the generation is read and the generation read
+    /// (acquire) before the ranges, and [`Perms::WRITE`] only while the space
+    /// behind has no exclusive-monitor registration — a store served from
+    /// the memory behind cannot tell that monitor.
+    ///
+    /// `None` is "the filter's", never an error. The caller resolves the
+    /// address in [`Through::down`] itself, and keeps the answer exactly as
+    /// long as this space's generation is [`Through::generation`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn through_passage(
+        &self,
+        index: usize,
+        addr: u64,
+        len: u64,
+        need: Perms,
+    ) -> Option<Through> {
+        let p = self.topo.passages.iter().find(|p| p.index == index)?;
+        let end = addr.checked_add(len)?;
+        if addr < p.start || end > p.start.checked_add(p.len)? {
+            return None;
+        }
+        let this = &self.space().this;
+        if this.strong_count() == 0 {
+            return None;
+        }
+        p.adopt(this);
+        let generation = self.space().generation.load(Ordering::Acquire);
+        let down_addr = p.down(addr);
+        if !p
+            .through
+            .grants(down_addr, len)
+            .intersect(p.perms)
+            .contains(need)
+        {
+            return None;
+        }
+        let down = p.through.downstream()?;
+        if need.contains(Perms::WRITE) && down.monitor().has_registrations() {
+            return None;
+        }
+        Some(Through {
+            down,
+            addr: down_addr,
+            endian: p.endian,
+            generation,
+        })
+    }
+}
+
 /// The plain stores of a space with passages: its own, and for each passage
 /// the attached space's where they are clear.
 pub(super) fn passing_map(own: &QuickMap, passages: &[Passage]) -> QuickMap {

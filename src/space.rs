@@ -572,7 +572,7 @@ pub use flat::{EntryKind, FlatEntry, FlatLeaf, FlatTarget, FlatView, RegionId};
 pub use monitor::{
     ExclusiveMonitor, MAX_GRANULE_SHIFT, MIN_GRANULE_SHIFT, MONITOR_SLOTS, MonitorId, MonitorSlot,
 };
-pub use passage::{Clear, Transparency};
+pub use passage::{Clear, Through, Transparency};
 pub use region::{
     Alias, AliasId, CombinePolicy, Container, Mapping, MappingId, Region, RegionKind, RegionRef,
     RomWrite,

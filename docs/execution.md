@@ -64,7 +64,13 @@ device-register poll 1.2×, divides 2.3×, single-precision FP (not lifted)
 to four times slower than the interpreter. On `benches/l4_status_polls.rs`,
 whose time is in its device models, `jit-host` runs about 5% fewer host
 instructions than before this work and its wall clock is within noise of the
-interpreter's. The interpreter stays the default.
+interpreter's. On the STM32L496 and L4S5, whose core sits behind the
+firewall's filter, the software TLB fills through the filter's pass-through
+wherever it publishes a whole page clear (`core::space`'s `passage`), so the
+RAM rows there match the memory map's (`--bus fw`: RAM loads and stores
+119 → 157 M cycles a second, calls 114 → 137) and every verdict the
+firewall still has to give — the call gate, a closed segment, a fetch that
+may close it — reaches the filter. The interpreter stays the default.
 
 **A block now leaves on its tick allowance instead of being refused for a bound
 it might have exceeded.** A block used to have to prove its *worst case* fitted
