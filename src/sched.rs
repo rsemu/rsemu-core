@@ -1374,6 +1374,21 @@ impl TickCursor {
         }
     }
 
+    /// The tick [`TickCursor::set`] compares against: publishing any position
+    /// below it stores the position and does nothing else, and publishing one
+    /// at or past it catches devices up. `u64::MAX` when nothing is waiting.
+    ///
+    /// For a runnable that makes some of its accesses where it cannot publish
+    /// ahead of them — a translated core serving plain RAM from generated
+    /// code, which publishes just after — and so has to know that doing so
+    /// cannot reorder an access against a device's catch-up. It moves only
+    /// when the runnable publishes, accesses a device, or is between runs.
+    #[inline]
+    #[must_use]
+    pub fn deadline(&self) -> u64 {
+        self.inner.deadline.load(AtomicOrdering::Relaxed)
+    }
+
     /// What was last published.
     #[inline]
     #[must_use]
