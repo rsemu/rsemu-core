@@ -554,6 +554,20 @@ impl Default for WireIdAllocator {
 pub trait WireSink: Send + Sync {
     /// Called when `src` changes the level it drives on this sink's `line`.
     fn set_level(&self, src: WireId, line: u32, level: Level);
+
+    /// This sink as [`Any`](core::any::Any), for a driver that wants to know
+    /// **who** is listening on a net it drives, not merely that someone is.
+    ///
+    /// `None`, the default, is every sink that has not said: a driver asking
+    /// must then assume the sink sees each level at the instant it is driven.
+    /// The one asker today is a wired SPI master deciding whether its edges
+    /// may be delivered a frame at a time ([`crate::bus::spi`], *Frame-level
+    /// delivery*) — which it may only when every sink on its nets is one of
+    /// the fabric's own slave pins, and `Any` is how it recognises them
+    /// without `core` learning what an SPI bus is.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        None
+    }
 }
 
 /// The reverse half of a vectored interrupt line.
@@ -1679,6 +1693,24 @@ impl Wire {
     #[inline]
     pub fn sink_count(&self) -> usize {
         self.sinks.len()
+    }
+
+    /// Whether `f` holds for every sink still alive on this net, with the
+    /// input pin each was connected to.
+    ///
+    /// For a driver deciding what may observe its levels ([`WireSink::as_any`]
+    /// says why one would). A weak sink whose device is gone is skipped — it
+    /// observes nothing — and the walk stops at the first `false`. Delivers
+    /// nothing and takes no lock.
+    pub fn all_sinks(&self, mut f: impl FnMut(&dyn WireSink, u32) -> bool) -> bool {
+        let mut all = true;
+        for port in self.sinks.iter() {
+            if !all {
+                break;
+            }
+            port.sink.with(|s| all = f(s, port.line));
+        }
+        all
     }
 
     /// How many deliveries have given up at [`Wire::SETTLE_LIMIT`].
