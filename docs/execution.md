@@ -22,7 +22,8 @@ block to a WebAssembly module instead.
 **AArch64 has a frontend** means an AArch64 *guest* is lowered to host code —
 which is not the same claim as having an aarch64 code generator. There are
 three backends: `jit::x86` (x86-64 Linux), `jit::arm64` (aarch64 Linux, written
-on an x86-64 machine and therefore never yet executed) and `jit::wasm`
+on an x86-64 machine and executed by the `aarch64 JIT` workflow's native
+runner) and `jit::wasm`
 (`engine = "jit-wasm"`, a `WebAssembly.Module` per block). **Every number in the
 table below was taken on x86-64 Linux under `jit-host`**, so it says nothing
 about the other two. Each row below is the median of interleaved
@@ -88,6 +89,16 @@ be that same portable backend. A backend without those two still beats the
 interpreter on plain arithmetic but measured 0.66–0.74× of it on the divide,
 DSP and floating-point guests, so it is not used either.
 `ArmV7m::with_engine` still takes the engine it is given.
+
+`jit::arm64` has the x86 backend's five lift features too — divides, pure
+helper calls, in-place slot reads, exits that store their own boundary and
+the self-linked one-block loop — so `jit-host` is native on aarch64 Linux.
+On GitHub's arm64 runner (`v7m_dispatch --no-step`, guest Mcycles per wall
+second against the interpreter): ALU loop 8.7×, under SysTick 7.7×, divides
+2.9×, the DSP loop 3.1×, RAM 2.2×, calls 1.6×, FP 1.7×, a device poll 1.4×
+(1.2× behind the firewall). macOS still has no host backend (`MAP_JIT` and
+`pthread_jit_write_protect_np` are outside the dependency policy), so there
+`jit-host` is the interpreter.
 
 **A block now leaves on its tick allowance instead of being refused for a bound
 it might have exceeded.** A block used to have to prove its *worst case* fitted
