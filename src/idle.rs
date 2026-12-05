@@ -810,6 +810,40 @@ impl<S: Clone + PartialEq> Tracker<S> {
         }
     }
 
+    /// Whether [`step`](Tracker::step) for a step from `before` to `after`
+    /// would build a snapshot — and so whether it can only be asked once the
+    /// processor's state is where `after` says it is.
+    ///
+    /// For an owner that runs several instructions before its registers are
+    /// written back — a translated block keeps them in temporaries — and
+    /// tells the tracker about each step as it goes: a step this answers
+    /// `false` for reads nothing but its arguments and memory, and one it
+    /// answers `true` for has to wait until the state is written back. The
+    /// arms are [`step`](Tracker::step)'s, in its order, so the two cannot
+    /// disagree about which steps look.
+    #[inline]
+    #[must_use]
+    pub fn needs_state(&self, before: u64, after: u64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.phase == Phase::Watching && self.wait > 0 {
+            return false;
+        }
+        // What `wake` would leave a confirmed head as.
+        let phase = match self.phase {
+            Phase::Confirmed if self.kept.is_some() => Phase::Resuming,
+            Phase::Confirmed => Phase::Watching,
+            phase => phase,
+        };
+        match phase {
+            Phase::Watching => self.wait == 0 && after <= before,
+            Phase::Resuming => self.kept.as_ref().is_some_and(|k| k.head == after),
+            Phase::Recording => after == self.head,
+            Phase::Confirmed => false,
+        }
+    }
+
     /// The confirmed loop, if the processor sits at its head.
     #[must_use]
     pub fn confirmed(&self) -> Option<IdleLoop> {
