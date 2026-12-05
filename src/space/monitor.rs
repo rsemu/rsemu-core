@@ -431,6 +431,21 @@ impl ExclusiveMonitor {
         None
     }
 
+    /// Whether any slot is handed out — whether a store here could matter to
+    /// anyone's reservation, now or later.
+    ///
+    /// A registration made directly through
+    /// [`register`](ExclusiveMonitor::register) rather than
+    /// [`MonitorSlot::new`] tells no filter forwarding into this space, so a
+    /// cache that stores through one may already have decided it did not
+    /// need to tell this monitor. Register through `MonitorSlot::new`.
+    #[must_use]
+    pub fn has_registrations(&self) -> bool {
+        self.claimed
+            .iter()
+            .any(|word| word.load(Ordering::Acquire) != 0)
+    }
+
     /// Give a slot back. The reservation it held, if any, is dropped.
     pub fn release(&self, id: MonitorId) {
         self.clear(id);
@@ -570,6 +585,10 @@ impl MonitorSlot {
     #[must_use]
     pub fn new(space: Arc<AddressSpace>, shift: u32) -> Option<MonitorSlot> {
         let id = space.monitor().register(shift)?;
+        // A space that stores reach through a filter's passage
+        // (`core::space`'s `passage`) only lets them by its monitor while
+        // nobody is registered there: from now on somebody is.
+        space.notify_watchers();
         Some(MonitorSlot { space, id })
     }
 

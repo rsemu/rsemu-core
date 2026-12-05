@@ -162,8 +162,8 @@ enum Store {
 }
 
 /// One flat entry that is a plain store, as a master may keep it.
-#[derive(Debug)]
-struct Span {
+#[derive(Debug, Clone)]
+pub(super) struct Span {
     /// First guest address covered.
     start: u64,
     /// How many bytes.
@@ -351,6 +351,33 @@ impl Seat {
         addr.wrapping_sub(self.start) < self.len
     }
 
+    /// The part of the seat inside `gap`, which holds the address the seat
+    /// was taken at.
+    ///
+    /// An entry and the map's spans do not overlap — except where the entry
+    /// is a passage (`passage::Passage`) and the map holds the memory behind
+    /// it. A seat on such an entry must not stand in front of that memory, so
+    /// it is cut down to the stretch no span covers. Where the entry is not a
+    /// passage the cut takes nothing away: the gap is at least the entry.
+    #[inline]
+    fn within(self, gap: Gap) -> Seat {
+        if gap.len == 0 {
+            return self;
+        }
+        let end = |start: u64, len: u64| u128::from(start) + u128::from(len);
+        let lo = self.start.max(gap.start);
+        let hi = end(self.start, self.len).min(end(gap.start, gap.len));
+        if u128::from(lo) >= hi {
+            return Seat::NONE;
+        }
+        Seat {
+            start: lo,
+            // At most the seat's own length, so it fits.
+            len: (hi - u128::from(lo)) as u64,
+            index: self.index,
+        }
+    }
+
     /// Make `seat` the newer of `seats`, keeping the one it displaces unless
     /// that is the same entry.
     #[inline(always)]
@@ -478,6 +505,32 @@ impl QuickMap {
         Some(Last::of(span, index))
     }
 
+    /// A copy of this map's spans, for a space that adds its passages'
+    /// to them ([`passage::passing_map`](super::passage::passing_map)).
+    pub(super) fn clone_spans(&self) -> Passing {
+        Passing {
+            spans: self.spans.clone(),
+        }
+    }
+
+    /// Call `f` with each span's part inside `[lo, hi)`: its first address,
+    /// its length, and the span.
+    pub(super) fn each_within(&self, lo: u64, hi: u64, mut f: impl FnMut(u64, u64, &Span)) {
+        let first = self
+            .spans
+            .partition_point(|s| s.start.saturating_add(s.len) <= lo);
+        for s in self.spans.get(first..).unwrap_or(&[]) {
+            if s.start >= hi {
+                break;
+            }
+            let a = s.start.max(lo);
+            let b = s.start.saturating_add(s.len).min(hi);
+            if a < b {
+                f(a, b - a, s);
+            }
+        }
+    }
+
     /// The stretch of addresses around `addr` that no span covers, or
     /// [`Gap::NONE`] if a span does cover it — in which case whatever turned
     /// the access away was about that access (its width, its permission) and
@@ -507,6 +560,50 @@ impl QuickMap {
         Gap {
             start,
             len: end.wrapping_sub(start),
+        }
+    }
+}
+
+/// A [`QuickMap`] being extended with spans seen through passages.
+#[derive(Debug)]
+pub(super) struct Passing {
+    spans: Vec<Span>,
+}
+
+impl Passing {
+    /// Add the `len` bytes of `span` from `from`, an address in the space
+    /// `span` belongs to, as this space's `at`: answering on `perms` as
+    /// well as on the span's own, in `endian`.
+    pub(super) fn push_through(
+        &mut self,
+        span: &Span,
+        from: u64,
+        at: u64,
+        len: u64,
+        perms: Perms,
+        endian: Endian,
+    ) {
+        let perms = perms.intersect(span.perms);
+        if perms.is_none() || len == 0 {
+            return;
+        }
+        self.spans.push(Span {
+            start: at,
+            len,
+            offset: span.offset.wrapping_add(from.wrapping_sub(span.start)),
+            perms,
+            endian,
+            store: span.store.clone(),
+        });
+    }
+
+    /// The map: sorted, as a [`QuickMap`]'s spans are.
+    pub(super) fn finish(mut self) -> QuickMap {
+        self.spans.sort_by_key(|s| s.start);
+        let buckets = Buckets::build(&self.spans);
+        QuickMap {
+            spans: self.spans,
+            buckets,
         }
     }
 }
@@ -893,6 +990,7 @@ impl AccessCache {
         }
         let mut seat = Seat::NONE;
         let res = space.read_seating(&mut seat, addr, width, attrs);
+        let seat = seat.within(self.gap);
         // Nothing landed on: a hole, or a space in the middle of a
         // retopology.
         if seat.len != 0 {
@@ -1095,6 +1193,7 @@ impl AccessCache {
         }
         let mut seat = Seat::NONE;
         let res = space.write_seating(&mut seat, addr, width, value, attrs);
+        let seat = seat.within(self.gap);
         if seat.len != 0 {
             Seat::keep(&mut self.store_seats, seat);
         }

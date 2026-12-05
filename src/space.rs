@@ -327,6 +327,21 @@
 //! * [`SpaceView`] — one guard held across a burst (a DMA transfer, a dump):
 //!   4.1 ns a fetch with the guard amortised away.
 //!
+//! ## Through a filter
+//!
+//! A master whose space is nothing but one device that judges every access
+//! and forwards it to a second space — the STM32 Firewall's `bus` region is
+//! the case — has no plain store in its space, so neither cache has anything
+//! to hold. A filter can say where its judgement is a formality: its
+//! [`MemOps::transparency`] publishes the ranges ([`Clear`]) in which it
+//! would let an access through and change nothing, and in a space made with
+//! [`AddressSpace::into_shared`] both caches then reach the memory behind the
+//! filter directly there. A change of what is clear, a retopology behind the
+//! filter and a monitor registration there all bump this space's generation,
+//! so a holder of a generation — every cache, a kept [`DirectSpan`], a JIT's
+//! TLB, an IR lift's memory helpers — needs nothing new to stay exact. The
+//! `passage` module has the contract both sides keep.
+//!
 //! # Where this module's time actually goes
 //!
 //! `benches/a64_linux_boot.rs`'s profile has had a row reading *"the address
@@ -512,6 +527,7 @@ mod direct;
 mod dispatch;
 mod flat;
 mod monitor;
+mod passage;
 mod region;
 mod store;
 
@@ -556,6 +572,7 @@ pub use flat::{EntryKind, FlatEntry, FlatLeaf, FlatTarget, FlatView, RegionId};
 pub use monitor::{
     ExclusiveMonitor, MAX_GRANULE_SHIFT, MIN_GRANULE_SHIFT, MONITOR_SLOTS, MonitorId, MonitorSlot,
 };
+pub use passage::{Clear, Transparency};
 pub use region::{
     Alias, AliasId, CombinePolicy, Container, Mapping, MappingId, Region, RegionKind, RegionRef,
     RomWrite,
@@ -566,7 +583,7 @@ use crate::core::error::{BusError, Error};
 use crate::core::sync::{LockRank, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::core::value::{Endian, Width};
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use flat::RebaseIndex;
@@ -678,6 +695,10 @@ struct Topology {
     /// that could be a device. Shared out by [`AddressSpace::quick_map`] to
     /// each [`AccessCache`], and replaced — never edited — on a retopology.
     quick: Arc<cache::QuickMap>,
+    /// The entries of `flat` that are filters publishing a [`Transparency`]
+    /// (`passage`), in entry order. Almost always empty, and then the space
+    /// is exactly what it was without them.
+    passages: Vec<passage::Passage>,
     dispatch: Option<Dispatch>,
     rebase_index: RebaseIndex,
     /// Set when `root` has changed and the derived state has not caught up.
@@ -769,6 +790,19 @@ pub struct AddressSpace {
     /// that *is* on that path — `monitor`'s summary word above all — onto a
     /// different cache line. At the end of the struct it moves nothing.
     bus_lock: BusLock,
+    /// This space's own handle, when it was made shared by
+    /// [`AddressSpace::into_shared`]; empty otherwise.
+    ///
+    /// What a [`Transparency`] needs to bump this space's generation when
+    /// it changes, so a space without it never builds anything from a
+    /// passage (`passage`). After `bus_lock`, for `bus_lock`'s reason.
+    this: Weak<AddressSpace>,
+    /// The transparencies forwarding into this space, told when it is
+    /// retopologised, gains a monitor registration, or is dropped.
+    watchers: Mutex<Vec<Weak<Transparency>>>,
+    /// The last map [`quick_map`](AddressSpace::quick_map) built from this
+    /// space's passages, with the generation it was built under. Derived.
+    passing: Mutex<Option<(u64, Arc<cache::QuickMap>)>>,
 }
 
 impl AddressSpace {
@@ -794,6 +828,7 @@ impl AddressSpace {
                     next_id: 1,
                     flat: FlatView::default(),
                     quick: Arc::default(),
+                    passages: Vec::new(),
                     dispatch: None,
                     rebase_index: RebaseIndex::new(),
                     dirty: false,
@@ -806,6 +841,53 @@ impl AddressSpace {
             unassigned_last_write: AtomicU64::new(0),
             unassigned_pages: Mutex::with_rank(LockRank::LEAF, alloc::collections::BTreeMap::new()),
             bus_lock: BusLock::new(),
+            this: Weak::new(),
+            watchers: Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            passing: Mutex::with_rank(LockRank::LEAF, None),
+        }
+    }
+
+    /// Share the space, as a machine does: an `Arc` that also knows itself.
+    ///
+    /// Equivalent to `Arc::new(space)` in every respect but one. A filter
+    /// region whose accesses can pass straight through to the memory behind
+    /// it ([`Transparency`]) has to be able to bump the generation of the
+    /// spaces it is mapped in, and for that it needs their handles; a space
+    /// made shared this way can hand its own over, and so lets its masters'
+    /// caches serve the memory behind such a filter directly. A space shared
+    /// with `Arc::new` still sends every access through the filter, which is
+    /// always correct and only slower.
+    #[must_use]
+    pub fn into_shared(self) -> Arc<AddressSpace> {
+        Arc::new_cyclic(|this| {
+            let mut space = self;
+            space.this = Weak::clone(this);
+            space
+        })
+    }
+
+    /// Tell `watcher` when this space's plain stores change: on every
+    /// retopology, on a monitor registration through [`MonitorSlot::new`],
+    /// and when the space is dropped.
+    pub(crate) fn watch(&self, watcher: Weak<Transparency>) {
+        let mut list = self.watchers.lock();
+        list.retain(|w| w.strong_count() != 0);
+        if !list.iter().any(|w| w.ptr_eq(&watcher)) {
+            list.push(watcher);
+        }
+    }
+
+    /// Invalidate whatever the watching transparencies' spaces built on
+    /// this one.
+    fn notify_watchers(&self) {
+        let watchers: Vec<Arc<Transparency>> = self
+            .watchers
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for w in &watchers {
+            w.invalidate();
         }
     }
 
@@ -1159,7 +1241,35 @@ impl AddressSpace {
     /// them equal is holding the current map.
     fn quick_map(&self) -> Option<(Arc<cache::QuickMap>, u64)> {
         let topo = self.topo.try_read()?;
-        Some((Arc::clone(&topo.quick), self.generation()))
+        if topo.passages.is_empty() || self.this.strong_count() == 0 {
+            return Some((Arc::clone(&topo.quick), self.generation()));
+        }
+        Some(self.passing_map(&topo))
+    }
+
+    /// [`quick_map`](AddressSpace::quick_map) for a space with passages:
+    /// its own stores and the clear ones behind each passage, built once per
+    /// generation and shared by every cache that asks under it.
+    ///
+    /// The generation is read *after* the passages are adopted and *before*
+    /// anything is read through them — see `passage`, "Generations" — so a
+    /// change made during the build leaves the map tagged with a generation
+    /// that is already stale.
+    #[inline(never)]
+    fn passing_map(&self, topo: &Topology) -> (Arc<cache::QuickMap>, u64) {
+        for p in &topo.passages {
+            p.adopt(&self.this);
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Some((built, map)) = &*self.passing.lock()
+            && *built == generation
+        {
+            return (Arc::clone(map), generation);
+        }
+        // Not under `passing`: the build takes the attached spaces' guards.
+        let map = Arc::new(passage::passing_map(&topo.quick, &topo.passages));
+        *self.passing.lock() = Some((generation, Arc::clone(&map)));
+        (map, generation)
     }
 
     // -----------------------------------------------------------------
@@ -2342,6 +2452,20 @@ pub struct TopologyGuard<'a> {
     topo: RwLockWriteGuard<'a, Topology>,
 }
 
+/// A space that goes takes the memory behind every passage into it with it:
+/// whatever a cache built on that memory is invalidated.
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        // Without the lock — a space is dropped wherever its last handle
+        // goes, which may be under a lock of any rank — and so nothing at
+        // all for the space nothing forwards into, which is nearly every one.
+        let watchers = core::mem::take(self.watchers.get_mut());
+        for w in watchers.iter().filter_map(Weak::upgrade) {
+            w.invalidate();
+        }
+    }
+}
+
 impl Drop for TopologyGuard<'_> {
     fn drop(&mut self) {
         self.sync();
@@ -2617,11 +2741,25 @@ impl TopologyGuard<'_> {
         };
         self.topo.dispatch = Dispatch::build(&flat, self.space.dispatch_policy);
         self.topo.quick = Arc::new(cache::QuickMap::build(&flat));
+        self.topo.passages = flat
+            .entries()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e.kind() {
+                EntryKind::Single(leaf) if e.write_to().is_none() => {
+                    passage::Passage::of(leaf, e.start(), e.len(), i)
+                }
+                _ => None,
+            })
+            .collect();
         self.topo.flat = flat;
         self.topo.rebase_index = index;
         // The write guard excludes every reader, so this cannot race;
         // `fetch_add` for the ordering, not for the atomicity.
         self.space.generation.fetch_add(1, Ordering::Relaxed);
+        // And whatever another space built on this one's stores, through a
+        // filter forwarding here, is stale with it.
+        self.space.notify_watchers();
     }
 
     fn no_such_mapping(&self, id: MappingId) -> Error {

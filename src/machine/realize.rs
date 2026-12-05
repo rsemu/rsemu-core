@@ -1060,7 +1060,7 @@ impl<'a> Realizer<'a> {
         let mut spaces = self.map_regions()?;
         let shared: Vec<(String, Arc<AddressSpace>)> = core::mem::take(&mut spaces)
             .into_iter()
-            .map(|(name, space)| (name, Arc::new(space)))
+            .map(|(name, space)| (name, space.into_shared()))
             .collect();
         self.bind_devices(&shared)?;
         let (nets, sweep) = self.build_wires()?;

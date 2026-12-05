@@ -61,6 +61,7 @@ use super::{
     AddressSpace, EntryKind, FlatTarget, MemAttrs, MemResult, Perms, RamStore, RomStore, SpaceView,
 };
 use crate::core::value::{Endian, Width};
+use core::sync::atomic::Ordering;
 
 /// The memory behind a [`DirectSpan`].
 #[derive(Debug, Clone)]
@@ -428,13 +429,17 @@ impl SpaceView<'_> {
             return None;
         }
         let end = addr.checked_add(len)?;
-        let entry = self.flat_view().entry(self.locate(addr)?)?;
+        let index = self.locate(addr)?;
+        let entry = self.flat_view().entry(index)?;
         if entry.start() > addr || entry.end() < end {
             return None;
         }
         let EntryKind::Single(leaf) = entry.kind() else {
             return None;
         };
+        if let FlatTarget::Io(..) = leaf.target() {
+            return self.passage_resolve(index, addr, len);
+        }
         if leaf.is_rebasable() {
             return None;
         }
@@ -471,6 +476,34 @@ impl SpaceView<'_> {
             generation: self.space().generation(),
         };
         Some((span, leaf.perms()))
+    }
+
+    /// [`direct_resolve`](SpaceView::direct_resolve) for a span inside entry
+    /// `index`, a device: the memory behind it, if the entry is a passage
+    /// (`passage`) and the whole span is clear.
+    ///
+    /// The span is tagged with this space's generation, read after the
+    /// passage is adopted and before the transparency and the attached space
+    /// are — `passage`, "Generations" — and decoded in the passage's byte
+    /// order, which is the one the filtered access is decoded in.
+    #[inline(never)]
+    fn passage_resolve(&self, index: usize, addr: u64, len: u64) -> Option<(DirectSpan, Perms)> {
+        let p = self.topo.passages.iter().find(|p| p.index == index)?;
+        let this = &self.space().this;
+        if this.strong_count() == 0 {
+            return None;
+        }
+        p.adopt(this);
+        let generation = self.space().generation.load(Ordering::Acquire);
+        let clear = p.through.grants(p.down(addr), len).intersect(p.perms);
+        if clear.is_none() {
+            return None;
+        }
+        let down = p.through.downstream()?;
+        let (mut span, perms) = down.try_view()?.direct_resolve(p.down(addr), len)?;
+        span.generation = generation;
+        span.endian = p.endian;
+        Some((span, perms.intersect(clear)))
     }
 }
 

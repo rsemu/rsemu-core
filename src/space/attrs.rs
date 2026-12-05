@@ -982,6 +982,26 @@ pub trait MemOps: fmt::Debug + Send + Sync {
         let _ = (offset, len);
         false
     }
+
+    /// For a **filter** — a region that judges each access and forwards it,
+    /// unchanged, to another space — what it publishes about the accesses
+    /// it would let through untouched. `None`, the default, for everything
+    /// else.
+    ///
+    /// Returning `Some` is a promise, and `core::space`'s module
+    /// `passage` states it in full: accesses are forwarded at the same
+    /// offset with the same bytes and attributes to the space the
+    /// [`Transparency`](super::Transparency) is attached to; every range it
+    /// marks clear is one where skipping the filter is unobservable; and a
+    /// change that would falsify a range is published before it takes
+    /// effect. A space may then let its masters' caches reach the memory
+    /// behind the filter directly where it is clear.
+    ///
+    /// Asked once per retopology, so the answer has to be fixed for the
+    /// region's lifetime: what changes is the transparency's contents.
+    fn transparency(&self) -> Option<alloc::sync::Arc<super::Transparency>> {
+        None
+    }
 }
 
 /// One run of equally sized erase blocks inside a programmable region.
