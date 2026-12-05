@@ -48,14 +48,23 @@ the scheduler's mid-round stops, device stalls and the firewall's pass-through
 are exact by construction. `src/cpu/arm/v7m/liftdiff.rs` holds all three
 engines to one snapshot after every budget over random and directed programs
 and the built conformance corpus; the L4 idle-skip tests do the same for whole
-machines. Measured under `jit-host` on x86-64 (`benches/v7m_dispatch.rs`,
-`run_budget`, guest cycles a wall second against the interpreter): ALU loop
-1.67×, the same under a 1 kHz SysTick 1.63×, RAM loads and stores 1.10×,
-calls and returns 0.82×, a device-register poll 1.00×, single-precision FP
-(not lifted) 0.74×; the portable `jit` is three to four times slower than the
-interpreter. On `benches/l4_status_polls.rs`, whose time is in its device
-models, `jit-host` is within 5% of the interpreter either way. The interpreter
-stays the default.
+machines. Four things keep that exact and still cheap (#87): a run of
+boundaries with no access between them is closed with one epilogue
+(`IrHost::stretch`, as far as SysTick, the allowance and the idle tracker's
+back-off allow); an aligned access to plain RAM is served from generated code
+through a software TLB and then pays the interpreter's cycle, publish and
+scheduler question; the registers live in a slot array generated code reads
+and writes in place; and `jit::x86` lowers `UDIV`/`SDIV` (a zero divisor still
+leaves the block for the interpreter, which owns `CCR.DIV_0_TRP`). Measured
+under `jit-host` on x86-64 (`benches/v7m_dispatch.rs`, `run_budget`, guest
+cycles a wall second against the interpreter): ALU loop 4.2×, the same under a
+1 kHz SysTick 3.6×, RAM loads and stores 1.5×, calls and returns 1.1×, a
+device-register poll 1.2×, divides 2.3×, single-precision FP (not lifted)
+0.7×; the portable `jit` replays every boundary on `ir::Interp` and is three
+to four times slower than the interpreter. On `benches/l4_status_polls.rs`,
+whose time is in its device models, `jit-host` runs about 5% fewer host
+instructions than before this work and its wall clock is within noise of the
+interpreter's. The interpreter stays the default.
 
 **A block now leaves on its tick allowance instead of being refused for a bound
 it might have exceeded.** A block used to have to prove its *worst case* fitted
