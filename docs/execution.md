@@ -55,12 +55,18 @@ back-off allow); an aligned access to plain RAM is served from generated code
 through a software TLB and then pays the interpreter's cycle, publish and
 scheduler question; the registers live in a slot array generated code reads
 and writes in place; and `jit::x86` lowers `UDIV`/`SDIV` (a zero divisor still
-leaves the block for the interpreter, which owns `CCR.DIV_0_TRP`). Measured
+leaves the block for the interpreter, which owns `CCR.DIV_0_TRP`). The
+FPv4-SP/FPv5-SP instructions and the DSP extension are lifted too, their
+arithmetic a pure helper call (`ir::HELPER_PURE`) into the interpreter's own
+function with `FPSCR`, `Q` and `GE` passed through, so results and cumulative
+flags are the interpreter's on every host; `ExecuteFPCheck` (`NOCP`, lazy
+state preservation, `CONTROL.FPCA`) stays the interpreter's, through the block
+cache's key. Measured
 under `jit-host` on x86-64 (`benches/v7m_dispatch.rs`, `run_budget`, guest
 cycles a wall second against the interpreter): ALU loop 4.2×, the same under a
 1 kHz SysTick 3.6×, RAM loads and stores 1.5×, calls and returns 1.1×, a
-device-register poll 1.2×, divides 2.3×, single-precision FP (not lifted)
-0.7×; the portable `jit` replays every boundary on `ir::Interp` and is three
+device-register poll 1.2×, divides 2.3×, single-precision FP 1.3× (0.64×
+before it was lifted), a DSP filter loop 2.0× (0.63× before); the portable `jit` replays every boundary on `ir::Interp` and is three
 to four times slower than the interpreter. On `benches/l4_status_polls.rs`,
 whose time is in its device models, `jit-host` runs about 5% fewer host
 instructions than before this work and its wall clock is within noise of the
