@@ -398,6 +398,20 @@ impl ExportId {
     /// `st.sysboot`, and lives behind their features.
     pub const FLASH_PORT: ExportId = ExportId(23);
 
+    /// A MIPI DSI peripheral as the host controller on the far end of its
+    /// link sees it: a packet in, a response out, and the video stream.
+    /// Transported as [`Export::Opaque`]; the handle's type
+    /// (`bus::dsi::DsiPort`) is a contract between a DSI host (`st.dsi`) and
+    /// the panel controllers on its link, and lives behind `bus-dsi`.
+    pub const DSI_PERIPHERAL: ExportId = ExportId(24);
+
+    /// A display controller's pixel output as a link that carries it on
+    /// sees it: the active area, a row of it, and a frame counter.
+    /// Transported as [`Export::Opaque`]; the handle's type
+    /// (`bus::dsi::SourcePort`) is a contract between an LTDC and the DSI
+    /// host it feeds, and lives behind `bus-dsi`.
+    pub const PIXEL_SOURCE: ExportId = ExportId(25);
+
     /// The name this id is known by, for an error message.
     ///
     /// `None` for an id nothing in this crate defines, which an embedder's own
@@ -425,6 +439,8 @@ impl ExportId {
             ExportId::ENTROPY_METER => Some("entropy meter"),
             ExportId::NRF_EVENTS => Some("nRF52 PPI event fabric"),
             ExportId::FLASH_PORT => Some("flash bootloader port"),
+            ExportId::DSI_PERIPHERAL => Some("DSI peripheral"),
+            ExportId::PIXEL_SOURCE => Some("pixel source"),
             _ => None,
         }
     }
