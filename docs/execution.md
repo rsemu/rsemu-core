@@ -79,6 +79,16 @@ RAM rows there match the memory map's (`--bus fw`: RAM loads and stores
 firewall still has to give — the call gate, a closed segment, a fetch that
 may close it — reaches the filter. The interpreter stays the default.
 
+Because the translated engines are a speed knob, the `engine` property never
+picks one slower than the interpreter (`Engine::effective`, #128): `jit` — the
+portable backend, a quarter to two fifths of the interpreter's speed — runs
+the interpreter, and so does `jit-host` on a build without a host backend that
+compiles divides and pure helper calls (macOS, Windows, wasm), where it would
+be that same portable backend. A backend without those two still beats the
+interpreter on plain arithmetic but measured 0.66–0.74× of it on the divide,
+DSP and floating-point guests, so it is not used either.
+`ArmV7m::with_engine` still takes the engine it is given.
+
 **A block now leaves on its tick allowance instead of being refused for a bound
 it might have exceeded.** A block used to have to prove its *worst case* fitted
 what remained of the scheduler quantum, so the last part of every quantum
