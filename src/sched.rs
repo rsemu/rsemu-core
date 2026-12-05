@@ -1419,6 +1419,11 @@ impl TickCursor {
     /// took on during the call (a frame a write started) is in it. A
     /// runnable skipping ahead ([`core::idle`](crate::core::idle)) stops
     /// short of it.
+    ///
+    /// "Event" here includes a change a device keeps from the scheduler
+    /// because every read catches up to it by itself
+    /// ([`LazyDevice::next_read_change_tick`]): no round ends there, but a
+    /// skip of a loop that polls the device has to.
     #[must_use]
     pub fn next_device_event(&self, now: u64) -> u64 {
         // Cloned out, as in `reach`: the slot list's lock is a leaf, and so
@@ -1426,7 +1431,7 @@ impl TickCursor {
         let slots = self.inner.slots.lock().clone();
         let mut next = u64::MAX;
         for slot in slots.iter().flat_map(|s| s.iter()) {
-            if let Some(at) = slot.cursor_deadline(now) {
+            if let Some(at) = slot.read_change_deadline(now) {
                 next = next.min(at.max(now));
             }
         }
@@ -1466,7 +1471,7 @@ impl TickCursor {
                 if !slot.read_at_readers.load(AtomicOrdering::Relaxed) {
                     continue;
                 }
-                let Some(event) = slot.next_event_tick() else {
+                let Some(event) = slot.next_read_change_tick() else {
                     continue;
                 };
                 // A line that never reaches the event — it does not move,
@@ -2740,6 +2745,18 @@ pub trait LazyDevice: Send + Sync {
         None
     }
 
+    /// The first tick at which a read of this device may answer differently,
+    /// where that is before its next event: a change every read catches up
+    /// to by itself, which bounds an idle skip
+    /// ([`TickCursor::next_device_event`]) and not a round.
+    ///
+    /// See [`crate::core::device::Device::next_read_change_tick`], which is
+    /// where this is documented and where a device declares it. The default
+    /// is the next event.
+    fn next_read_change_tick(&self) -> Option<u64> {
+        self.next_event_tick()
+    }
+
     /// Whether this device must be caught up on every tick of the runnable that
     /// is executing, rather than only at its own next event.
     ///
@@ -3723,6 +3740,24 @@ impl LazySlot {
 
     /// [`LazySlot::cursor_deadline`] of a slot whose lock the caller holds.
     fn deadline_in(state: &LazyState, now: u64) -> Option<u64> {
+        Self::deadline_of(state, now, |d| d.next_event_tick())
+    }
+
+    /// Where a read of the device next answers differently
+    /// ([`LazyDevice::next_read_change_tick`]), in the running runnable's
+    /// ticks: [`LazySlot::cursor_deadline`] for a skip rather than a
+    /// catch-up ([`TickCursor::next_device_event`]).
+    fn read_change_deadline(&self, now: u64) -> Option<u64> {
+        Self::deadline_of(&self.state.lock(), now, |d| d.next_read_change_tick())
+    }
+
+    /// The tick `tick_of` names for the device, in the running runnable's
+    /// ticks, from a slot whose lock the caller holds.
+    fn deadline_of(
+        state: &LazyState,
+        now: u64,
+        tick_of: impl FnOnce(&dyn LazyDevice) -> Option<u64>,
+    ) -> Option<u64> {
         let live = state.live.as_ref()?;
         let device = state.device.as_ref()?;
         if device.sampled_every_cycle() {
@@ -3730,7 +3765,7 @@ impl LazySlot {
             // next cycle is the deadline.
             return Some(now + 1);
         }
-        let event = device.next_event_tick()?;
+        let event = tick_of(device.as_ref())?;
         let ahead = event.saturating_sub(live.base_tick);
         Some(live.base_cursor.saturating_add(live.ratio.backward(ahead)))
     }
@@ -3782,6 +3817,16 @@ impl LazySlot {
     fn next_event_tick(&self) -> Option<u64> {
         let state = self.state.lock();
         state.device.as_ref().and_then(|d| d.next_event_tick())
+    }
+
+    /// [`LazySlot::next_event_tick`] for
+    /// [`LazyDevice::next_read_change_tick`].
+    fn next_read_change_tick(&self) -> Option<u64> {
+        let state = self.state.lock();
+        state
+            .device
+            .as_ref()
+            .and_then(|d| d.next_read_change_tick())
     }
 
     /// Where the device has simulated up to, advancing nothing.
@@ -9568,6 +9613,73 @@ mod tests {
         // Outside a `run` call there is no view and nothing to convert.
         let cursor = sched.runnable_cursor(wiring[0].0).unwrap();
         assert_eq!(cursor.next_device_event(1_000), u64::MAX);
+    }
+
+    /// A device whose next change only a read can see (`st.rng`'s word with
+    /// its interrupt off): no event, so no round ends there.
+    #[derive(Debug, Default)]
+    struct ReadChange {
+        tick: u64,
+        change: Option<u64>,
+    }
+
+    impl LazyDevice for ReadChange {
+        fn current_tick(&self) -> u64 {
+            self.tick
+        }
+        fn advance_to(&mut self, tick: u64) {
+            self.tick = tick;
+        }
+        fn next_read_change_tick(&self) -> Option<u64> {
+            self.change
+        }
+    }
+
+    /// A change a read catches up to by itself ends no round, and still
+    /// bounds an idle skip — on the runnable's own crystal through its live
+    /// view, and on a shared one through the read view a device that asks
+    /// for one is given (#125).
+    #[test]
+    fn a_read_change_bounds_a_skip_and_ends_no_round() {
+        for shared in [false, true] {
+            let (mut sched, cpu, ppu) = nes_scheduler();
+            let dev = sched.add_lazy_device(
+                ppu,
+                Box::new(ReadChange {
+                    change: Some(3_000),
+                    ..ReadChange::default()
+                }),
+            );
+            sched.lazy_handle(dev).unwrap().read_at_readers();
+            assert_eq!(sched.lazy_deadline(), None, "not an event");
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            let mut domains = alloc::vec![cpu];
+            if shared {
+                domains.push(sched.forest_mut().add_domain("cpu1", cpu, 1, 1).unwrap());
+            }
+            let mut wiring = Vec::new();
+            for domain in domains {
+                let cursor = Arc::new(Mutex::new(None));
+                let id = sched.add_runnable(
+                    domain,
+                    Box::new(Asker {
+                        cursor: Arc::clone(&cursor),
+                        answers: Arc::clone(&answers),
+                        total: 0,
+                    }),
+                );
+                wiring.push((id, cursor));
+            }
+            for (id, cursor) in &wiring {
+                *cursor.lock() = Some(sched.runnable_cursor(*id).unwrap());
+            }
+            let report = sched.run_quantum().unwrap();
+            assert_eq!(report.ended, Ended::ALLOWANCE, "shared {shared}");
+            // Three dots a CPU cycle: dot 3 000 is cycle 1 000.
+            for at in answers.lock().iter() {
+                assert_eq!(*at, 1_000, "shared {shared}");
+            }
+        }
     }
 
     #[test]

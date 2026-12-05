@@ -1140,6 +1140,26 @@ pub trait Device: Send + Sync + fmt::Debug {
         None
     }
 
+    /// The first tick at which a read of this device may answer differently
+    /// with no access made in between, if that comes **before**
+    /// [`next_event_tick`](Device::next_event_tick): a change nothing needs
+    /// the scheduler to stop at, because every read catches the device up
+    /// to its reader first (and `advance_to` may cross it in one step).
+    ///
+    /// `st.rng` is the case: its next word only sets `SR.DRDY` while its
+    /// interrupt is off, so it is no event, and a round need not end at
+    /// every word. But a register a device calls steady
+    /// ([`MemOps::steady_read`](crate::core::space::MemOps::steady_read))
+    /// stays so only until this tick, and an idle skip of a loop polling it
+    /// ([`core::idle`](crate::core::idle)) stops short of it, as it stops
+    /// short of an event — `TickCursor::next_device_event`.
+    ///
+    /// The default is the next event, which is right for every device
+    /// whose every change is one. Must not take a lock, as above.
+    fn next_read_change_tick(&self) -> Option<u64> {
+        self.next_event_tick()
+    }
+
     /// Whether this device has to be caught up on **every** cycle of whatever
     /// is running, rather than only at its own next event.
     ///

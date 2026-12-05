@@ -339,6 +339,10 @@ impl LazyDevice for LazyAdapter {
         self.inner.next_event_tick()
     }
 
+    fn next_read_change_tick(&self) -> Option<u64> {
+        self.inner.next_read_change_tick()
+    }
+
     fn sampled_every_cycle(&self) -> bool {
         self.inner.sampled_every_cycle()
     }
