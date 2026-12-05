@@ -22,7 +22,7 @@
 //!                             (Scanout)              → wasm exports → a canvas
 //! ```
 //!
-//! The device side is one small adapter per display device — [`nes`], [`lcd`], `rcar`, `amiga`,
+//! The device side is one small adapter per display device — [`nes`], [`lcd`], `rcar`, `bcm2835`, `amiga`,
 //! [`pc`], [`sms`], `snes` and [`gb`] — and the host side never learns which machine it
 //! is looking at. A virtio-gpu adds an adapter and nothing else changes.
 //!
@@ -83,6 +83,10 @@ pub mod palette;
 #[cfg(feature = "dev-amiga-denise")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga-denise")))]
 pub mod amiga;
+
+#[cfg(feature = "dev-bcm2835")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-bcm2835")))]
+pub mod bcm2835;
 
 #[cfg(feature = "dev-gb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-gb")))]
