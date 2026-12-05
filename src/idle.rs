@@ -810,6 +810,40 @@ impl<S: Clone + PartialEq> Tracker<S> {
         }
     }
 
+    /// How many [`step`](Tracker::step)s from here are certain to be nothing
+    /// but the back-off after a failed candidate — they read neither their
+    /// arguments nor the processor's state, and only count down — or
+    /// `u32::MAX` with the tracker off, where no step does anything.
+    ///
+    /// For an owner that retires a run of instructions between two points at
+    /// which anything could be observed, and would tell the tracker about
+    /// each: if the run is no longer than this, [`pass`](Tracker::pass) is
+    /// every one of those calls.
+    #[inline]
+    #[must_use]
+    pub fn quiet(&self) -> u32 {
+        if !self.enabled {
+            u32::MAX
+        } else if self.phase == Phase::Watching {
+            self.wait
+        } else {
+            0
+        }
+    }
+
+    /// `n` [`step`](Tracker::step)s, no more than [`quiet`](Tracker::quiet)
+    /// said, taken at once.
+    #[inline]
+    pub fn pass(&mut self, n: u32) {
+        if self.enabled {
+            debug_assert!(
+                self.phase == Phase::Watching && n <= self.wait,
+                "a pass longer than the back-off"
+            );
+            self.wait = self.wait.saturating_sub(n);
+        }
+    }
+
     /// Whether [`step`](Tracker::step) for a step from `before` to `after`
     /// would build a snapshot — and so whether it can only be asked once the
     /// processor's state is where `after` says it is.
