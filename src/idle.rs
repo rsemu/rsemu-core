@@ -625,6 +625,26 @@ impl<S: Clone + PartialEq> Tracker<S> {
         let Some(value) = mem.value(addr, width) else {
             return self.disqualify(Failure::Unsteady(addr));
         };
+        self.keep_loaded(addr, width, value);
+    }
+
+    /// [`Tracker::loaded`] for a load whose value the processor has in hand:
+    /// `value`, the `width` bytes at `addr` as memory holds them, which a
+    /// steady load ([`Tracker::load`]) read without side effect and so is
+    /// what reading them again would answer. Saves that second read — a
+    /// device register's whole access path, every recorded iteration of a
+    /// poll.
+    #[inline]
+    pub fn loaded_value(&mut self, addr: u64, width: u8, value: u64) {
+        self.wake();
+        if self.phase != Phase::Recording || !self.clean {
+            return;
+        }
+        self.keep_loaded(addr, width, value);
+    }
+
+    /// What [`Tracker::loaded`] keeps of a load.
+    fn keep_loaded(&mut self, addr: u64, width: u8, value: u64) {
         let input = !self.overlaps(addr, width);
         if self.seen.len() >= MAX_LOADS {
             return self.disqualify(Failure::Long);
