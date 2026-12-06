@@ -142,7 +142,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeSet, BinaryHeap};
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cmp::{Ordering, Reverse};
 use core::fmt;
@@ -3376,7 +3376,13 @@ struct LazySlot {
     /// without the lock under [`ThreadingMode::Deterministic`] only — where
     /// nothing advances the device while the one thread asks — and
     /// `sampled_every_cycle`, which never changes.
-    peek: Option<Arc<dyn crate::core::device::Device>>,
+    ///
+    /// Weak: the device holds this slot through its handle, and a strong
+    /// reference here would be a cycle `Drop for Scheduler` cannot open —
+    /// it empties `state.device`, and this is not under that lock. Every
+    /// lazily-advanced device outlived its machine while it was strong
+    /// (`tests/machine_teardown.rs`).
+    peek: Option<Weak<dyn crate::core::device::Device>>,
     sampled: bool,
     /// A copy of the live view's numbers ([`Live`]), written with it under
     /// the lock, for [`LazySlot::read_change_deadline`] to convert a peeked
@@ -3804,7 +3810,7 @@ impl LazySlot {
     /// ticks: [`LazySlot::cursor_deadline`] for a skip rather than a
     /// catch-up ([`TickCursor::next_device_event`]).
     fn read_change_deadline(&self, now: u64) -> Option<u64> {
-        let Some(device) = &self.peek else {
+        let Some(device) = self.peek.as_ref().and_then(Weak::upgrade) else {
             return Self::deadline_of(&self.state.lock(), now, |d| d.next_read_change_tick());
         };
         // Without the lock: the copy of the live view stands for the view,
@@ -3902,7 +3908,7 @@ impl LazySlot {
     /// [`LazySlot::next_event_tick`] for
     /// [`LazyDevice::next_read_change_tick`].
     fn next_read_change_tick(&self) -> Option<u64> {
-        if let Some(device) = &self.peek {
+        if let Some(device) = self.peek.as_ref().and_then(Weak::upgrade) {
             return device.next_read_change_tick();
         }
         let state = self.state.lock();
@@ -5661,7 +5667,7 @@ impl Scheduler {
         let quiet = device.quiet_between_events();
         let sampled = device.sampled_every_cycle();
         let peek = if self.config.mode == ThreadingMode::Deterministic {
-            device.peek()
+            device.peek().map(|d| Arc::downgrade(&d))
         } else {
             None
         };
