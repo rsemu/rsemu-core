@@ -1300,10 +1300,20 @@ pub mod amiga;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-mac")))]
 pub mod mac;
 
-#[cfg(any(feature = "dev-bu21023", feature = "dev-ft6x06", feature = "dev-gt911"))]
+#[cfg(any(
+    feature = "dev-bu21023",
+    feature = "dev-ft6x06",
+    feature = "dev-gt911",
+    feature = "dev-cst3xx"
+))]
 #[cfg_attr(
     docsrs,
-    doc(cfg(any(feature = "dev-bu21023", feature = "dev-ft6x06", feature = "dev-gt911")))
+    doc(cfg(any(
+        feature = "dev-bu21023",
+        feature = "dev-ft6x06",
+        feature = "dev-gt911",
+        feature = "dev-cst3xx"
+    )))
 )]
 pub mod touch;
 
