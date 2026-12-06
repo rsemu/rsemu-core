@@ -1308,6 +1308,10 @@ pub mod touch;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-navi")))]
 pub mod navi;
 
+#[cfg(feature = "dev-keypad-matrix")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-keypad-matrix")))]
+pub mod keypad;
+
 #[cfg(test)]
 mod tests {
     use super::*;
