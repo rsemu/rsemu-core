@@ -574,6 +574,250 @@ impl FdtTree {
         walk(&self.root, "", phandle)
     }
 
+    /// The largest `phandle` (or `linux,phandle`) any node carries, 0 if none.
+    #[must_use]
+    pub fn max_phandle(&self) -> u32 {
+        fn walk(node: &FdtNode) -> u32 {
+            let own = node
+                .prop_u32("phandle")
+                .into_iter()
+                .chain(node.prop_u32("linux,phandle"))
+                .filter(|p| *p != u32::MAX)
+                .max()
+                .unwrap_or(0);
+            node.children.iter().map(walk).fold(own, u32::max)
+        }
+        walk(&self.root)
+    }
+
+    /// Merge a compiled overlay (a `.dtbo`) into this tree.
+    ///
+    /// The overlay is a tree of **fragments**: root children with an
+    /// `__overlay__` node, each naming its target by `target` (a phandle) or
+    /// `target-path`. A fragment whose overlay node was renamed `__dormant__`
+    /// — a parameter disabled it — is skipped. In order:
+    ///
+    /// 1. the overlay's own phandles are moved above this tree's largest, and
+    ///    every reference to one of them, which `__local_fixups__` lists by
+    ///    node, property and byte offset, moves with it;
+    /// 2. every reference to a label of *this* tree, which `__fixups__` lists
+    ///    as `path:property:offset` strings under the label's name, is filled
+    ///    with the phandle of the node `/__symbols__` names (one is assigned
+    ///    if that node has none);
+    /// 3. each fragment's `__overlay__` is merged into its target: properties
+    ///    replace, child nodes merge by name or are appended;
+    /// 4. the overlay's `__symbols__` join this tree's, their paths rewritten
+    ///    from `/fragment@N/__overlay__/…` to the target's.
+    ///
+    /// Source: the Raspberry Pi documentation, *Device Trees, overlays, and
+    /// parameters* (§2.2, "Device Tree overlays", and its account of the
+    /// `__fixups__`, `__local_fixups__` and `__symbols__` nodes the compiler
+    /// emits with `-@`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for a fragment with no usable target, a fix-up in
+    /// a fragment that is merged naming a label this tree does not define, or
+    /// an offset outside its property. The tree is left unchanged on error.
+    pub fn apply_overlay(&mut self, overlay: &FdtTree) -> Result<()> {
+        self.apply_overlay_with(overlay, |_| {})
+    }
+
+    /// [`apply_overlay`](FdtTree::apply_overlay), with `configure` run on the
+    /// overlay between resolving it and merging it.
+    ///
+    /// That is where an overlay's parameters go: by then its phandles are
+    /// final and its references to this tree are filled in — an override
+    /// that assigns a phandle literal (`"target:0="` followed by `<&label>`)
+    /// carries the resolved value — and a fragment it switches off is not
+    /// merged. A label this tree lacks is only an error where a merged
+    /// fragment uses it: overlays reference labels that only some boards
+    /// define, from fragments and overrides a parameter enables on those
+    /// boards (the camera overlays' `cam0`, for one).
+    ///
+    /// # Errors
+    ///
+    /// As [`apply_overlay`](FdtTree::apply_overlay).
+    pub fn apply_overlay_with(
+        &mut self,
+        overlay: &FdtTree,
+        configure: impl FnOnce(&mut FdtTree),
+    ) -> Result<()> {
+        let mut base = self.clone();
+        let mut ov = overlay.clone();
+
+        // 1. Relocate the overlay's phandles above the base's.
+        let delta = base.max_phandle();
+        fn relocate(node: &mut FdtNode, delta: u32) {
+            for key in ["phandle", "linux,phandle"] {
+                if let Some(p) = node.prop_u32(key)
+                    && p != 0
+                    && p != u32::MAX
+                {
+                    node.set_cells(key, &[p.wrapping_add(delta)]);
+                }
+            }
+            for child in &mut node.children {
+                relocate(child, delta);
+            }
+        }
+        relocate(&mut ov.root, delta);
+        if let Some(fixups) = ov.node("/__local_fixups__").cloned() {
+            fn walk(fix: &FdtNode, path: &str, ov: &mut FdtTree, delta: u32) -> Result<()> {
+                for (prop, offsets) in &fix.props {
+                    let Some(node) = ov.node_mut(path) else {
+                        return Err(malformed(&format!(
+                            "overlay: __local_fixups__ names `{path}`, which it lacks"
+                        )));
+                    };
+                    for chunk in offsets.as_chunks::<4>().0 {
+                        let at = u32::from_be_bytes(*chunk);
+                        add_cell(node, prop, at as usize, delta)?;
+                    }
+                }
+                for child in &fix.children {
+                    walk(child, &format!("{path}/{}", child.name), ov, delta)?;
+                }
+                Ok(())
+            }
+            walk(&fixups, "", &mut ov, delta)?;
+        }
+
+        // 2. Resolve references to the base's labels.
+        let mut next = base.max_phandle().max(ov.max_phandle()).wrapping_add(1);
+        // Labels the base lacks, and the node each use of one is in.
+        let mut unresolved: Vec<(String, String)> = Vec::new();
+        if let Some(fixups) = ov.node("/__fixups__").cloned() {
+            for (label, refs) in &fixups.props {
+                let Some(path) = base
+                    .node("/__symbols__")
+                    .and_then(|s| s.prop_str(label))
+                    .map(ToString::to_string)
+                else {
+                    for site in refs.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+                        let site = String::from_utf8_lossy(site);
+                        let node = site.rsplitn(3, ':').nth(2).unwrap_or("").to_string();
+                        unresolved.push((label.clone(), node));
+                    }
+                    continue;
+                };
+                let Some(target) = base.node_mut(&path) else {
+                    return Err(malformed(&format!(
+                        "overlay: `{label}` is `{path}`, and the base tree has no such node"
+                    )));
+                };
+                let phandle = match target.prop_u32("phandle") {
+                    Some(p) => p,
+                    None => {
+                        let p = next;
+                        target.set_cells("phandle", &[p]);
+                        next = next.wrapping_add(1);
+                        p
+                    }
+                };
+                for site in refs.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+                    let site = String::from_utf8_lossy(site);
+                    let mut parts = site.rsplitn(3, ':');
+                    let (Some(offset), Some(prop), Some(node_path)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        return Err(malformed(&format!("overlay: fix-up `{site}` is malformed")));
+                    };
+                    let Some(offset) = offset.parse::<usize>().ok() else {
+                        return Err(malformed(&format!("overlay: fix-up `{site}` is malformed")));
+                    };
+                    let Some(node) = ov.node_mut(node_path) else {
+                        return Err(malformed(&format!(
+                            "overlay: fix-up `{site}` names a node the overlay lacks"
+                        )));
+                    };
+                    set_cell(node, prop, offset, phandle)?;
+                }
+            }
+        }
+
+        // The overlay's parameters, now that it is resolved.
+        configure(&mut ov);
+        for (label, node) in &unresolved {
+            let fragment = node.trim_start_matches('/').split('/').next().unwrap_or("");
+            let merged = ov
+                .root
+                .child(fragment)
+                .is_some_and(|f| f.child("__overlay__").is_some());
+            if merged {
+                return Err(malformed(&format!(
+                    "overlay: {node} refers to `{label}`, which the base tree's __symbols__ \
+                     does not define"
+                )));
+            }
+        }
+
+        // 3. Merge each fragment into its target.
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for fragment in &ov.root.children {
+            let Some(body) = fragment.child("__overlay__") else {
+                continue;
+            };
+            let target = if let Some(p) = fragment.prop_u32("target") {
+                base.path_of_phandle(p).ok_or_else(|| {
+                    malformed(&format!(
+                        "overlay: {} targets phandle {p:#x}, which no node has",
+                        fragment.name
+                    ))
+                })?
+            } else if let Some(path) = fragment.prop_str("target-path") {
+                if path.starts_with('/') {
+                    path.to_string()
+                } else {
+                    base.node("/aliases")
+                        .and_then(|a| a.prop_str(path))
+                        .or_else(|| base.node("/__symbols__").and_then(|s| s.prop_str(path)))
+                        .map(ToString::to_string)
+                        .ok_or_else(|| {
+                            malformed(&format!(
+                                "overlay: {} targets `{path}`, which is neither a path nor an \
+                                 alias",
+                                fragment.name
+                            ))
+                        })?
+                }
+            } else {
+                return Err(malformed(&format!(
+                    "overlay: {} has neither `target` nor `target-path`",
+                    fragment.name
+                )));
+            };
+            let Some(node) = base.node_mut(&target) else {
+                return Err(malformed(&format!(
+                    "overlay: {} targets `{target}`, which the base tree lacks",
+                    fragment.name
+                )));
+            };
+            merge(node, body);
+            targets.push((format!("/{}/__overlay__", fragment.name), target));
+        }
+
+        // 4. The overlay's labels, at their new paths.
+        if let Some(symbols) = ov.node("/__symbols__").cloned() {
+            for (label, value) in &symbols.props {
+                let path = String::from_utf8_lossy(value);
+                let path = path.trim_end_matches('\0');
+                let moved = targets.iter().find_map(|(from, to)| {
+                    let rest = path.strip_prefix(from.as_str())?;
+                    (rest.is_empty() || rest.starts_with('/')).then(|| {
+                        let to = to.trim_end_matches('/');
+                        format!("{to}{rest}")
+                    })
+                });
+                if let Some(moved) = moved {
+                    base.node_or_insert("/__symbols__").set_str(label, &moved);
+                }
+            }
+        }
+        *self = base;
+        Ok(())
+    }
+
     /// Encode the tree as a DTB.
     ///
     /// # Errors
@@ -598,6 +842,54 @@ impl FdtTree {
         emit(&mut w, &self.root)?;
         w.finish()
     }
+}
+
+/// Merge overlay node `from` into `into`: properties replace, children merge
+/// by name or are appended, in the overlay's order.
+fn merge(into: &mut FdtNode, from: &FdtNode) {
+    for (name, value) in &from.props {
+        into.set(name, value);
+    }
+    for child in &from.children {
+        match into.child_mut(&child.name) {
+            Some(existing) => merge(existing, child),
+            None => into.children.push(child.clone()),
+        }
+    }
+}
+
+/// The big-endian cell of `prop` at byte offset `at`, checked.
+fn cell_range(node: &FdtNode, prop: &str, at: usize) -> Result<core::ops::Range<usize>> {
+    let len = node.prop(prop).map_or(0, <[u8]>::len);
+    match at.checked_add(4) {
+        Some(end) if end <= len => Ok(at..end),
+        _ => Err(malformed(&format!(
+            "overlay: a fix-up at byte {at} of `{prop}` in `{}` is outside it",
+            node.name
+        ))),
+    }
+}
+
+/// Write `value` into the cell of `prop` at byte offset `at`.
+fn set_cell(node: &mut FdtNode, prop: &str, at: usize, value: u32) -> Result<()> {
+    let range = cell_range(node, prop, at)?;
+    let mut bytes = node.prop(prop).map(<[u8]>::to_vec).unwrap_or_default();
+    bytes[range].copy_from_slice(&value.to_be_bytes());
+    node.set(prop, &bytes);
+    Ok(())
+}
+
+/// Add `delta` to the cell of `prop` at byte offset `at`.
+fn add_cell(node: &mut FdtNode, prop: &str, at: usize, delta: u32) -> Result<()> {
+    let range = cell_range(node, prop, at)?;
+    let bytes = node.prop(prop).unwrap_or(&[]);
+    let old = u32::from_be_bytes([
+        bytes[range.start],
+        bytes[range.start + 1],
+        bytes[range.start + 2],
+        bytes[range.start + 3],
+    ]);
+    set_cell(node, prop, at, old.wrapping_add(delta))
 }
 
 /// Pad `bytes` out to a 4-byte boundary with zeros.
@@ -784,5 +1076,112 @@ mod tests {
             w.finish().unwrap()
         };
         assert_eq!(build(), build());
+    }
+
+    /// A base tree with a disabled SPI controller labelled `spi0`.
+    fn overlay_base() -> FdtTree {
+        let mut w = FdtWriter::new();
+        w.begin_node("");
+        w.begin_node("soc");
+        w.begin_node("spi@7e204000");
+        w.prop_str("status", "disabled");
+        w.prop_u32("phandle", 5);
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.begin_node("__symbols__");
+        w.prop_str("spi0", "/soc/spi@7e204000");
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        FdtTree::parse(&w.finish().unwrap()).unwrap()
+    }
+
+    /// What `dtc -@` makes of an overlay that enables `&spi0`, adds a child
+    /// with a label of its own, and points a second fragment's node at it.
+    fn overlay_blob() -> FdtTree {
+        let mut w = FdtWriter::new();
+        w.begin_node("");
+        w.begin_node("fragment@0");
+        w.prop_u32("target", 0xffff_ffff);
+        w.begin_node("__overlay__");
+        w.prop_str("status", "okay");
+        w.begin_node("dev@0");
+        w.prop_str("compatible", "rsemu,test");
+        w.prop_u32("phandle", 1);
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.begin_node("fragment@1");
+        w.prop_str("target-path", "/");
+        w.begin_node("__overlay__");
+        w.begin_node("node");
+        w.prop_cells("ref", &[7, 1]);
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.begin_node("__symbols__");
+        w.prop_str("mydev", "/fragment@0/__overlay__/dev@0");
+        w.end_node().unwrap();
+        w.begin_node("__fixups__");
+        w.prop_str("spi0", "/fragment@0:target:0");
+        w.end_node().unwrap();
+        w.begin_node("__local_fixups__");
+        w.begin_node("fragment@1");
+        w.begin_node("__overlay__");
+        w.begin_node("node");
+        w.prop_cells("ref", &[4]);
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        w.end_node().unwrap();
+        FdtTree::parse(&w.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_overlay_merges_relocates_and_resolves_its_fixups() {
+        let mut tree = overlay_base();
+        tree.apply_overlay(&overlay_blob()).unwrap();
+        let spi = tree.node("/soc/spi@7e204000").unwrap();
+        assert_eq!(
+            spi.prop_str("status"),
+            Some("okay"),
+            "the property replaced"
+        );
+        let dev = tree.node("/soc/spi@7e204000/dev@0").unwrap();
+        assert_eq!(dev.prop_u32("phandle"), Some(6), "moved above the base's 5");
+        assert_eq!(
+            tree.node("/node").unwrap().prop("ref"),
+            Some(&[0, 0, 0, 7, 0, 0, 0, 6][..]),
+            "the local reference moved with it, the other cell did not"
+        );
+        assert_eq!(
+            tree.node("/__symbols__").unwrap().prop_str("mydev"),
+            Some("/soc/spi@7e204000/dev@0")
+        );
+        // And it still encodes.
+        FdtTree::parse(&tree.to_dtb().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_overlay_naming_an_unknown_label_changes_nothing() {
+        let mut tree = overlay_base();
+        tree.node_mut("/__symbols__").unwrap().remove("spi0");
+        let before = tree.clone();
+        let e = tree.apply_overlay(&overlay_blob()).unwrap_err().to_string();
+        assert!(e.contains("`spi0`"), "{e}");
+        assert_eq!(tree, before);
+        // A fragment switched off while configuring is not merged, and the
+        // label only it used is no longer missing.
+        let mut tree = before.clone();
+        tree.apply_overlay_with(&overlay_blob(), |ov| {
+            let frag = ov.node_mut("/fragment@0").unwrap();
+            frag.children[0].name = String::from("__dormant__");
+        })
+        .unwrap();
+        assert_eq!(
+            tree.node("/soc/spi@7e204000").unwrap().prop_str("status"),
+            Some("disabled")
+        );
+        assert!(tree.node("/node").is_some(), "the other fragment merged");
     }
 }
