@@ -412,6 +412,12 @@ impl ExportId {
     /// host it feeds, and lives behind `bus-dsi`.
     pub const PIXEL_SOURCE: ExportId = ExportId(25);
 
+    /// Where a board installs native code that runs in place of a ROM it
+    /// models rather than ships. Transported as [`Export::Opaque`]; the
+    /// handle's type (`cpu::xtensa::native::NativeSlot`) is a contract
+    /// between `cpu.xtensa` and `esp32.boot`, and lives behind `cpu-xtensa`.
+    pub const NATIVE_CODE: ExportId = ExportId(26);
+
     /// The name this id is known by, for an error message.
     ///
     /// `None` for an id nothing in this crate defines, which an embedder's own
@@ -441,6 +447,7 @@ impl ExportId {
             ExportId::FLASH_PORT => Some("flash bootloader port"),
             ExportId::DSI_PERIPHERAL => Some("DSI peripheral"),
             ExportId::PIXEL_SOURCE => Some("pixel source"),
+            ExportId::NATIVE_CODE => Some("native code hook"),
             _ => None,
         }
     }
