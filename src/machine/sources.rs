@@ -371,8 +371,16 @@ fn shift_unit(unit: &mut SourceUnit, base: u32) {
 
 fn shift_stmt(stmt: &mut Stmt, base: u32) {
     match stmt {
-        Stmt::Machine(MachineDecl { name, body, span }) => {
+        Stmt::Machine(MachineDecl {
+            name,
+            base: extends,
+            body,
+            span,
+        }) => {
             name.span = shift(name.span, base);
+            if let Some(extends) = extends {
+                extends.span = shift(extends.span, base);
+            }
             for s in body {
                 shift_stmt(s, base);
             }

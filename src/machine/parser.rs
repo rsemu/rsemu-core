@@ -13,7 +13,7 @@
 //! unit      := stmt* EOF
 //! stmt      := machine | param | osc | space | object | map | wire
 //!            | threading | include | template | instance | for
-//! machine   := "machine" STRING block
+//! machine   := "machine" STRING ("extends" STRING)? block
 //! param     := "param" name ("=" expr)?
 //! osc       := "osc" name "=" expr freq-unit
 //! space     := "space" name props
@@ -304,10 +304,17 @@ impl Parser {
     fn machine_stmt(&mut self, start: Span) -> Result<Stmt, Diagnostic> {
         self.advance();
         let name = self.expect_string("a quoted machine name")?;
+        let base = if self.at_ident("extends") {
+            self.advance();
+            Some(self.expect_string("the quoted name of the machine this one extends")?)
+        } else {
+            None
+        };
         let open = self.expect(&TokenKind::LBrace, "`{`")?.span;
         let body = self.block(open)?;
         Ok(Stmt::Machine(MachineDecl {
             name,
+            base,
             body,
             span: start.join(self.prev_span()),
         }))

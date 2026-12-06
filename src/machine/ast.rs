@@ -101,11 +101,16 @@ impl Stmt {
     }
 }
 
-/// `machine "nes" { … }`
+/// `machine "nes" { … }`, or `machine "seedsigner" extends "raspi0" { … }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MachineDecl {
     /// The machine's name, as written in quotes.
     pub name: Spanned<String>,
+    /// The machine this one is built on, when it says `extends "base"`: the
+    /// base's body comes first and this block's is added to it, so a board
+    /// with an add-on is the board plus the add-on rather than a copy of it.
+    pub base: Option<Spanned<String>>,
     /// Its statements, in source order.
     pub body: Vec<Stmt>,
     /// The whole declaration.

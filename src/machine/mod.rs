@@ -132,8 +132,9 @@ pub fn parse_file(name: &str, text: &str) -> crate::core::Result<SourceUnit> {
 /// Parse and resolve a self-contained machine description.
 ///
 /// The whole pipeline short of validation, for a description that needs no
-/// `include` and no search path — the common case for a test, a fixture or an
-/// embedded string. A description that includes other files, or that should be
+/// search path — the common case for a test, a fixture or an embedded string.
+/// An `include` may still name a description this build ships, as in
+/// [`build`]. A description that includes other files, or that should be
 /// checked against a device registry, wants [`SourceMap`] plus [`resolve`] and
 /// [`validate()`] directly, so that diagnostics can name whichever file they
 /// point into.
@@ -146,7 +147,7 @@ pub fn resolve_file(
 ) -> crate::core::Result<Resolved> {
     let mut map = SourceMap::new();
     let root = map.add(name, text).map_err(|d| map.to_error(&d))?;
-    resolve(&mut map, root, &mut sources::NoIncludes, options).map_err(|d| map.to_error(&d))
+    resolve(&mut map, root, &mut catalog::ShippedIncludes, options).map_err(|d| map.to_error(&d))
 }
 
 /// Everything the pipeline needs beyond the source text and the registry.
@@ -224,6 +225,11 @@ impl BuildOptions {
 /// `file:line:col` and a caret (§5). Realize-time failures name the instance
 /// instead — see [`mod@realize`] for why that is a seam rather than a choice.
 ///
+/// An `include` names one of the descriptions this build ships, by file name
+/// (`include "raspi0.machine"`), through [`catalog::ShippedIncludes`]: that is
+/// how a board that `extends` another is assembled. Anything else needs
+/// [`build_with_includes`] and a loader of the caller's.
+///
 /// ```
 /// use rsemu::core::Registry;
 /// use rsemu::machine::{BuildOptions, build};
@@ -253,7 +259,7 @@ pub fn build(
     registry: &crate::core::Registry,
     options: &BuildOptions,
 ) -> crate::core::Result<Machine> {
-    build_with_includes(name, text, &mut sources::NoIncludes, registry, options)
+    build_with_includes(name, text, &mut catalog::ShippedIncludes, registry, options)
 }
 
 /// [`build`], for a description that `include`s other files.

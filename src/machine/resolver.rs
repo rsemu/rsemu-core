@@ -75,6 +75,12 @@
 //!   fragment is a list of `template`s and objects (§5); everything at file
 //!   scope other than the `machine` block itself is spliced in ahead of the
 //!   machine's own body, in file order.
+//! * **`extends` stacks one machine on another.** `machine "seedsigner"
+//!   extends "raspi0" { … }` is raspi0's body followed by its own: the board
+//!   and the add-on plugged into it, without a second copy of the board to
+//!   drift. A machine another one extends is a base, so a description that
+//!   `include`s the base's file and declares one leaf resolves the leaf
+//!   without being told; parameters stay one namespace across the chain.
 //! * **`param` is machine-wide.** One namespace, whichever file declared it,
 //!   because `-p ram=8G` names one knob and a scoped parameter would make that
 //!   ambiguous. `param` and `template` are declarations, not statements, so
@@ -747,13 +753,13 @@ impl<'a> Resolver<'a> {
 
         // 2. Pick the machine block and build its statement list: file-scope
         //    statements first (that is what an `include`d fragment is), then
-        //    the machine's own body.
-        let (machine, body) = self.select_machine(&stmts)?;
+        //    the machine's own body (its bases' first, if it `extends` one).
+        let (machine, own, body) = self.select_machine(&stmts)?;
 
         // 3. Templates and parameters, from both scopes.
         self.collect_templates(&stmts)?;
-        self.collect_templates(&machine.body)?;
-        self.collect_params(&stmts, &machine.body, machine.name.span)?;
+        self.collect_templates(&own)?;
+        self.collect_params(&stmts, &own, machine.name.span)?;
 
         // 4. Expand instances and loops into a flat list of declarations.
         let mut expanded = Vec::new();
@@ -845,7 +851,7 @@ impl<'a> Resolver<'a> {
     fn select_machine<'s>(
         &self,
         stmts: &'s [Stmt],
-    ) -> Result<(&'s crate::machine::ast::MachineDecl, Vec<Stmt>), Diagnostic> {
+    ) -> Result<(&'s crate::machine::ast::MachineDecl, Vec<Stmt>, Vec<Stmt>), Diagnostic> {
         let machines: Vec<&crate::machine::ast::MachineDecl> = stmts
             .iter()
             .filter_map(|s| match s {
@@ -871,22 +877,67 @@ impl<'a> Resolver<'a> {
                     ));
                 }
             },
-            None if machines.len() > 1 => {
-                let names = list(machines.iter().map(|m| m.name.node.as_str()));
-                return Err(Diagnostic::new(
-                    machines[1].name.span,
-                    format!(
-                        "this description declares several machines ({names}); say which one to \
-                         resolve"
-                    ),
-                )
-                .with_note(first.name.span, "the first one is declared here"));
+            None => {
+                // A machine another one `extends` is a base, not a candidate:
+                // `include "raspi0.machine"` beside `machine "seedsigner"
+                // extends "raspi0"` describes one board, the leaf.
+                let leaves: Vec<&crate::machine::ast::MachineDecl> = machines
+                    .iter()
+                    .copied()
+                    .filter(|m| {
+                        !machines
+                            .iter()
+                            .any(|other| other.base.as_ref().is_some_and(|b| b.node == m.name.node))
+                    })
+                    .collect();
+                match leaves.as_slice() {
+                    [only] => *only,
+                    _ => {
+                        let names = list(machines.iter().map(|m| m.name.node.as_str()));
+                        let second = leaves.get(1).copied().unwrap_or(machines[0]);
+                        return Err(Diagnostic::new(
+                            second.name.span,
+                            format!(
+                                "this description declares several machines ({names}); say which \
+                                 one to resolve"
+                            ),
+                        )
+                        .with_note(first.name.span, "the first one is declared here"));
+                    }
+                }
             }
-            None => *first,
         };
 
+        // The `extends` chain, base first. Bounded by the number of machine
+        // blocks, so a loop is a diagnostic rather than a hang.
+        let mut chain = alloc::vec![chosen];
+        while let Some(base) = &chain[chain.len() - 1].base {
+            let Some(found) = machines.iter().copied().find(|m| m.name.node == base.node) else {
+                let names = list(machines.iter().map(|m| m.name.node.as_str()));
+                return Err(Diagnostic::new(
+                    base.span,
+                    format!(
+                        "no machine named `{}` to extend; this description declares {names} (an \
+                         `include` brings a base machine's file in)",
+                        base.node
+                    ),
+                ));
+            };
+            if chain.iter().any(|m| core::ptr::eq(*m, found)) {
+                return Err(Diagnostic::new(
+                    base.span,
+                    format!(
+                        "machine `{}` extends itself through its bases",
+                        chosen.name.node
+                    ),
+                ));
+            }
+            chain.push(found);
+        }
+
         // Prelude first: an `include`d fragment declares objects and templates
-        // that the machine is expected to already have.
+        // that the machine is expected to already have. Then each machine of
+        // the chain, the base's body before the board built on it.
         let mut body = Vec::new();
         for stmt in stmts {
             match stmt {
@@ -894,8 +945,12 @@ impl<'a> Resolver<'a> {
                 other => body.push(other.clone()),
             }
         }
-        body.extend(chosen.body.iter().cloned());
-        Ok((chosen, body))
+        let mut own = Vec::new();
+        for m in chain.iter().rev() {
+            own.extend(m.body.iter().cloned());
+        }
+        body.extend(own.iter().cloned());
+        Ok((chosen, own, body))
     }
 
     /// Collect `template` declarations, rejecting duplicates.
@@ -2969,6 +3024,63 @@ note: the parameter is declared here
         // Include-once: two paths to one fragment splice it once.
         assert_eq!(m.objects.len(), 1);
         assert_eq!(m.objects[0].name, "shared");
+    }
+
+    #[test]
+    fn a_machine_extends_an_included_base_and_is_the_one_resolved() {
+        let mut loader = MemoryLoader::new().with(
+            "board.machine",
+            "machine \"board\" {\n  param size = 1K\n  object ram \"ram\" { size = size }\n}\n",
+        );
+        let m = with_includes(
+            "include \"board.machine\"\nmachine \"addon\" extends \"board\" {\n  object rom \
+             \"ram\" { size = size }\n}\n",
+            &mut loader,
+            &ResolveOptions::new(),
+        );
+        assert_eq!(m.name, "addon");
+        let names: Vec<&str> = m.objects.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["ram", "rom"],
+            "the base's body first, then the add-on's"
+        );
+
+        // The base on its own is still a machine, and a name picks it.
+        let m = with_includes(
+            "include \"board.machine\"\nmachine \"addon\" extends \"board\" { }\n",
+            &mut loader,
+            &ResolveOptions::new().with_machine("board"),
+        );
+        assert_eq!(m.name, "board");
+        assert_eq!(m.objects.len(), 1);
+    }
+
+    #[test]
+    fn extending_a_machine_nobody_declared_or_oneself_is_a_diagnostic() {
+        let e = error("machine \"a\" extends \"nobody\" { }\n");
+        assert!(e.contains("no machine named `nobody` to extend"), "{e}");
+        let e = error("machine \"a\" extends \"b\" { }\nmachine \"b\" extends \"a\" { }\n");
+        assert!(e.contains("several machines"), "{e}");
+        let mut map = SourceMap::new();
+        let root = map
+            .add(
+                "m.machine",
+                "machine \"a\" extends \"b\" { }\nmachine \"b\" extends \"a\" { }\n",
+            )
+            .expect("fits");
+        let d = resolve(
+            &mut map,
+            root,
+            &mut NoIncludes,
+            &ResolveOptions::new().with_machine("a"),
+        )
+        .expect_err("a loop");
+        assert!(
+            map.render(&d).contains("extends itself"),
+            "{}",
+            map.render(&d)
+        );
     }
 
     #[test]
