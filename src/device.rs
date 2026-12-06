@@ -418,6 +418,15 @@ impl ExportId {
     /// between `cpu.xtensa` and `esp32.boot`, and lives behind `cpu-xtensa`.
     pub const NATIVE_CODE: ExportId = ExportId(26);
 
+    /// A bus bridge a `map` statement can put a region behind (`{ bridge =
+    /// "apb1" }`), charging the master of each access that crosses it.
+    /// Transported as [`Export::Opaque`] carrying
+    /// [`BridgePort`](crate::core::space::BridgePort), which the machine
+    /// layer wraps the mapped region with ([`Region::bridged`]).
+    ///
+    /// [`Region::bridged`]: crate::core::space::Region::bridged
+    pub const BUS_BRIDGE: ExportId = ExportId(27);
+
     /// The name this id is known by, for an error message.
     ///
     /// `None` for an id nothing in this crate defines, which an embedder's own
@@ -448,6 +457,7 @@ impl ExportId {
             ExportId::DSI_PERIPHERAL => Some("DSI peripheral"),
             ExportId::PIXEL_SOURCE => Some("pixel source"),
             ExportId::NATIVE_CODE => Some("native code hook"),
+            ExportId::BUS_BRIDGE => Some("bus bridge"),
             _ => None,
         }
     }

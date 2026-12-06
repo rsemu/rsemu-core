@@ -126,7 +126,8 @@ use crate::core::record::Recorder;
 use crate::core::registry::Registry;
 use crate::core::sched::{Scheduler, SchedulerConfig};
 use crate::core::space::{
-    AddressSpace, Mapping as SpaceMapping, Perms, Region, RegionRef, RequesterId, UnassignedPolicy,
+    AddressSpace, BridgePort, Mapping as SpaceMapping, Perms, Region, RegionRef, RequesterId,
+    UnassignedPolicy,
 };
 use crate::core::state::MachineShape;
 use crate::core::sync::AtomicU64;
@@ -1544,7 +1545,21 @@ impl<'a> Realizer<'a> {
             };
             let at = format!("map {} {:#x}", name, mapping.base);
             let region = self.window(&mapping.target, mapping.size, &at)?;
-            let (priority, endian, perms) = mapping_attrs(mapping, &at)?;
+            let (priority, endian, perms, bridge) = mapping_attrs(mapping, &at)?;
+            let region = match bridge {
+                // A bus bridge between the space and the region charges the
+                // master of every access for crossing it (`core::space`'s
+                // `bridge` module); the region answers as it did.
+                Some(name) => {
+                    let port = self.bridge(&name, &at)?;
+                    Arc::new(Region::bridged(
+                        format!("{}@{name}", region.name()),
+                        &region,
+                        &port,
+                    )?)
+                }
+                None => region,
+            };
             let region = match endian {
                 // Per-mapping byte order is a property of the *window*, not of
                 // the target — a 16-bit big-endian aperture onto a
@@ -2054,6 +2069,38 @@ impl<'a> Realizer<'a> {
         Ok(out)
     }
 
+    /// The bridge the object called `name` publishes, for a mapping's
+    /// `bridge` attribute.
+    fn bridge(&self, name: &str, at: &str) -> Result<BridgePort> {
+        let Some(built) = self.built.iter().find(|b| b.path == name) else {
+            return Err(config(
+                at.to_string(),
+                format!(
+                    "names `{name}` as its bridge, but this machine has no object called `{name}`"
+                ),
+            ));
+        };
+        let not_one = || {
+            config(
+                at.to_string(),
+                format!(
+                    "names `{name}` as its bridge, but `{name}` is a `{}` and publishes no {}",
+                    built.class.name,
+                    ExportId::BUS_BRIDGE
+                ),
+            )
+        };
+        let export = built
+            .device
+            .export(ExportId::BUS_BRIDGE)
+            .ok_or_else(not_one)?;
+        let handle = export.opaque().ok_or_else(not_one)?;
+        Arc::clone(handle)
+            .downcast::<BridgePort>()
+            .map(|port| (*port).clone())
+            .map_err(|_| not_one())
+    }
+
     fn device(&self, id: ObjectId, at: &str) -> Result<&Built> {
         self.built
             .get(id.0 as usize)
@@ -2176,8 +2223,12 @@ fn parent_of(clock: &Clock, osc_roots: &[DomainId], assigned: &[Option<DomainId>
     }
 }
 
-/// `priority`, `endian` and `perms` off a `map` statement's trailing block.
-fn mapping_attrs(mapping: &Mapping, at: &str) -> Result<(i32, Option<Endian>, Perms)> {
+/// `priority`, `endian`, `perms` and `bridge` off a `map` statement's
+/// trailing block.
+fn mapping_attrs(
+    mapping: &Mapping,
+    at: &str,
+) -> Result<(i32, Option<Endian>, Perms, Option<String>)> {
     let mut r = mapping.props.reader();
     let priority: i32 = r
         .or("priority", 0i32)
@@ -2206,17 +2257,22 @@ fn mapping_attrs(mapping: &Mapping, at: &str) -> Result<(i32, Option<Endian>, Pe
         }
         None => None,
     };
+    let bridge = r
+        .optional_str("bridge")
+        .map_err(|e| config(at.to_string(), e.to_string()))?
+        .map(String::from);
     let unused = r.unused();
     if !unused.is_empty() {
         return Err(config(
             at.to_string(),
             format!(
-                "unknown mapping attribute {}; a mapping takes `priority`, `endian` and `perms`",
+                "unknown mapping attribute {}; a mapping takes `priority`, `endian`, `perms` and \
+                 `bridge`",
                 list(&unused)
             ),
         ));
     }
-    Ok((priority, endian, perms))
+    Ok((priority, endian, perms, bridge))
 }
 
 /// `rwx`, with `-` for a permission this mapping withholds.

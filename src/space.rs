@@ -521,6 +521,7 @@
 //! [`LockRank::DEVICE`]: crate::core::sync::LockRank::DEVICE
 
 mod attrs;
+mod bridge;
 mod buslock;
 mod cache;
 mod direct;
@@ -564,6 +565,7 @@ pub use attrs::{
     AccessConstraints, AccessPurpose, EraseBlocks, FlashLayout, Masters, MemAttrs, MemOps,
     MemResult, Perms, RequesterId,
 };
+pub use bridge::{BridgePort, BridgeTiming};
 pub use buslock::{BusLock, BusLockGuard};
 pub use cache::{AccessCache, AccessSpan};
 pub use direct::{DirectSpan, ReadCache};
