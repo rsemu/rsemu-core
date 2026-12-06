@@ -350,6 +350,10 @@ impl LazyDevice for LazyAdapter {
     fn quiet_between_events(&self) -> bool {
         self.inner.quiet_between_events()
     }
+
+    fn peek(&self) -> Option<Arc<dyn Device>> {
+        Some(Arc::clone(&self.inner))
+    }
 }
 
 /// A realized machine: spaces, clocks, wires and devices, ready to run.

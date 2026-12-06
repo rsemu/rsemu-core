@@ -2772,6 +2772,17 @@ pub trait LazyDevice: Send + Sync {
         self.next_event_tick()
     }
 
+    /// The device itself, where it can be asked
+    /// [`Device::next_read_change_tick`](crate::core::device::Device::next_read_change_tick)
+    /// without this slot's lock — which that method, taking no lock and
+    /// reading the device's own lock-free state, allows. What an idle skip's
+    /// question ([`TickCursor::next_device_event`]) asks of every device, so
+    /// that it costs a call each rather than a lock each. `None`, the
+    /// default, keeps the question under the lock.
+    fn peek(&self) -> Option<Arc<dyn crate::core::device::Device>> {
+        None
+    }
+
     /// Whether this device must be caught up on every tick of the runnable that
     /// is executing, rather than only at its own next event.
     ///
@@ -3361,6 +3372,18 @@ struct LazySlot {
     /// [`LazyDevice::next_event_tick`] that may take no lock
     /// ([`LazyHandle::mirror_crowded`]). Written only when `crowded` moves.
     crowded_mirrors: Mutex<Vec<Arc<AtomicBool>>>,
+    /// The device as [`LazyDevice::peek`] gave it at registration, asked
+    /// without the lock under [`ThreadingMode::Deterministic`] only — where
+    /// nothing advances the device while the one thread asks — and
+    /// `sampled_every_cycle`, which never changes.
+    peek: Option<Arc<dyn crate::core::device::Device>>,
+    sampled: bool,
+    /// A copy of the live view's numbers ([`Live`]), written with it under
+    /// the lock, for [`LazySlot::read_change_deadline`] to convert a peeked
+    /// tick without it: whether one is armed, its base tick, base cursor and
+    /// ratio, and the requester id of the runnable it is armed for
+    /// ([`LazyHandle::writer_tick`]).
+    live_copy: [AtomicU64; 6],
 }
 
 impl LazySlot {
@@ -3725,8 +3748,25 @@ impl LazySlot {
     /// Arm the live view of the runnable that is about to execute.
     fn arm(&self, live: Live) {
         let mut state = self.state.lock();
+        self.copy_live(Some(&live));
         state.live = Some(live);
         state.stale();
+    }
+
+    /// Keep [`LazySlot::live_copy`] equal to the live view, under the lock.
+    fn copy_live(&self, live: Option<&Live>) {
+        let c = &self.live_copy;
+        match live {
+            Some(live) => {
+                c[1].store(live.base_tick, AtomicOrdering::Relaxed);
+                c[2].store(live.base_cursor, AtomicOrdering::Relaxed);
+                c[3].store(live.ratio.num, AtomicOrdering::Relaxed);
+                c[4].store(live.ratio.den, AtomicOrdering::Relaxed);
+                c[5].store(u64::from(live.cursor.requester()), AtomicOrdering::Relaxed);
+                c[0].store(1, AtomicOrdering::Relaxed);
+            }
+            None => c[0].store(0, AtomicOrdering::Relaxed),
+        }
     }
 
     /// [`LazySlot::arm`], then [`LazySlot::unsee`] if `unsee`, then
@@ -3737,6 +3777,7 @@ impl LazySlot {
     /// bought nothing: nothing else runs between the three.
     fn arm_watched(&self, live: Live, now: u64, unsee: bool) -> Option<u64> {
         let mut state = self.state.lock();
+        self.copy_live(Some(&live));
         state.live = Some(live);
         state.stale();
         if unsee && let Some(gate) = &state.gate {
@@ -3763,7 +3804,30 @@ impl LazySlot {
     /// ticks: [`LazySlot::cursor_deadline`] for a skip rather than a
     /// catch-up ([`TickCursor::next_device_event`]).
     fn read_change_deadline(&self, now: u64) -> Option<u64> {
-        Self::deadline_of(&self.state.lock(), now, |d| d.next_read_change_tick())
+        let Some(device) = &self.peek else {
+            return Self::deadline_of(&self.state.lock(), now, |d| d.next_read_change_tick());
+        };
+        // Without the lock: the copy of the live view stands for the view,
+        // and the device answers from its own lock-free state. Deterministic
+        // only (`LazySlot::peek`), where the device is not out of its slot
+        // being advanced while this thread asks.
+        let c = &self.live_copy;
+        if c[0].load(AtomicOrdering::Relaxed) == 0 {
+            return None;
+        }
+        if self.sampled {
+            return Some(now + 1);
+        }
+        let event = device.next_read_change_tick()?;
+        let ratio = Ratio {
+            num: c[3].load(AtomicOrdering::Relaxed),
+            den: c[4].load(AtomicOrdering::Relaxed),
+        };
+        let ahead = event.saturating_sub(c[1].load(AtomicOrdering::Relaxed));
+        Some(
+            c[2].load(AtomicOrdering::Relaxed)
+                .saturating_add(ratio.backward(ahead)),
+        )
     }
 
     /// The tick `tick_of` names for the device, in the running runnable's
@@ -3788,6 +3852,7 @@ impl LazySlot {
     /// Drop it again, so a sync between quanta uses the published position.
     fn disarm(&self) {
         let mut state = self.state.lock();
+        self.copy_live(None);
         state.live = None;
         state.stale();
     }
@@ -3837,6 +3902,9 @@ impl LazySlot {
     /// [`LazySlot::next_event_tick`] for
     /// [`LazyDevice::next_read_change_tick`].
     fn next_read_change_tick(&self) -> Option<u64> {
+        if let Some(device) = &self.peek {
+            return device.next_read_change_tick();
+        }
         let state = self.state.lock();
         state
             .device
@@ -4631,6 +4699,16 @@ impl LazyHandle {
     /// The number depends on the writer's own position and nothing else, so it
     /// is the same in the deterministic and the dispatched round.
     pub fn writer_tick(&self, requester: u32) -> Option<u64> {
+        // The common answer, without the lookup or the lock: the device is
+        // armed live with the accessor's own cursor — a requester id names one
+        // runnable's cursor — so catch-up has already put it at the access.
+        let c = &self.slot.live_copy;
+        if requester != 0
+            && c[0].load(AtomicOrdering::Relaxed) != 0
+            && c[5].load(AtomicOrdering::Relaxed) == u64::from(requester)
+        {
+            return None;
+        }
         let cursor = self.slot.readers.cursor_of(requester)?;
         let present = {
             let state = self.slot.state.lock();
@@ -5581,6 +5659,12 @@ impl Scheduler {
         let present = self.forest.ticks(domain).unwrap_or(0);
         let contended = self.contended();
         let quiet = device.quiet_between_events();
+        let sampled = device.sampled_every_cycle();
+        let peek = if self.config.mode == ThreadingMode::Deterministic {
+            device.peek()
+        } else {
+            None
+        };
         self.lazy.push(Arc::new(LazySlot {
             id,
             domain,
@@ -5600,6 +5684,9 @@ impl Scheduler {
             dirty: AtomicBool::new(true),
             crowded: AtomicBool::new(false),
             crowded_mirrors: Mutex::new(Vec::new()),
+            peek,
+            sampled,
+            live_copy: [const { AtomicU64::new(0) }; 6],
         }));
         self.lazy_snapshot = None;
         self.tree_slots = None;
