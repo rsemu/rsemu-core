@@ -149,17 +149,11 @@ mod tests;
 /// host rate, and an unreduced 236 250 000 / 264 — or a Game Boy's
 /// 4 194 304 / 128, or an Amiga's 28 375 160 / 256 — would push that product
 /// further up the `u64` range for nothing. Here rather than in one adapter
-/// because five of them need it — and gated on those five, because a build with
-/// no sound chip in it has no rate to reduce.
-#[cfg(any(
-    feature = "dev-nes",
-    feature = "dev-gb",
-    feature = "dev-sms",
-    feature = "dev-amiga",
-    feature = "dev-mac",
-    feature = "dev-snes"
-))]
-pub(crate) const fn gcd(mut a: u64, mut b: u64) -> u64 {
+/// because six of them need it, and public because the adapters live with
+/// their devices, outside this seam. `gcd(0, 0)` is one, so the result can
+/// always divide.
+#[must_use]
+pub const fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         let t = a % b;
         a = b;
