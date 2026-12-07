@@ -33,7 +33,9 @@ use crate::core::props::Props;
 /// order reaches the user — `rsemu devices` output, and the candidate list in an
 /// unknown-class error — and CLAUDE.md forbids hash iteration order anywhere it
 /// can be observed.
-#[derive(Debug, Default)]
+///
+/// `Clone` copies the table, not the classes: an entry is a `&'static`.
+#[derive(Debug, Default, Clone)]
 pub struct Registry {
     classes: BTreeMap<&'static str, &'static DeviceClass>,
 }

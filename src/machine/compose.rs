@@ -35,7 +35,7 @@ use crate::core::state::Migrations;
 use crate::machine::builtin;
 use crate::machine::realize::Bindings;
 use crate::machine::sources::Includes;
-use crate::machine::validate::ClassTable;
+use crate::machine::validate::{ClassSchema, ClassTable};
 use crate::machine::{BuildOptions, Machine};
 
 /// One machine description a catalog ships.
@@ -273,6 +273,36 @@ impl Catalog {
     /// The migration table, for a family adding its steps.
     pub fn migrations_mut(&mut self) -> &mut Migrations {
         Arc::make_mut(&mut self.migrations)
+    }
+
+    /// Add one component's classes to all three tables at once: `register`
+    /// into the registry, `bind` into the bindings, and every one of
+    /// `schemas` into the class table.
+    ///
+    /// The per-component trio every device and CPU module already exports
+    /// (`register`, `bind`, `schema`/`schemas`), taken as it is, so a
+    /// family's `register` is one line per component:
+    ///
+    /// ```ignore
+    /// c.add_classes(nrom::register, nrom::bind, [nrom::schema()])?;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Whatever `register` or `bind` returns — a class name another
+    /// component already claimed.
+    pub fn add_classes(
+        &mut self,
+        register: fn(&mut Registry) -> Result<()>,
+        bind: fn(&mut Bindings) -> Result<()>,
+        schemas: impl IntoIterator<Item = ClassSchema>,
+    ) -> Result<()> {
+        register(&mut self.registry)?;
+        bind(&mut self.bindings)?;
+        for schema in schemas {
+            self.classes.insert(schema);
+        }
+        Ok(())
     }
 
     /// Add a board.
