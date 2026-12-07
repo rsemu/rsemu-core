@@ -189,3 +189,29 @@ fn builtins_and_generated_firmware_are_found_by_board_name_or_file() {
     assert_eq!((fw.generate)("ab", "cde"), [2, 3]);
     assert!(c.generated_firmware("other").is_none());
 }
+
+fn no_capture(_: &mut BuildOptions) -> Result<()> {
+    Ok(())
+}
+
+fn no_scanout(
+    _: &HostObjects,
+    _: &Machine,
+) -> Option<alloc::boxed::Box<dyn crate::host::display::Scanout>> {
+    None
+}
+
+#[test]
+fn display_hooks_are_kept_in_rank_order_and_once_by_name() {
+    let hook = |name, rank| DisplayHook::new(name, rank, no_capture, no_scanout);
+    let mut c = Catalog::new();
+    c.add_display_hook(hook("fb", DisplayHook::FRAMEBUFFER));
+    c.add_display_hook(hook("panel", DisplayHook::PANEL));
+    c.add_display_hook(hook("chip-a", DisplayHook::VIDEO));
+    c.add_display_hook(hook("engine", DisplayHook::ENGINE));
+    c.add_display_hook(hook("chip-b", DisplayHook::VIDEO));
+    c.add_display_hook(hook("panel", DisplayHook::VIDEO));
+    let names: Vec<_> = c.hooks().display().iter().map(|h| h.name).collect();
+    // Ties stay in registration order; a second hook of one name is ignored.
+    assert_eq!(names, ["chip-a", "chip-b", "engine", "panel", "fb"]);
+}

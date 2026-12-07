@@ -3,8 +3,10 @@
 //! A display device produces pixels in whatever the silicon actually emits — a
 //! 2C02 emits a 6-bit palette index and three emphasis bits, a VGA card emits
 //! an 8-bit index into its DAC, a virtio-gpu emits ARGB already. **Converting
-//! that to something a screen wants is the host's job**, not the device's, and
-//! this module is where it happens. Nothing under `dev/` may name a colour.
+//! that to something a screen wants is the host side's job**, not the device
+//! model's, and this module is the seam it happens through. The device models
+//! name no colour; the conversion is a separate adapter beside each of them
+//! (`dev::<family>::display`), which is what implements [`Scanout`].
 //!
 //! | Type | Role |
 //! | --- | --- |
@@ -22,9 +24,14 @@
 //!                             (Scanout)              → wasm exports → a canvas
 //! ```
 //!
-//! The device side is one small adapter per display device — [`nes`], [`lcd`], `rcar`, `bcm2835`, `amiga`,
-//! [`pc`], [`sms`], `snes` and [`gb`] — and the host side never learns which machine it
-//! is looking at. A virtio-gpu adds an adapter and nothing else changes.
+//! The device side is one small adapter per display device — `nes`, `lcd`,
+//! `rcar`, `bcm2835`, `amiga`, `pc`, `sms`, `snes` and `gb` — each living with
+//! its device family and exporting a [`DisplayHook`] the family registers in
+//! the [`Catalog`](crate::machine::Catalog). The host side iterates the hooks
+//! ([`install_hooks`], [`take_scanout`]) and never learns which machine it is
+//! looking at. A virtio-gpu adds an adapter and a hook, and nothing else
+//! changes. The adapters are also reachable here under their old names
+//! (`host::display::nes`, …), re-exported from their families.
 //!
 //! # Why a callback-free `Surface` rather than a borrowed slice
 //!
@@ -78,74 +85,12 @@
 //! `u64` as `CLAUDE.md` requires, and are converted to `usize` only where the
 //! buffer is actually indexed.
 
-pub mod palette;
-
-#[cfg(feature = "dev-amiga")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]
-pub mod amiga;
-
-#[cfg(feature = "dev-bcm2835")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-bcm2835")))]
-pub mod bcm2835;
-
-#[cfg(feature = "dev-gb")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-gb")))]
-pub mod gb;
-
-#[cfg(feature = "dev-lcdc")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-lcdc")))]
-pub mod lcd;
-
-#[cfg(feature = "dev-mac")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-mac")))]
-pub mod mac;
-
-#[cfg(feature = "dev-nes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
-pub mod nes;
-
-#[cfg(any(
-    feature = "dev-ssd1306",
-    feature = "dev-ssd16xx",
-    feature = "dev-ssd1322",
-    feature = "dev-st77xx",
-    feature = "dev-uc81xx",
-    feature = "dev-ili9488",
-    feature = "dev-sharp-memlcd",
-    feature = "dev-stm32-ltdc",
-    feature = "dev-dsi-panel"
-))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(
-        feature = "dev-ssd1306",
-        feature = "dev-ssd16xx",
-        feature = "dev-ssd1322",
-        feature = "dev-st77xx",
-        feature = "dev-uc81xx",
-        feature = "dev-ili9488",
-        feature = "dev-sharp-memlcd",
-        feature = "dev-stm32-ltdc",
-        feature = "dev-dsi-panel"
-    )))
-)]
-pub mod panel;
-
-#[cfg(feature = "dev-pc")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-pc")))]
-pub mod pc;
-
-#[cfg(feature = "dev-rcar")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-rcar")))]
-pub mod rcar;
-
-#[cfg(feature = "dev-sms")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-sms")))]
-pub mod sms;
-
-#[cfg(feature = "dev-snes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-snes")))]
-pub mod snes;
+// The adapters under their old `host::display::<name>` paths: the umbrella's
+// compatibility surface over the families, not part of the seam.
+mod compat;
+// Empty in a build with no display family, which is what the allow is for.
+#[allow(unused_imports, unreachable_pub)]
+pub use crate::host::display::compat::*;
 
 #[cfg(feature = "display-png")]
 #[cfg_attr(docsrs, doc(cfg(feature = "display-png")))]
@@ -154,9 +99,14 @@ pub mod png;
 #[cfg(test)]
 mod tests;
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+
+use crate::core::error::Result;
+use crate::core::hosts::HostObjects;
+use crate::machine::{BuildOptions, Machine};
 
 // ---------------------------------------------------------------------------
 // Pixel formats
@@ -557,4 +507,98 @@ pub trait Scanout: Send + Sync + fmt::Debug {
     /// gets it. Implementors go through [`Surface::put`] rather than laying
     /// bytes out themselves, so a new format is added in one place.
     fn capture(&self, dst: &mut Surface) -> u64;
+}
+
+// ---------------------------------------------------------------------------
+// Display hooks
+// ---------------------------------------------------------------------------
+
+/// How a frontend gets a family's [`Scanout`] out of a built machine, without
+/// naming the family (`docs/split/design.md` §2.3).
+///
+/// Each display family carries its own adapter and exports one of these
+/// beside it (`dev::ppu::display::HOOK`, …), registered with
+/// [`Catalog::add_display_hook`](crate::machine::Catalog::add_display_hook);
+/// a frontend runs [`install_hooks`] between the catalog's `build_options`
+/// and the build, and [`take_scanout`] after it.
+///
+/// **The rank is the frontend's precedence**, lowest first, because a board
+/// may carry more than one display device and shows only one of them: a
+/// console's or a computer's own video chip ([`VIDEO`](DisplayHook::VIDEO))
+/// before a generic RGB engine ([`ENGINE`](DisplayHook::ENGINE)), the engine
+/// before a smart panel that keeps its own display RAM
+/// ([`PANEL`](DisplayHook::PANEL)) — a controller feeding a panel shows what
+/// the engine scans out — and a SoC's firmware framebuffer last
+/// ([`FRAMEBUFFER`](DisplayHook::FRAMEBUFFER)), because a Pi with a display
+/// HAT is showing the HAT.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct DisplayHook {
+    /// Which adapter this is, for diagnostics and to keep a catalog from
+    /// registering it twice.
+    pub name: &'static str,
+    /// Precedence among the hooks of one catalog, lowest first.
+    pub rank: u16,
+    /// Intercept this family's display classes in `options`, so the build
+    /// leaves a handle behind. The interception constructs the same device
+    /// from the same properties: nothing guest-visible changes.
+    pub install: fn(&mut BuildOptions) -> Result<()>,
+    /// This family's display in the built machine, if it has one. The machine
+    /// is there for the adapters whose frame period is a clock domain's rate.
+    pub take: fn(&HostObjects, &Machine) -> Option<Box<dyn Scanout>>,
+}
+
+impl DisplayHook {
+    /// A console's or a computer's own video chip.
+    pub const VIDEO: u16 = 100;
+    /// A generic RGB scanout engine (`lcd.scanout`).
+    pub const ENGINE: u16 = 200;
+    /// A display controller that keeps its own framebuffer.
+    pub const PANEL: u16 = 300;
+    /// A SoC's firmware framebuffer, shown only when nothing else is.
+    pub const FRAMEBUFFER: u16 = 400;
+
+    /// A hook named `name` of precedence `rank`.
+    #[must_use]
+    pub const fn new(
+        name: &'static str,
+        rank: u16,
+        install: fn(&mut BuildOptions) -> Result<()>,
+        take: fn(&HostObjects, &Machine) -> Option<Box<dyn Scanout>>,
+    ) -> DisplayHook {
+        DisplayHook {
+            name,
+            rank,
+            install,
+            take,
+        }
+    }
+}
+
+/// Run every hook's interception on `options`.
+///
+/// # Errors
+///
+/// The first hook's error — a capture table some other module already
+/// claimed under the same name, which is a bug in the build.
+pub fn install_hooks(hooks: &[DisplayHook], options: &mut BuildOptions) -> Result<()> {
+    for hook in hooks {
+        (hook.install)(options)?;
+    }
+    Ok(())
+}
+
+/// The display of the machine just built: the first hook in `hooks` that
+/// answers, so `hooks` is expected in rank order (a catalog keeps it so).
+///
+/// Call it once per build: a capture table empties as it is taken, so a
+/// second caller would believe the machine has no display. `None` for a
+/// machine with no picture, which a host must be able to render nothing for.
+#[must_use]
+pub fn take_scanout(
+    hooks: &[DisplayHook],
+    hosts: &HostObjects,
+    machine: &Machine,
+) -> Option<Box<dyn Scanout>> {
+    hooks.iter().find_map(|hook| (hook.take)(hosts, machine))
 }

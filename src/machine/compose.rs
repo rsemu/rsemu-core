@@ -34,6 +34,7 @@ use crate::core::hosts::HostObjects;
 use crate::core::registry::Registry;
 use crate::core::state::Migrations;
 use crate::core::trace::cpu::TraceHook;
+use crate::host::display::DisplayHook;
 use crate::host::input::PadHook;
 use crate::machine::builtin;
 use crate::machine::realize::Bindings;
@@ -105,19 +106,29 @@ impl GeneratedFirmware {
 /// The frontend hook tables: what a display, audio, input, gdb or trace
 /// frontend iterates instead of naming device types (design §2.3).
 ///
-/// The tables arrive with the adapters they index, one kind at a time; so far
-/// that is the console pads ([`pads`](Hooks::pads)), the debugger's
-/// register maps ([`gdb_arches`](Hooks::gdb_arches)) and the trace's per-CPU
-/// collectors ([`traces`](Hooks::traces)).
+/// The tables arrive with the adapters they index, one kind at a time: the
+/// console pads ([`pads`](Hooks::pads)), the debugger's register maps
+/// ([`gdb_arches`](Hooks::gdb_arches)), the trace's per-CPU collectors
+/// ([`traces`](Hooks::traces)) and the displays
+/// ([`display`](Hooks::display)).
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Hooks {
     pads: Vec<PadHook>,
     gdb_arches: Vec<&'static Arch>,
     traces: Vec<TraceHook>,
+    display: Vec<DisplayHook>,
 }
 
 impl Hooks {
+    /// Every family's display hook, in rank order (ties in registration
+    /// order): what [`take_scanout`](crate::host::display::take_scanout)
+    /// asks.
+    #[must_use]
+    pub fn display(&self) -> &[DisplayHook] {
+        &self.display
+    }
+
     /// Every family's pad hook, in registration order: what
     /// [`take_pad`](crate::host::input::take_pad) asks.
     #[must_use]
@@ -464,6 +475,18 @@ impl Catalog {
         if !self.hooks.traces.iter().any(|h| h.name == hook.name) {
             self.hooks.traces.push(hook);
         }
+    }
+
+    /// Register a display adapter's hook, keeping the table in rank order. A
+    /// second hook with the same name is ignored, as for
+    /// [`add_pad_hook`](Catalog::add_pad_hook).
+    pub fn add_display_hook(&mut self, hook: DisplayHook) {
+        let table = &mut self.hooks.display;
+        if table.iter().any(|h| h.name == hook.name) {
+            return;
+        }
+        let at = table.partition_point(|h| h.rank <= hook.rank);
+        table.insert(at, hook);
     }
 
     /// Every board and chip template as an `include` table: the boards first,
