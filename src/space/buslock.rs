@@ -311,6 +311,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::core::sync::{LockRank, Mutex, MutexGuard, fence};
 
+/// How many times [`BusLock::acquire`] looks for the bus before it waits for
+/// it: some microseconds, against a hold of nanoseconds.
+const BUS_LOOKS: u32 = 1 << 10;
+
 /// One coherence domain's bus lock.
 ///
 /// The `buslock` module documentation has the design, the rank argument and
@@ -381,6 +385,26 @@ impl BusLock {
     /// rank check reports in debug builds. Under the `single` backend a
     /// re-entrant acquire panics in release builds too, rather than hanging.
     pub fn acquire(&self) -> BusLockGuard<'_> {
+        // The order is checked here, as a blocking acquire is, before the
+        // look below takes the lock without waiting.
+        drop(LockRank::BUS_LOCK.enter());
+        // A locked instruction holds the bus for one read-modify-write, a
+        // few nanoseconds, so a master that finds it taken looks again for a
+        // while before it waits in the host's kernel. Two processors in
+        // flight at once on a spinlock in guest RAM — every `AMOSWAP` of a
+        // pico-sdk lock on `rp2350a-riscv` — otherwise handed the bus over
+        // through a futex on every attempt, and that board spent most of its
+        // time there under `parallel` threading.
+        for _ in 0..BUS_LOOKS {
+            if let Some(inner) = self.inner.try_lock() {
+                self.claim();
+                return BusLockGuard {
+                    lock: self,
+                    _inner: inner,
+                };
+            }
+            core::hint::spin_loop();
+        }
         let inner = self.inner.lock();
         self.claim();
         BusLockGuard {

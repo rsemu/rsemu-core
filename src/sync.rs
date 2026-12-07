@@ -1443,6 +1443,7 @@ pub mod native_std {
     use ::core::fmt;
     use ::core::marker::PhantomData;
     use ::core::ops::{Deref, DerefMut};
+    use ::core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::boxed::Box;
     use std::collections::VecDeque;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -2035,13 +2036,37 @@ pub mod native_std {
         work: Condvar,
         /// The queue drained and no job is in flight.
         idle: Condvar,
+        /// `jobs.len()`, kept beside the lock for a worker that is looking
+        /// rather than asleep ([`SPIN`]). Written under the lock.
+        pending: AtomicUsize,
+        /// `shutdown`, likewise.
+        closing: AtomicBool,
     }
 
     struct State {
         jobs: VecDeque<Job>,
         running: usize,
         shutdown: bool,
+        /// Workers asleep on `work`: a submission with none to wake skips
+        /// the wake.
+        sleepers: usize,
     }
+
+    /// How many times a worker that has run out of jobs, or a caller joining
+    /// one that has not finished, looks again before it sleeps on the
+    /// condition: of the order of tens of microseconds.
+    ///
+    /// The parallel scheduler's whole use of the pool is a rendezvous per
+    /// round — a job per processor, then a join of each — and a round of a
+    /// board whose devices keep it short is a few microseconds of guest work.
+    /// A worker that sleeps between two of them pays a wake-up through the
+    /// host's scheduler each time, and so does the join; measured on
+    /// `m5stickv` that was seven microseconds a round, more than the second
+    /// core saved. A worker that looks again for a while takes the next
+    /// round's job as soon as it is queued, and one with nothing to do for
+    /// longer than this sleeps as it always did, so an idle pool costs no
+    /// processor time.
+    const SPIN: u32 = 1 << 12;
 
     /// A pool of worker threads.
     ///
@@ -2072,9 +2097,12 @@ pub mod native_std {
                     jobs: VecDeque::new(),
                     running: 0,
                     shutdown: false,
+                    sleepers: 0,
                 }),
                 work: Condvar::new(),
                 idle: Condvar::new(),
+                pending: AtomicUsize::new(0),
+                closing: AtomicBool::new(false),
             });
 
             let mut threads = Vec::with_capacity(workers);
@@ -2121,8 +2149,12 @@ pub mod native_std {
             T: Send + 'static,
         {
             let slot = Arc::new(Slot {
-                value: std::sync::Mutex::new(None),
+                value: std::sync::Mutex::new(Filled {
+                    value: None,
+                    waiting: false,
+                }),
                 done: Condvar::new(),
+                ready: AtomicBool::new(false),
             });
 
             if self.workers.is_empty() {
@@ -2130,7 +2162,11 @@ pub mod native_std {
                 // worker in between, the job's panic is the caller's panic,
                 // which is what `single` does too.
                 let value = job();
-                *slot.value.lock().unwrap_or_else(PoisonError::into_inner) = Some(Ok(value));
+                slot.value
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .value = Some(Ok(value));
+                slot.ready.store(true, Ordering::Release);
                 return Handle { slot };
             }
 
@@ -2138,9 +2174,15 @@ pub mod native_std {
             let boxed: Job = Box::new(move || {
                 let result = catch_unwind(AssertUnwindSafe(job));
                 let mut value = filled.value.lock().unwrap_or_else(PoisonError::into_inner);
-                *value = Some(result);
+                value.value = Some(result);
+                // Whether the joiner stopped looking and went to sleep: read
+                // under the lock it said so under, so it cannot be missed.
+                let waiting = value.waiting;
                 drop(value);
-                filled.done.notify_all();
+                filled.ready.store(true, Ordering::Release);
+                if waiting {
+                    filled.done.notify_all();
+                }
             });
 
             let mut state = self
@@ -2149,8 +2191,16 @@ pub mod native_std {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             state.jobs.push_back(boxed);
+            self.shared
+                .pending
+                .store(state.jobs.len(), Ordering::Release);
+            // Read under the lock a sleeper registers under: a worker on its
+            // way to sleep is either counted here or finds the job.
+            let wake = state.sleepers > 0;
             drop(state);
-            self.shared.work.notify_one();
+            if wake {
+                self.shared.work.notify_one();
+            }
 
             Handle { slot }
         }
@@ -2184,6 +2234,7 @@ pub mod native_std {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 state.shutdown = true;
+                self.shared.closing.store(true, Ordering::Release);
             }
             self.shared.work.notify_all();
             for worker in self.workers.drain(..) {
@@ -2220,15 +2271,36 @@ pub mod native_std {
             let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             let job = loop {
                 if let Some(job) = state.jobs.pop_front() {
+                    shared.pending.store(state.jobs.len(), Ordering::Release);
                     break job;
                 }
                 if state.shutdown {
                     return;
                 }
-                state = shared
-                    .work
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+                // Look again for a while before sleeping ([`SPIN`]).
+                drop(state);
+                let mut found = false;
+                for _ in 0..SPIN {
+                    if shared.pending.load(Ordering::Acquire) != 0
+                        || shared.closing.load(Ordering::Acquire)
+                    {
+                        found = true;
+                        break;
+                    }
+                    ::core::hint::spin_loop();
+                }
+                state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if found || !state.jobs.is_empty() || state.shutdown {
+                    continue;
+                }
+                state.sleepers += 1;
+                while state.jobs.is_empty() && !state.shutdown {
+                    state = shared
+                        .work
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                state.sleepers -= 1;
             };
             state.running += 1;
             drop(state);
@@ -2246,8 +2318,17 @@ pub mod native_std {
     }
 
     struct Slot<T> {
-        value: std::sync::Mutex<Option<thread::Result<T>>>,
+        value: std::sync::Mutex<Filled<T>>,
         done: Condvar,
+        /// `value` has been filled: what a joiner looks at before it sleeps
+        /// ([`SPIN`]).
+        ready: AtomicBool,
+    }
+
+    /// A job's result, and whether its joiner is asleep waiting for it.
+    struct Filled<T> {
+        value: Option<thread::Result<T>>,
+        waiting: bool,
     }
 
     /// The result of a submitted job.
@@ -2268,19 +2349,27 @@ pub mod native_std {
         /// `std::thread::JoinHandle` reports one. A panicking job must neither
         /// take the pool down with it nor vanish unnoticed.
         pub fn join(self) -> T {
+            // Look for a while before sleeping ([`SPIN`]).
+            for _ in 0..SPIN {
+                if self.slot.ready.load(Ordering::Acquire) {
+                    break;
+                }
+                ::core::hint::spin_loop();
+            }
             let mut value = self
                 .slot
                 .value
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             loop {
-                if let Some(result) = value.take() {
+                if let Some(result) = value.value.take() {
                     drop(value);
                     return match result {
                         Ok(value) => value,
                         Err(panic) => resume_unwind(panic),
                     };
                 }
+                value.waiting = true;
                 value = self
                     .slot
                     .done
@@ -2291,11 +2380,7 @@ pub mod native_std {
 
         /// Whether the job has finished, without waiting for it.
         pub fn is_finished(&self) -> bool {
-            self.slot
-                .value
-                .try_lock()
-                .map(|value| value.is_some())
-                .unwrap_or(false)
+            self.slot.ready.load(Ordering::Acquire)
         }
     }
 
