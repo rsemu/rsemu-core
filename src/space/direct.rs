@@ -418,6 +418,62 @@ impl SpaceView<'_> {
         perms.contains(need).then_some(span)
     }
 
+    /// Replace the naturally aligned `width`-byte value at `addr` with `f` of
+    /// it as one host atomic read-modify-write, when `addr` is plain RAM this
+    /// view lets any master write: the old value, telling the exclusive
+    /// monitor of the store as a write through the space does.
+    ///
+    /// `None` is "do it the old way" — anything that is not such RAM, or a
+    /// store that cannot make it one host operation
+    /// ([`RamStore::update_value`](super::RamStore::update_value)) — and
+    /// nothing has been touched. The caller holds the bus lock, as for any
+    /// atomic read-modify-write; this is what makes the operation atomic
+    /// against a sibling's *plain* store too, which the lock does not.
+    #[must_use]
+    pub fn update_ram(
+        &self,
+        addr: u64,
+        width: Width,
+        f: impl FnMut(u64) -> u64,
+    ) -> Option<MemResult<u64>> {
+        let len = width.bytes();
+        let end = addr.checked_add(len)?;
+        let index = self.locate(addr)?;
+        let entry = self.flat_view().entry(index)?;
+        if entry.start() > addr || entry.end() < end {
+            return None;
+        }
+        let EntryKind::Single(leaf) = entry.kind() else {
+            return None;
+        };
+        let FlatTarget::Ram(store) = leaf.target() else {
+            return None;
+        };
+        let c = leaf.constraints();
+        let permissive =
+            c.min == Width::U8 && c.max == Width::U64 && !c.natural_alignment && c.any_master();
+        if leaf.is_rebasable() || !permissive || !leaf.perms().contains(Perms::WRITE) {
+            return None;
+        }
+        let offset = leaf.offset_of(addr - entry.start());
+        if let Some(period) = leaf.period()
+            && offset.checked_add(len).is_none_or(|end| end > period)
+        {
+            return None;
+        }
+        // The monitor is told on both sides of the store, as a write through
+        // the space tells it (`Access::write`).
+        let monitor = self.space().monitor();
+        monitor.note_store(addr, len);
+        let done = match store.update_value(offset, width, c.endian, f) {
+            Ok(None) => return None,
+            Ok(Some(old)) => Some(Ok(old)),
+            Err(e) => Some(Err(e)),
+        };
+        monitor.note_store(addr, len);
+        done
+    }
+
     /// [`direct_span`](SpaceView::direct_span) less its one question about
     /// the reader: the store behind the span, with the permissions its
     /// mapping grants, for a caller that will put that question per read —

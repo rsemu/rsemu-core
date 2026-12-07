@@ -1231,6 +1231,73 @@ impl RamStore {
         Ok(())
     }
 
+    /// Replace the naturally aligned `width`-byte value at `offset`, in
+    /// `endian` order, with `f` of it, as **one host atomic
+    /// read-modify-write**, marking the page dirty; returns the old value.
+    ///
+    /// What an atomic memory operation needs and a bus lock cannot give it:
+    /// the lock excludes other locked instructions, not another processor's
+    /// plain store, and a plain store landing between an AMO's read and its
+    /// write is lost — a spinlock released by `sw zero` while the other core
+    /// is in the middle of an `AMOSWAP` on it stays taken for ever. A host
+    /// compare-exchange on the word itself orders the two.
+    ///
+    /// `Ok(None)` where this store cannot make it one host operation: a
+    /// width below four bytes, a value that is not naturally aligned in the
+    /// host's memory, a 32-bit host's eight-byte value, or a build without
+    /// the `ram-wide` feature. The caller then does what it did before.
+    ///
+    /// # Errors
+    ///
+    /// [`BusError::BadAccess`] past the end of the store.
+    pub fn update_value(
+        &self,
+        offset: u64,
+        width: Width,
+        endian: Endian,
+        mut f: impl FnMut(u64) -> u64,
+    ) -> MemResult<Option<u64>> {
+        let cells = self.tail(offset)?;
+        let old = match width {
+            Width::U32 => {
+                let chunk: &[AtomicU8; 4] = cells.first_chunk().ok_or(BusError::BadAccess)?;
+                let Some(w) = wide::u32(chunk) else {
+                    return Ok(None);
+                };
+                let mut raw = w.load(Ordering::SeqCst);
+                loop {
+                    let value = order(u64::from(u32::from_le(raw)), width, endian);
+                    let next = (order(f(value), width, endian) as u32).to_le();
+                    match w.compare_exchange_weak(raw, next, Ordering::SeqCst, Ordering::SeqCst) {
+                        Ok(_) => break,
+                        Err(now) => raw = now,
+                    }
+                }
+                order(u64::from(u32::from_le(raw)), width, endian)
+            }
+            #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
+            Width::U64 => {
+                let chunk: &[AtomicU8; 8] = cells.first_chunk().ok_or(BusError::BadAccess)?;
+                let Some(w) = wide::u64(chunk) else {
+                    return Ok(None);
+                };
+                let mut raw = w.load(Ordering::SeqCst);
+                loop {
+                    let value = order(u64::from_le(raw), width, endian);
+                    let next = order(f(value), width, endian).to_le();
+                    match w.compare_exchange_weak(raw, next, Ordering::SeqCst, Ordering::SeqCst) {
+                        Ok(_) => break,
+                        Err(now) => raw = now,
+                    }
+                }
+                order(u64::from_le(raw), width, endian)
+            }
+            _ => return Ok(None),
+        };
+        self.mark_stored(offset, width.bytes());
+        Ok(Some(old))
+    }
+
     /// Set `len` bytes at `offset` to `value`, marking them dirty.
     ///
     /// A stretch that already holds `value` is **read and left alone**. The
