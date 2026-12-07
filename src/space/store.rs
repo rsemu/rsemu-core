@@ -1243,9 +1243,10 @@ impl RamStore {
     /// compare-exchange on the word itself orders the two.
     ///
     /// `Ok(None)` where this store cannot make it one host operation: a
-    /// width below four bytes, a value that is not naturally aligned in the
-    /// host's memory, a 32-bit host's eight-byte value, or a build without
-    /// the `ram-wide` feature. The caller then does what it did before.
+    /// value wider than a byte that is not naturally aligned in the host's
+    /// memory, a 32-bit host's eight-byte value, or a build without the
+    /// `ram-wide` feature (which leaves a byte, a single cell, the only width
+    /// it can do). The caller then does what it did before.
     ///
     /// # Errors
     ///
@@ -1258,22 +1259,41 @@ impl RamStore {
         mut f: impl FnMut(u64) -> u64,
     ) -> MemResult<Option<u64>> {
         let cells = self.tail(offset)?;
-        let old = match width {
-            Width::U32 => {
-                let chunk: &[AtomicU8; 4] = cells.first_chunk().ok_or(BusError::BadAccess)?;
-                let Some(w) = wide::u32(chunk) else {
-                    return Ok(None);
-                };
+        // One compare-exchange loop per width, on the cells seen as one host
+        // atomic of that width. The value is put into the guest's byte order
+        // and back on each trip (`order` is its own inverse), so `f` sees and
+        // returns values exactly as `read_value` and `write_value` do.
+        macro_rules! rmw {
+            ($w:expr, $t:ty) => {{
+                let w = $w;
                 let mut raw = w.load(Ordering::SeqCst);
                 loop {
-                    let value = order(u64::from(u32::from_le(raw)), width, endian);
-                    let next = (order(f(value), width, endian) as u32).to_le();
+                    let value = order(u64::from(<$t>::from_le(raw)), width, endian);
+                    let next = (order(f(value), width, endian) as $t).to_le();
                     match w.compare_exchange_weak(raw, next, Ordering::SeqCst, Ordering::SeqCst) {
                         Ok(_) => break,
                         Err(now) => raw = now,
                     }
                 }
-                order(u64::from(u32::from_le(raw)), width, endian)
+                order(u64::from(<$t>::from_le(raw)), width, endian)
+            }};
+        }
+        let old = match width {
+            // A byte is one cell, and so one host atomic in every build.
+            Width::U8 => rmw!(cells.first().ok_or(BusError::BadAccess)?, u8),
+            Width::U16 => {
+                let chunk: &[AtomicU8; 2] = cells.first_chunk().ok_or(BusError::BadAccess)?;
+                let Some(w) = wide::u16(chunk) else {
+                    return Ok(None);
+                };
+                rmw!(w, u16)
+            }
+            Width::U32 => {
+                let chunk: &[AtomicU8; 4] = cells.first_chunk().ok_or(BusError::BadAccess)?;
+                let Some(w) = wide::u32(chunk) else {
+                    return Ok(None);
+                };
+                rmw!(w, u32)
             }
             #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
             Width::U64 => {
@@ -1281,18 +1301,10 @@ impl RamStore {
                 let Some(w) = wide::u64(chunk) else {
                     return Ok(None);
                 };
-                let mut raw = w.load(Ordering::SeqCst);
-                loop {
-                    let value = order(u64::from_le(raw), width, endian);
-                    let next = order(f(value), width, endian).to_le();
-                    match w.compare_exchange_weak(raw, next, Ordering::SeqCst, Ordering::SeqCst) {
-                        Ok(_) => break,
-                        Err(now) => raw = now,
-                    }
-                }
-                order(u64::from_le(raw), width, endian)
+                rmw!(w, u64)
             }
-            _ => return Ok(None),
+            #[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
+            Width::U64 => return Ok(None),
         };
         self.mark_stored(offset, width.bytes());
         Ok(Some(old))

@@ -450,12 +450,16 @@ impl SpaceView<'_> {
             return None;
         };
         let c = leaf.constraints();
-        let permissive =
-            c.min == Width::U8 && c.max == Width::U64 && !c.natural_alignment && c.any_master();
-        if leaf.is_rebasable() || !permissive || !leaf.perms().contains(Perms::WRITE) {
+        let offset = leaf.offset_of(addr - entry.start());
+        // The checks a write through the space makes of this access
+        // (`FlatLeaf::write_value`), for any master: one it would refuse is
+        // the slow path's to refuse.
+        let fits = c.any_master()
+            && (c.min.bytes()..=c.max.bytes()).contains(&len)
+            && (!c.natural_alignment || offset.is_multiple_of(len));
+        if leaf.is_rebasable() || !fits || !leaf.perms().contains(Perms::WRITE) {
             return None;
         }
-        let offset = leaf.offset_of(addr - entry.start());
         if let Some(period) = leaf.period()
             && offset.checked_add(len).is_none_or(|end| end > period)
         {
@@ -472,6 +476,28 @@ impl SpaceView<'_> {
         };
         monitor.note_store(addr, len);
         done
+    }
+
+    /// Store `new` over the naturally aligned `width`-byte value at `addr` if
+    /// it still holds `expected`, as one host compare-exchange, when `addr`
+    /// is plain RAM ([`SpaceView::update_ram`]): whether it did.
+    ///
+    /// For a locked read-modify-write whose value is computed by the
+    /// instruction rather than by a closure — an x86 `LOCK` instruction, an
+    /// a64 store-exclusive — and which has read `expected` under the bus lock:
+    /// `false` is a sibling's plain store landing in between, and the caller
+    /// does the instruction again. `None`, with nothing touched, where
+    /// `update_ram` answers `None`.
+    #[must_use]
+    pub fn compare_exchange_ram(
+        &self,
+        addr: u64,
+        width: Width,
+        expected: u64,
+        new: u64,
+    ) -> Option<MemResult<bool>> {
+        self.update_ram(addr, width, |cur| if cur == expected { new } else { cur })
+            .map(|done| done.map(|old| old == expected))
     }
 
     /// [`direct_span`](SpaceView::direct_span) less its one question about
