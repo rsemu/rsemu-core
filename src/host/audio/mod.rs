@@ -6,8 +6,10 @@
 //! a Game Boy emits four 4-bit channels through two analogue mixers, an AC'97
 //! emits 16-bit stereo already. **Turning that into something a sound card
 //! wants — a signed sample at 44.1 or 48 kHz — is the host's job**, not the
-//! device's, and this module is where it happens. Nothing under `dev/` may name
-//! a host sample rate.
+//! device model's, and this module is the seam it happens through. The device
+//! models name no host sample rate; the conversion is a separate adapter beside
+//! each of them (`dev::<family>::audio`), which is what implements
+//! [`AudioSource`].
 //!
 //! | Type | Role |
 //! | --- | --- |
@@ -29,10 +31,15 @@
 //!                                                                └► wasm     → WebAudio
 //! ```
 //!
-//! The device side is one small adapter per sound chip ([`nes::NesAudio`] is
-//! the first); the host side never learns which machine it is listening to. A
-//! Game Boy's APU, an SN76489, an Amiga's Paula or an AC'97 each add an adapter
-//! and nothing else changes.
+//! The device side is one small adapter per sound chip (`dev::apu::audio`'s
+//! `NesAudio` was the first), living with its device family and exporting an
+//! [`AudioHook`] the family registers in the
+//! [`Catalog`](crate::machine::Catalog); the host side iterates the hooks
+//! ([`install_hooks`], [`take_source`]) and never learns which machine it is
+//! listening to. A Game Boy's APU, an SN76489, an Amiga's Paula or an AC'97
+//! each add an adapter and a hook, and nothing else changes. The adapters are
+//! also reachable here under their old names (`host::audio::nes`, …),
+//! re-exported from their families.
 //!
 //! # Where the float line is
 //!
@@ -115,29 +122,12 @@ pub mod filter;
 pub mod resample;
 pub mod wav;
 
-#[cfg(feature = "dev-amiga")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]
-pub mod amiga;
-
-#[cfg(feature = "dev-gb")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-gb")))]
-pub mod gb;
-
-#[cfg(feature = "dev-mac")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-mac")))]
-pub mod mac;
-
-#[cfg(feature = "dev-nes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
-pub mod nes;
-
-#[cfg(feature = "dev-sms")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-sms")))]
-pub mod sms;
-
-#[cfg(feature = "dev-snes")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-snes")))]
-pub mod snes;
+// The adapters under their old `host::audio::<name>` paths: the umbrella's
+// compatibility surface over the families, not part of the seam.
+mod compat;
+// Empty in a build with no sound chip, which is what the allow is for.
+#[allow(unused_imports, unreachable_pub)]
+pub use crate::host::audio::compat::*;
 
 #[cfg(test)]
 mod tests;
@@ -165,6 +155,11 @@ pub const fn gcd(mut a: u64, mut b: u64) -> u64 {
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
+
+use crate::core::clock::GlobalTime;
+use crate::core::error::Result;
+use crate::core::hosts::HostObjects;
+use crate::machine::{BuildOptions, Machine};
 
 use resample::Resampler;
 
@@ -898,4 +893,125 @@ impl AudioStream {
         self.buffer.consume(accepted);
         accepted
     }
+}
+
+// ---------------------------------------------------------------------------
+// Audio hooks
+// ---------------------------------------------------------------------------
+
+/// What a frontend is about to do with a machine's sound, for an
+/// [`AudioHook`]'s interception to size itself by.
+///
+/// An interception's only effect on the machine is on what the chip *keeps*
+/// for a host — a ring's depth, a `record` flag — never on what the guest
+/// sees. But keeping samples nobody drains costs something (a Macintosh's
+/// sound names a scheduler event per sample while it records), so a chip
+/// that can leave its ring off does so unless somebody is listening.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct AudioRequest {
+    /// Whether anything will drain the samples.
+    pub listening: bool,
+    /// How much virtual time a bounded run spans, if the host knows: a
+    /// headless recording does, a browser tab that drains every frame does
+    /// not.
+    pub span: Option<GlobalTime>,
+}
+
+impl AudioRequest {
+    /// Nobody is listening: install only what a chip installs regardless.
+    #[must_use]
+    pub const fn idle() -> AudioRequest {
+        AudioRequest {
+            listening: false,
+            span: None,
+        }
+    }
+
+    /// Listening, open-ended, draining often (a browser frame, a live
+    /// session).
+    #[must_use]
+    pub const fn listening() -> AudioRequest {
+        AudioRequest {
+            listening: true,
+            span: None,
+        }
+    }
+
+    /// Listening to a bounded run of `span`.
+    #[must_use]
+    pub const fn for_run(span: GlobalTime) -> AudioRequest {
+        AudioRequest {
+            listening: true,
+            span: Some(span),
+        }
+    }
+}
+
+/// How a frontend gets a family's [`AudioSource`] out of a built machine,
+/// without naming the family (`docs/split/design.md` §2.3).
+///
+/// Each sound family carries its own adapter and exports one of these beside
+/// it (`dev::apu::audio::HOOK`, …), registered with
+/// [`Catalog::add_audio_hook`](crate::machine::Catalog::add_audio_hook); a
+/// frontend runs [`install_hooks`] before the build and [`take_source`] after
+/// it. No machine has two sound chips that a host would mix, so the first
+/// hook that answers is the answer; the table is in registration order.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct AudioHook {
+    /// Which adapter this is, for diagnostics and to keep a catalog from
+    /// registering it twice.
+    pub name: &'static str,
+    /// Intercept this family's sound classes in `options` as `request`
+    /// needs. Nothing guest-visible changes.
+    pub install: fn(&mut BuildOptions, &AudioRequest) -> Result<()>,
+    /// This family's sound in the built machine, if it has one. The machine
+    /// is there for the chips whose sample rate is a clock domain's.
+    pub take: fn(&HostObjects, &Machine) -> Option<Box<dyn AudioSource>>,
+}
+
+impl AudioHook {
+    /// A hook named `name`.
+    #[must_use]
+    pub const fn new(
+        name: &'static str,
+        install: fn(&mut BuildOptions, &AudioRequest) -> Result<()>,
+        take: fn(&HostObjects, &Machine) -> Option<Box<dyn AudioSource>>,
+    ) -> AudioHook {
+        AudioHook {
+            name,
+            install,
+            take,
+        }
+    }
+}
+
+/// Run every hook's interception on `options`.
+///
+/// # Errors
+///
+/// The first hook's error — a capture table some other module already
+/// claimed under the same name, which is a bug in the build.
+pub fn install_hooks(
+    hooks: &[AudioHook],
+    options: &mut BuildOptions,
+    request: &AudioRequest,
+) -> Result<()> {
+    for hook in hooks {
+        (hook.install)(options, request)?;
+    }
+    Ok(())
+}
+
+/// The sound of the machine just built: the first hook in `hooks` that
+/// answers. `None` for a machine that makes none, or whose chip was not
+/// intercepted.
+#[must_use]
+pub fn take_source(
+    hooks: &[AudioHook],
+    hosts: &HostObjects,
+    machine: &Machine,
+) -> Option<Box<dyn AudioSource>> {
+    hooks.iter().find_map(|hook| (hook.take)(hosts, machine))
 }

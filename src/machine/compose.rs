@@ -34,6 +34,7 @@ use crate::core::hosts::HostObjects;
 use crate::core::registry::Registry;
 use crate::core::state::Migrations;
 use crate::core::trace::cpu::TraceHook;
+use crate::host::audio::AudioHook;
 use crate::host::display::DisplayHook;
 use crate::host::input::PadHook;
 use crate::machine::builtin;
@@ -109,8 +110,8 @@ impl GeneratedFirmware {
 /// The tables arrive with the adapters they index, one kind at a time: the
 /// console pads ([`pads`](Hooks::pads)), the debugger's register maps
 /// ([`gdb_arches`](Hooks::gdb_arches)), the trace's per-CPU collectors
-/// ([`traces`](Hooks::traces)) and the displays
-/// ([`display`](Hooks::display)).
+/// ([`traces`](Hooks::traces)), the displays ([`display`](Hooks::display))
+/// and the sound chips ([`audio`](Hooks::audio)).
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Hooks {
@@ -118,6 +119,7 @@ pub struct Hooks {
     gdb_arches: Vec<&'static Arch>,
     traces: Vec<TraceHook>,
     display: Vec<DisplayHook>,
+    audio: Vec<AudioHook>,
 }
 
 impl Hooks {
@@ -127,6 +129,13 @@ impl Hooks {
     #[must_use]
     pub fn display(&self) -> &[DisplayHook] {
         &self.display
+    }
+
+    /// Every family's audio hook, in registration order: what
+    /// [`take_source`](crate::host::audio::take_source) asks.
+    #[must_use]
+    pub fn audio(&self) -> &[AudioHook] {
+        &self.audio
     }
 
     /// Every family's pad hook, in registration order: what
@@ -507,6 +516,14 @@ impl Catalog {
         }
         let at = table.partition_point(|h| h.rank <= hook.rank);
         table.insert(at, hook);
+    }
+
+    /// Register a sound chip adapter's hook. A second hook with the same name
+    /// is ignored, as for [`add_pad_hook`](Catalog::add_pad_hook).
+    pub fn add_audio_hook(&mut self, hook: AudioHook) {
+        if !self.hooks.audio.iter().any(|h| h.name == hook.name) {
+            self.hooks.audio.push(hook);
+        }
     }
 
     /// Every board and chip template as an `include` table: the boards first,
