@@ -36,7 +36,7 @@ use crate::core::state::Migrations;
 use crate::core::trace::cpu::TraceHook;
 use crate::host::audio::AudioHook;
 use crate::host::display::DisplayHook;
-use crate::host::input::PadHook;
+use crate::host::input::{InputHook, PadHook};
 use crate::machine::builtin;
 use crate::machine::realize::Bindings;
 use crate::machine::sources::Includes;
@@ -110,8 +110,9 @@ impl GeneratedFirmware {
 /// The tables arrive with the adapters they index, one kind at a time: the
 /// console pads ([`pads`](Hooks::pads)), the debugger's register maps
 /// ([`gdb_arches`](Hooks::gdb_arches)), the trace's per-CPU collectors
-/// ([`traces`](Hooks::traces)), the displays ([`display`](Hooks::display))
-/// and the sound chips ([`audio`](Hooks::audio)).
+/// ([`traces`](Hooks::traces)), the displays ([`display`](Hooks::display)),
+/// the sound chips ([`audio`](Hooks::audio)) and the other input devices
+/// ([`input`](Hooks::input)).
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Hooks {
@@ -120,6 +121,7 @@ pub struct Hooks {
     traces: Vec<TraceHook>,
     display: Vec<DisplayHook>,
     audio: Vec<AudioHook>,
+    input: Vec<InputHook>,
 }
 
 impl Hooks {
@@ -136,6 +138,13 @@ impl Hooks {
     #[must_use]
     pub fn audio(&self) -> &[AudioHook] {
         &self.audio
+    }
+
+    /// Every family's input hook, in rank order (ties in registration
+    /// order): what [`open_sinks`](crate::host::input::open_sinks) asks.
+    #[must_use]
+    pub fn input(&self) -> &[InputHook] {
+        &self.input
     }
 
     /// Every family's pad hook, in registration order: what
@@ -524,6 +533,18 @@ impl Catalog {
         if !self.hooks.audio.iter().any(|h| h.name == hook.name) {
             self.hooks.audio.push(hook);
         }
+    }
+
+    /// Register an input sink's hook, keeping the table in rank order. A
+    /// second hook with the same name is ignored, as for
+    /// [`add_pad_hook`](Catalog::add_pad_hook).
+    pub fn add_input_hook(&mut self, hook: InputHook) {
+        let table = &mut self.hooks.input;
+        if table.iter().any(|h| h.name == hook.name) {
+            return;
+        }
+        let at = table.partition_point(|h| h.rank <= hook.rank);
+        table.insert(at, hook);
     }
 
     /// Every board and chip template as an `include` table: the boards first,

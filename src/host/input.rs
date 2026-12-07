@@ -77,11 +77,13 @@ use core::fmt;
 
 use core::sync::atomic::{AtomicU16, Ordering};
 
+use crate::core::error::Result;
 use crate::core::hosts::{HostKind, HostObjects};
 use crate::core::record::{Channel, InputSink as RecordSink};
 use crate::core::sync::{LockRank, Mutex};
 
 use super::chardev::CharPort;
+use crate::machine::BuildOptions;
 
 // ---------------------------------------------------------------------------
 // keys
@@ -934,50 +936,102 @@ impl InputSink for PadPortSink {
     }
 }
 
-// The console pads and the USB mouse under their old names: the umbrella's
-// compatibility surface over the families, not part of the seam.
+/// How a frontend finds a family's input sink in a built machine, without
+/// naming the family (`docs/split/design.md` §2.3): a pointer, a computer's
+/// own keyboard or mouse, a touch panel, a board's buttons.
+///
+/// Each family carries its own sink and exports one of these beside it
+/// (`dev::amiga::input::KEYBOARD_HOOK`, …), registered with
+/// [`Catalog::add_input_hook`](crate::machine::Catalog::add_input_hook); a
+/// frontend runs [`install_hooks`] before the build and [`open_sinks`] after
+/// it, and hands every sink the same events. The keyboard on a `keyboard`
+/// character port ([`KeyboardSink`]) and the console pads ([`PadHook`]) are
+/// the seam's own and are not hooks.
+///
+/// **The rank is the order the sinks are opened and delivered to**, lowest
+/// first: a USB HID device ([`HID`](InputHook::HID)), a computer's own
+/// keyboard and mouse ([`PERIPHERAL`](InputHook::PERIPHERAL)), a touch panel
+/// ([`TOUCH`](InputHook::TOUCH)), then a board's own buttons
+/// ([`BUTTONS`](InputHook::BUTTONS)); ties in registration order.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct InputHook {
+    /// Which sink this is, for diagnostics and to keep a catalog from
+    /// registering it twice.
+    pub name: &'static str,
+    /// Delivery order among the hooks of one catalog, lowest first.
+    pub rank: u16,
+    /// Intercept the family's input classes in `options`, for a sink that
+    /// needs a handle on the device itself. Most sinks find a host object the
+    /// device opened by name and need nothing here; their `install` does
+    /// nothing. Nothing guest-visible changes either way.
+    pub install: fn(&mut BuildOptions) -> Result<()>,
+    /// This family's sink in the built machine, if it has the device.
+    pub open: fn(&HostObjects) -> Option<Arc<dyn InputSink>>,
+}
+
+impl InputHook {
+    /// A USB HID device.
+    pub const HID: u16 = 100;
+    /// A computer's own keyboard or mouse.
+    pub const PERIPHERAL: u16 = 200;
+    /// A touch panel.
+    pub const TOUCH: u16 = 300;
+    /// A board's own buttons.
+    pub const BUTTONS: u16 = 400;
+
+    /// A hook named `name` of order `rank` that finds its sink with `open`
+    /// and intercepts nothing.
+    #[must_use]
+    pub const fn new(
+        name: &'static str,
+        rank: u16,
+        open: fn(&HostObjects) -> Option<Arc<dyn InputSink>>,
+    ) -> InputHook {
+        InputHook {
+            name,
+            rank,
+            install: no_install,
+            open,
+        }
+    }
+
+    /// The same hook, intercepting with `install` before the build.
+    #[must_use]
+    pub const fn with_install(self, install: fn(&mut BuildOptions) -> Result<()>) -> InputHook {
+        InputHook { install, ..self }
+    }
+}
+
+/// An [`InputHook`]'s `install` that intercepts nothing.
+fn no_install(_: &mut BuildOptions) -> Result<()> {
+    Ok(())
+}
+
+/// Run every hook's interception on `options`.
+///
+/// # Errors
+///
+/// The first hook's error — a capture table some other module already
+/// claimed under the same name, which is a bug in the build.
+pub fn install_hooks(hooks: &[InputHook], options: &mut BuildOptions) -> Result<()> {
+    for hook in hooks {
+        (hook.install)(options)?;
+    }
+    Ok(())
+}
+
+/// Every sink the machine just built has, in the hooks' order.
+#[must_use]
+pub fn open_sinks(hooks: &[InputHook], hosts: &HostObjects) -> Vec<Arc<dyn InputSink>> {
+    hooks.iter().filter_map(|hook| (hook.open)(hosts)).collect()
+}
+
+// The console pads, the USB mouse and the input adapters under their old
+// names: the umbrella's compatibility surface over the families, not part of
+// the seam.
 mod compat;
 pub use crate::host::input::compat::*;
-
-#[cfg(feature = "dev-amiga")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]
-pub mod amiga;
-
-#[cfg(feature = "dev-mac")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-mac")))]
-pub mod mac;
-
-#[cfg(any(
-    feature = "dev-bu21023",
-    feature = "dev-ft6x06",
-    feature = "dev-gt911",
-    feature = "dev-cst3xx"
-))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(
-        feature = "dev-bu21023",
-        feature = "dev-ft6x06",
-        feature = "dev-gt911",
-        feature = "dev-cst3xx"
-    )))
-)]
-pub mod touch;
-
-#[cfg(feature = "dev-navi")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-navi")))]
-pub mod navi;
-
-#[cfg(any(feature = "dev-keypad-matrix", feature = "dev-stm32-tsc"))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(feature = "dev-keypad-matrix", feature = "dev-stm32-tsc")))
-)]
-pub mod keypad;
-
-#[cfg(feature = "dev-stm32-tsc")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-tsc")))]
-pub mod tsc;
 
 #[cfg(test)]
 mod tests;
