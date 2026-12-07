@@ -1321,9 +1321,16 @@ pub mod touch;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-navi")))]
 pub mod navi;
 
-#[cfg(feature = "dev-keypad-matrix")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-keypad-matrix")))]
+#[cfg(any(feature = "dev-keypad-matrix", feature = "dev-stm32-tsc"))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(feature = "dev-keypad-matrix", feature = "dev-stm32-tsc")))
+)]
 pub mod keypad;
+
+#[cfg(feature = "dev-stm32-tsc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-tsc")))]
+pub mod tsc;
 
 #[cfg(test)]
 mod tests;
