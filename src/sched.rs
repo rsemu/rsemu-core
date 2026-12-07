@@ -2853,12 +2853,41 @@ impl TouchBoard {
 /// Shared by the scheduler and every lazy slot. Filled at registration and
 /// never shrunk; a lookup is a scan of a handful of entries under a leaf lock,
 /// once per timer read.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Readers {
     cursors: Mutex<Vec<TickCursor>>,
+    /// The index in `cursors` of the runnable inside its `run` call under
+    /// [`ThreadingMode::Deterministic`], or [`NOBODY_EXECUTING`]: whose
+    /// instruction an input reaching a device now came from
+    /// ([`LazyHandle::input_tick`]). Never set by a dispatched round, where
+    /// several execute at once and an input does not say whose it is.
+    executing: AtomicUsize,
+}
+
+/// [`Readers::executing`] between `run` calls.
+const NOBODY_EXECUTING: usize = usize::MAX;
+
+impl Default for Readers {
+    fn default() -> Readers {
+        Readers {
+            cursors: Mutex::new(Vec::new()),
+            executing: AtomicUsize::new(NOBODY_EXECUTING),
+        }
+    }
 }
 
 impl Readers {
+    /// The cursor of the runnable executing under the deterministic round,
+    /// if one is ([`Readers::executing`]). Cloned out, as in
+    /// [`Readers::cursor_of`].
+    fn executing(&self) -> Option<TickCursor> {
+        let index = self.executing.load(AtomicOrdering::Relaxed);
+        if index == NOBODY_EXECUTING {
+            return None;
+        }
+        self.cursors.lock().get(index).cloned()
+    }
+
     /// The cursor of the runnable bound to `requester`, if any.
     ///
     /// Cloned out, so that nothing is held while the caller takes the cursor's
@@ -4888,6 +4917,70 @@ impl LazyHandle {
         self.slot.state.lock().present
     }
 
+    /// Where an input reaching the device **now** — a wire edge, a level a
+    /// pin was driven to — happens in its domain: the position of the
+    /// runnable whose instruction drove it, when the scheduler can say, and
+    /// otherwise where it last published the device.
+    ///
+    /// # What it is for
+    ///
+    /// A sink that timestamps edges — a single-wire receiver measuring a
+    /// pulse, a decoder telling a zero from a one by the gap between two
+    /// falls — needs the instant each edge was driven. [`LazyHandle::sync`]
+    /// gives that on a crystal the writer has to itself, where the device is
+    /// caught up along the writer's live view, and this is then the device's
+    /// own tick after the catch-up. On a crystal two runnables share — a
+    /// processor and a DMA controller with a stream waiting on its request are
+    /// enough — nothing is caught up past the round's start
+    /// (`Scheduler::arm_live_cursors`, *Not on a shared crystal*), and every
+    /// edge a core wrote in a round used to land on the round's first tick:
+    /// a 60 µs wake read as 36 µs, five token edges on one tick (#201).
+    ///
+    /// # What a device does with it, and what it must not
+    ///
+    /// What [`LazyHandle::writer_tick`] says of a write that arms an interval,
+    /// for the same reason: **fold it into the arithmetic; never advance to
+    /// it.** Stamp the edge with `input_tick().max(own tick)` and keep the
+    /// device's own tick where catch-up left it. An event the edge starts is
+    /// then an absolute tick ahead of every runnable, which bounds a round,
+    /// or ends this runnable's `run` call where it falls
+    /// ([`TickCursor::settle`]: a device with a read view places its events
+    /// from where its writer stood). Never from inside the device's own
+    /// [`LazyDevice::advance_to`], whose present is the tick it is being
+    /// advanced to and not the executing runnable's.
+    ///
+    /// # Where the answer comes from
+    ///
+    /// * The device is caught up along the executing runnable's live view:
+    ///   that view's position, which is where `sync` has just put it.
+    /// * Otherwise, under [`ThreadingMode::Deterministic`], the executing
+    ///   runnable's read view, which the device must have asked for
+    ///   ([`LazyHandle::read_at_readers`]) — the line
+    ///   [`LazyHandle::reader_tick`] reads, so the exact count on the
+    ///   runnable's own crystal, lead included, and nothing on a crystal
+    ///   another runnable drives.
+    /// * Otherwise — between `run` calls, in a dispatched round, or with no
+    ///   line — the published position, which is what every edge was
+    ///   stamped with before this existed.
+    ///
+    /// Never below the published position. The answer depends on the
+    /// executing runnable's own position and nothing else, so it is the same
+    /// however the run was cut.
+    pub fn input_tick(&self) -> u64 {
+        let present = {
+            let state = self.slot.state.lock();
+            if let Some(live) = &state.live {
+                return state.present.max(live.present());
+            }
+            state.present
+        };
+        self.slot
+            .readers
+            .executing()
+            .and_then(|cursor| cursor.tick_in(self.id, cursor.get()))
+            .map_or(present, |seen| seen.max(present))
+    }
+
     /// Ask for this device's domain to be in every runnable's read view, so
     /// that [`LazyHandle::reader_tick`] and [`TickCursor::tick_in`] can answer
     /// for it.
@@ -6751,7 +6844,13 @@ impl Scheduler {
                 }
                 cursor.open_stops(view);
             }
+            // Whose instructions an input a device receives during this
+            // call comes from ([`LazyHandle::input_tick`]).
+            self.readers.executing.store(index, AtomicOrdering::Relaxed);
             let used = runnable.run(budget);
+            self.readers
+                .executing
+                .store(NOBODY_EXECUTING, AtomicOrdering::Relaxed);
             let stop = if stops {
                 let (stop, view) = cursor.close_stops();
                 self.spare_stop = view;

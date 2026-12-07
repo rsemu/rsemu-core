@@ -1717,6 +1717,155 @@ fn nobody_is_answered_from_a_view_they_do_not_have() {
     assert_eq!(cursor.tick_in(LazyId(0), 1_234_567), None);
 }
 
+// -- an input stamped where its writer stands ----------------------------
+
+/// What a run of [`EdgeWriter`]s records: `(writer, its own tick, the
+/// device's tick the edge was stamped with, where the device itself
+/// stood)` per edge.
+type Edges = Arc<Mutex<Vec<(u32, u64, u64, u64)>>>;
+
+/// A processor bit-banging a pin into a lazily-advanced sink: at every step
+/// it brings the sink up as a wire sink does (`sync`) and asks where the
+/// edge happens ([`LazyHandle::input_tick`]).
+#[derive(Debug)]
+struct EdgeWriter {
+    cursor: Arc<Mutex<Option<TickCursor>>>,
+    handle: LazyHandle,
+    who: u32,
+    step: u64,
+    executed: u64,
+    edges: Edges,
+}
+
+impl Runnable for EdgeWriter {
+    fn run(&mut self, budget: Budget) -> Consumed {
+        let cursor = self.cursor.lock().clone().expect("wired");
+        let goal = self.executed + budget.ticks;
+        while self.executed + self.step <= goal {
+            self.executed += self.step;
+            cursor.set(self.executed);
+            self.handle.sync(AccessKind::Guest).expect("not busy");
+            let at = self.handle.input_tick();
+            let device = self.handle.current_tick().expect("not busy");
+            self.edges
+                .lock()
+                .push((self.who, self.executed, at, device));
+        }
+        self.executed = goal;
+        Consumed::new(budget.ticks)
+    }
+}
+
+/// `writers` processors on `master / 12` and a sink on `master / 5`, the sink
+/// asking for read views if `reads`: a processor's position is almost never
+/// on a whole sink tick, so a stamp is right only if it is the forest's own
+/// count.
+fn edge_writers(mode: ThreadingMode, writers: u32, reads: bool) -> (Scheduler, Edges, DomainId) {
+    let mut forest = ClockForest::new();
+    let master = forest
+        .add_oscillator("master", Rational::new(236_250_000, 11).unwrap())
+        .unwrap();
+    let cpus: Vec<DomainId> = ["cpu0", "cpu1"][..writers as usize]
+        .iter()
+        .map(|name| forest.add_domain(name, master, 1, 12).unwrap())
+        .collect();
+    let fifth = forest.add_domain("fifth", master, 1, 5).unwrap();
+    let mut sched = Scheduler::new(
+        forest,
+        SchedulerConfig {
+            mode,
+            workers: 2,
+            ..SchedulerConfig::default()
+        },
+    );
+    let dev = sched.add_lazy_device(fifth, Box::new(Ppu::default()));
+    let handle = sched.lazy_handle(dev).unwrap();
+    if reads {
+        handle.read_at_readers();
+    }
+    let edges: Edges = Arc::new(Mutex::new(Vec::new()));
+    for (n, domain) in cpus.into_iter().enumerate() {
+        let cursor = Arc::new(Mutex::new(None));
+        let id = sched.add_runnable(
+            domain,
+            Box::new(EdgeWriter {
+                cursor: Arc::clone(&cursor),
+                handle: handle.clone(),
+                who: n as u32 + 1,
+                step: 7,
+                executed: 0,
+                edges: Arc::clone(&edges),
+            }),
+        );
+        *cursor.lock() = Some(sched.runnable_cursor(id).unwrap());
+    }
+    (sched, edges, fifth)
+}
+
+/// rsemu #201: two runnables on one crystal, so neither catches the sink up
+/// past the round's start — and each one's edges are still stamped at its
+/// own position, exactly, while the sink stays where the round began.
+#[test]
+fn an_edge_on_a_shared_crystal_is_stamped_where_its_writer_stands() {
+    let (mut sched, edges, fifth) = edge_writers(ThreadingMode::Deterministic, 2, true);
+    for _ in 0..3 {
+        let before = edges.lock().len();
+        let start = sched.forest().ticks(fifth).unwrap();
+        sched.run_quantum().unwrap();
+        sched.sync_lazy_devices().unwrap();
+        let edges = edges.lock();
+        assert!(edges.len() > before + 100, "the writers barely ran");
+        for &(who, own, at, device) in &edges[before..] {
+            assert_eq!(at, own * 12 / 5, "writer {who} at cycle {own}");
+            assert_eq!(
+                device, start,
+                "an edge moved the sink past the round's start"
+            );
+        }
+    }
+}
+
+/// What every edge was stamped with before #201, and still is where the
+/// scheduler cannot say whose it is: a sink that asked for no read view,
+/// a dispatched round, and an edge between rounds.
+#[test]
+fn an_edge_nobody_can_place_is_stamped_at_the_published_position() {
+    for (mode, reads) in [
+        (ThreadingMode::Deterministic, false),
+        (ThreadingMode::Parallel, true),
+    ] {
+        let (mut sched, edges, fifth) = edge_writers(mode, 2, reads);
+        for _ in 0..2 {
+            let before = edges.lock().len();
+            let start = sched.forest().ticks(fifth).unwrap();
+            sched.run_quantum().unwrap();
+            sched.sync_lazy_devices().unwrap();
+            for &(who, own, at, _) in &edges.lock()[before..] {
+                assert_eq!(at, start, "{mode:?}: writer {who} at cycle {own}");
+            }
+        }
+        let handle = sched.lazy_handle(LazyId(0)).unwrap();
+        assert_eq!(handle.input_tick(), handle.present_tick());
+    }
+}
+
+/// A writer alone on its crystal catches the sink up along its live view,
+/// and the stamp is where that put the sink — as it always was.
+#[test]
+fn an_edge_on_a_crystal_of_its_own_is_stamped_where_catch_up_put_the_sink() {
+    for reads in [false, true] {
+        let (mut sched, edges, _) = edge_writers(ThreadingMode::Deterministic, 1, reads);
+        sched.run_quantum().unwrap();
+        sched.sync_lazy_devices().unwrap();
+        let edges = edges.lock();
+        assert!(edges.len() > 100, "the writer barely ran");
+        for &(_, own, at, device) in edges.iter() {
+            assert_eq!(at, device, "reads {reads}: cycle {own}");
+            assert_eq!(at, own * 12 / 5, "reads {reads}: cycle {own}");
+        }
+    }
+}
+
 // -- arming a comparator from where the writer stands ------------------
 
 /// A one-shot alarm: a lazily-advanced device with a deadline a runnable
