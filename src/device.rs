@@ -1440,10 +1440,13 @@ impl Deferred {
 /// next quantum boundary, in declaration order, exactly as
 /// [`Machine::reset`](crate::machine::Machine::reset) does.
 ///
-/// It meets the machine through the build's host-object table as a
+/// It meets the machine through the table private to that one machine
+/// ([`RealizeCtx::machine_objects`]) as a
 /// [rendezvous](crate::core::hosts::HostKind::rendezvous): nothing
 /// non-deterministic crosses it, and the boundary it acts at is a function of
-/// virtual time alone.
+/// virtual time alone. Not the build's host-object table: two machines built
+/// from one set of options share that one, and a reset one of them asked for
+/// would be taken by whichever ran its quantum boundary first.
 #[derive(Debug, Default)]
 pub struct MachineReset {
     /// The deepest reset owed: 0 none, 1 warm, 2 wake.
@@ -1458,7 +1461,10 @@ impl MachineReset {
     pub const KIND: crate::core::hosts::HostKind =
         crate::core::hosts::HostKind::rendezvous("machine-reset");
 
-    /// The build's one request, creating it on first mention.
+    /// The one request filed in `hosts`, creating it on first mention.
+    ///
+    /// A device reaches its machine's through [`RealizeCtx::machine_reset`];
+    /// this is for a test that holds the table it built a device against.
     ///
     /// # Errors
     ///
@@ -1545,6 +1551,9 @@ pub struct RealizeCtx<'a> {
     requester: RequesterId,
     deferred: &'a mut Deferred,
     hosts: &'a HostObjects,
+    /// The table private to the machine being built; `None` falls back to
+    /// `hosts`.
+    machine: Option<&'a HostObjects>,
 }
 
 impl<'a> RealizeCtx<'a> {
@@ -1560,7 +1569,18 @@ impl<'a> RealizeCtx<'a> {
             requester,
             deferred,
             hosts,
+            machine: None,
         }
+    }
+
+    /// Realize as part of the machine whose private table is `machine`.
+    ///
+    /// The realizer makes one such table per build and hands it to every
+    /// context; see [`RealizeCtx::machine_objects`].
+    #[must_use]
+    pub fn with_machine_objects(mut self, machine: &'a HostObjects) -> Self {
+        self.machine = Some(machine);
+        self
     }
 
     /// The instance path of the device being realized (`cpu`, `pci.0.nvme`).
@@ -1588,15 +1608,27 @@ impl<'a> RealizeCtx<'a> {
         self.hosts
     }
 
+    /// The table private to the machine being realized: what its devices
+    /// share with each other and with nothing outside it — the machine's reset
+    /// request, its device-tree publications. The counterpart of
+    /// [`Props::machine_host`](crate::core::props::Props::machine_host).
+    ///
+    /// A context built without one ([`RealizeCtx::new`] alone, as a unit test
+    /// does) answers with [`hosts`](RealizeCtx::hosts), so a test holding one
+    /// table meets the device from both ends.
+    pub fn machine_objects(&self) -> &'a HostObjects {
+        self.machine.unwrap_or(self.hosts)
+    }
+
     /// The machine's reset request: what a device holds to reset the **whole
-    /// machine** rather than one processor.
+    /// machine** rather than one processor. Each built machine has its own.
     ///
     /// # Errors
     ///
     /// If another kind of host object holds the name, which is a bug in this
     /// file.
     pub fn machine_reset(&self) -> Result<Arc<MachineReset>> {
-        MachineReset::open(self.hosts)
+        MachineReset::open(self.machine_objects())
     }
 
     /// Queue an action to run after realize completes.

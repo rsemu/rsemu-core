@@ -427,7 +427,7 @@ pub(crate) struct MachineParts {
     pub(crate) sweep: Vec<PinRef>,
     pub(crate) shape: MachineShape,
     pub(crate) deferred: Deferred,
-    /// The build's machine-reset request, which devices file warm resets on.
+    /// This machine's own reset request, which devices file warm resets on.
     pub(crate) reset_request: Option<Arc<crate::core::device::MachineReset>>,
 }
 
@@ -834,6 +834,19 @@ impl Machine {
     #[must_use]
     pub fn last_requested_reset(&self) -> Option<ResetKind> {
         self.last_requested_reset
+    }
+
+    /// This machine's reset request: the handle its devices file whole-machine
+    /// and per-chip resets on, which the machine takes at its next quantum
+    /// boundary. A host holds it to do what a device would — a reset button
+    /// wired to the supervisor rather than to one core.
+    ///
+    /// Every built machine has its own, so a request reaches the machine it
+    /// was made on and no other, whatever options the two were built from.
+    /// `None` only for a machine assembled without the realizer.
+    #[must_use]
+    pub fn reset_request(&self) -> Option<&Arc<crate::core::device::MachineReset>> {
+        self.reset_request.as_ref()
     }
 
     fn advance_to(&mut self, deadline: GlobalTime, stepping: Stepping) -> Result<()> {

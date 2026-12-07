@@ -994,6 +994,13 @@ struct Realizer<'a> {
     realized: usize,
     shape: MachineShape,
     deferred: Deferred,
+    /// The table private to this one machine
+    /// ([`RealizeCtx::machine_objects`]): its reset request and whatever else
+    /// its devices share with each other alone. Made here, per build, because
+    /// [`RealizeOptions::hosts`] is shared by every machine built from one set
+    /// of options, and a reset request filed there was taken by whichever of
+    /// them reached a quantum boundary first.
+    machine_objects: Arc<HostObjects>,
     /// Set to the index of the object whose constructor failed, for
     /// [`realize_located`].
     failed: &'a core::cell::Cell<Option<usize>>,
@@ -1020,6 +1027,7 @@ impl<'a> Realizer<'a> {
             realized: 0,
             shape: MachineShape::new(),
             deferred: Deferred::new(),
+            machine_objects: Arc::new(HostObjects::new()),
         }
     }
 
@@ -1104,7 +1112,7 @@ impl<'a> Realizer<'a> {
             sweep,
             shape: core::mem::take(&mut self.shape),
             deferred: core::mem::take(&mut self.deferred),
-            reset_request: crate::core::device::MachineReset::open(&self.options.hosts).ok(),
+            reset_request: crate::core::device::MachineReset::open(&self.machine_objects).ok(),
         });
         // A machine is born cold, and the sweep that follows a reset is what
         // makes its wire graph consistent (§4.3).
@@ -1266,7 +1274,8 @@ impl<'a> Realizer<'a> {
             // device at build time, and nothing in the run path.
             let props = bound
                 .unwrap_or_else(|| object.props.clone())
-                .with_hosts(Arc::clone(&self.options.hosts));
+                .with_hosts(Arc::clone(&self.options.hosts))
+                .with_machine_objects(Arc::clone(&self.machine_objects));
             let (device, instance) = match self.bindings.get(&object.class) {
                 Some(ctor) => {
                     let instance = ctor(&props).map_err(|e| {
@@ -1367,7 +1376,8 @@ impl<'a> Realizer<'a> {
             let path = self.built[i].path.clone();
             let requester = self.built[i].requester;
             let mut ctx =
-                RealizeCtx::new(&path, requester, &mut self.deferred, &self.options.hosts);
+                RealizeCtx::new(&path, requester, &mut self.deferred, &self.options.hosts)
+                    .with_machine_objects(&self.machine_objects);
             let outcome = device.realize(&mut ctx);
             // Drain whatever the handler queued before deciding what to do
             // with its result: an action pushed by a realize that then failed
@@ -1390,7 +1400,8 @@ impl<'a> Realizer<'a> {
             let path = self.built[i].path.clone();
             let requester = self.built[i].requester;
             let mut ctx =
-                RealizeCtx::new(&path, requester, &mut self.deferred, &self.options.hosts);
+                RealizeCtx::new(&path, requester, &mut self.deferred, &self.options.hosts)
+                    .with_machine_objects(&self.machine_objects);
             let _ = device.unrealize(&mut ctx);
         }
         self.deferred.drain();

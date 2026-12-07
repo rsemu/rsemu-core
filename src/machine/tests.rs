@@ -730,10 +730,9 @@ fn run_for_honours_a_requested_board_reset() {
 }"#;
     let options = crate::machine::catalog::build_options().expect("this build's classes");
     let registry = crate::machine::catalog::registry().expect("this build's registry");
-    let hosts = alloc::sync::Arc::clone(&options.realize.hosts);
     let mut machine = crate::machine::build("resettable.machine", TEXT, &registry, &options)
         .expect("a watchdog and a clock are a machine");
-    let request = crate::core::device::MachineReset::open(&hosts).expect("the build's request");
+    let request = alloc::sync::Arc::clone(machine.reset_request().expect("the machine's request"));
     request.request();
     machine
         .run_for(crate::core::clock::GlobalTime::from_nanos(5_000_000))
@@ -769,4 +768,57 @@ fn run_for_honours_a_requested_board_reset() {
         .run_for(crate::core::clock::GlobalTime::from_nanos(5_000_000))
         .expect("runs");
     assert_eq!(machine.requested_resets(), 2);
+}
+
+/// Two machines built from one options value have a reset request each: the
+/// options' host-object table is shared between them, and a request filed
+/// there was taken by whichever ran a quantum boundary first.
+#[cfg(feature = "dev-watchdog-pin")]
+#[test]
+fn machines_built_from_one_options_value_reset_independently() {
+    const TEXT: &str = r#"machine "resettable" {
+  osc tick = 1000 Hz
+  object wdt "watchdog.pin" { clock = tick, timeout = 10, scope = "machine" }
+}"#;
+    let options = crate::machine::catalog::build_options().expect("this build's classes");
+    let registry = crate::machine::catalog::registry().expect("this build's registry");
+    let build = || {
+        crate::machine::build("resettable.machine", TEXT, &registry, &options)
+            .expect("a watchdog and a clock are a machine")
+    };
+    let mut asked = build();
+    let mut other = build();
+    let request = alloc::sync::Arc::clone(asked.reset_request().expect("a request"));
+    assert!(!alloc::sync::Arc::ptr_eq(
+        &request,
+        other.reset_request().expect("a request")
+    ));
+    assert!(
+        crate::core::device::MachineReset::open(&options.realize.hosts)
+            .map(|shared| !alloc::sync::Arc::ptr_eq(&shared, &request))
+            .unwrap_or(true),
+        "the request is not filed in the shared table"
+    );
+    request.request();
+    // The other machine runs first and must leave the request where it is.
+    other
+        .run_for(crate::core::clock::GlobalTime::from_nanos(1_000_000))
+        .expect("runs");
+    assert_eq!(other.requested_resets(), 0);
+    asked
+        .run_for(crate::core::clock::GlobalTime::from_nanos(1_000_000))
+        .expect("runs");
+    assert_eq!(asked.requested_resets(), 1);
+    assert_eq!(other.requested_resets(), 0);
+
+    // A chip-scoped request is the machine's own just the same.
+    request.request_scope("wdt");
+    other
+        .run_for(crate::core::clock::GlobalTime::from_nanos(1_000_000))
+        .expect("runs");
+    assert_eq!(
+        request.take_scopes(),
+        alloc::vec![alloc::string::String::from("wdt")],
+        "still pending for the machine it was made on"
+    );
 }

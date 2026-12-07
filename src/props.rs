@@ -1368,6 +1368,10 @@ pub struct Props {
     /// The build's host objects, when these properties are being read during a
     /// build. `None` for a `Props` a test or an embedder assembled by hand.
     hosts: Option<Arc<HostObjects>>,
+    /// The table private to the one machine being built, for what its devices
+    /// share with each other and with nothing outside it. See
+    /// [`Props::machine_host`].
+    machine: Option<Arc<HostObjects>>,
 }
 
 impl PartialEq for Props {
@@ -1384,6 +1388,7 @@ impl Props {
         Props {
             entries: Vec::new(),
             hosts: None,
+            machine: None,
         }
     }
 
@@ -1517,6 +1522,57 @@ impl Props {
     {
         match &self.hosts {
             Some(hosts) => hosts.open(kind, name, make),
+            None => Ok(Arc::new(make())),
+        }
+    }
+
+    /// The table private to the machine these properties are being read for,
+    /// or — for a `Props` no build made — the host-object table, if there is
+    /// one.
+    pub fn machine_objects(&self) -> Option<&Arc<HostObjects>> {
+        self.machine.as_ref().or(self.hosts.as_ref())
+    }
+
+    /// Read these properties as part of the machine whose private table is
+    /// `machine`. The realizer calls this once per device, with a table it made
+    /// for that one build.
+    pub fn set_machine_objects(&mut self, machine: Arc<HostObjects>) {
+        self.machine = Some(machine);
+    }
+
+    /// Builder form of [`Props::set_machine_objects`].
+    #[must_use]
+    pub fn with_machine_objects(mut self, machine: Arc<HostObjects>) -> Props {
+        self.set_machine_objects(machine);
+        self
+    }
+
+    /// The object called `name` under `kind` in the table private to this
+    /// machine, creating it on first mention.
+    ///
+    /// [`Props::host`] is for what has a name a machine file chose and a host
+    /// may hold the other end of — a port, a pad, a bus a link cable joins —
+    /// and two builds handed one host-object table meet there by design. This
+    /// is for what one machine's devices share with each other and with
+    /// nothing else, under a name no machine file picks: the record of why a
+    /// core last left reset, the device-tree publications. Filed in the
+    /// host-object table, every machine built from one `BuildOptions` would
+    /// read and write the same one.
+    ///
+    /// A `Props` that belongs to no build falls back as [`Props::host`] does:
+    /// to its host-object table if it has one, so a unit test holding one
+    /// table still meets the device from both ends, else to a private object.
+    ///
+    /// # Errors
+    ///
+    /// As [`Props::host`].
+    pub fn machine_host<T, F>(&self, kind: HostKind, name: &str, make: F) -> Result<Arc<T>>
+    where
+        T: core::any::Any + Send + Sync,
+        F: FnOnce() -> T,
+    {
+        match self.machine_objects() {
+            Some(table) => table.open(kind, name, make),
             None => Ok(Arc::new(make())),
         }
     }
