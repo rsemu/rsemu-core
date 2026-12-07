@@ -32,6 +32,7 @@ use crate::core::error::{Error, Result};
 use crate::core::hosts::HostObjects;
 use crate::core::registry::Registry;
 use crate::core::state::Migrations;
+use crate::host::input::PadHook;
 use crate::machine::builtin;
 use crate::machine::realize::Bindings;
 use crate::machine::sources::Includes;
@@ -102,12 +103,22 @@ impl GeneratedFirmware {
 /// The frontend hook tables: what a display, audio, input, gdb or trace
 /// frontend iterates instead of naming device types (design §2.3).
 ///
-/// Empty for now. The tables arrive with the adapters they index, one kind at
-/// a time; a catalog carries them from the start so that the families'
-/// `register` functions have somewhere to put them.
+/// The tables arrive with the adapters they index, one kind at a time; so far
+/// that is the console pads ([`pads`](Hooks::pads)).
 #[derive(Debug, Default)]
 #[non_exhaustive]
-pub struct Hooks {}
+pub struct Hooks {
+    pads: Vec<PadHook>,
+}
+
+impl Hooks {
+    /// Every family's pad hook, in registration order: what
+    /// [`take_pad`](crate::host::input::take_pad) asks.
+    #[must_use]
+    pub fn pads(&self) -> &[PadHook] {
+        &self.pads
+    }
+}
 
 /// What one build can emulate, assembled family by family.
 ///
@@ -398,6 +409,15 @@ impl Catalog {
     #[must_use]
     pub fn hooks(&self) -> &Hooks {
         &self.hooks
+    }
+
+    /// Register a family's pad hook. A second hook with the same name is
+    /// ignored: two families that both register a console's pads (one through
+    /// the other) mean the same thing.
+    pub fn add_pad_hook(&mut self, hook: PadHook) {
+        if !self.hooks.pads.iter().any(|h| h.name == hook.name) {
+            self.hooks.pads.push(hook);
+        }
     }
 
     /// Every board and chip template as an `include` table: the boards first,

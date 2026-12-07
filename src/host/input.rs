@@ -17,6 +17,8 @@
 //! | [`InputSink`] | where an event lands: a keyboard port, a pad, a mouse |
 //! | [`Feed`] | the channel's end: decodes a payload and fans it out to sinks |
 //! | [`KeyMap`] | keysym → AT scan codes, with the shift state that implies |
+//! | [`PadPort`] | a console's controller ports, which translate the host's [`buttons`] mask themselves |
+//! | [`PadHook`] | how a frontend finds a family's [`PadPort`] in a built machine without naming the family |
 //!
 //! # Shape
 //!
@@ -56,7 +58,7 @@
 //!
 //! Because that is what the two pieces of hardware are. A NES controller is a
 //! shift register the console samples: the host sets a bit and the guest reads
-//! whatever is set at the moment it strobes, so [`PadSink`] keeps a held mask.
+//! whatever is set at the moment it strobes, so [`PadPortSink`] keeps a held mask.
 //! An AT keyboard is a serial link that sends a make code and, later, a break
 //! code: the *transitions* are the data, so [`KeyboardSink`] emits bytes. A
 //! seam that flattened both into one would be wrong about one of them.
@@ -73,7 +75,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::hosts::HostKind;
+use core::sync::atomic::{AtomicU16, Ordering};
+
+use crate::core::hosts::{HostKind, HostObjects};
 use crate::core::record::{Channel, InputSink as RecordSink};
 use crate::core::sync::{LockRank, Mutex};
 
@@ -306,7 +310,7 @@ pub fn deliver_all(sinks: &[Box<dyn InputSink>], event: InputEvent) {
 
 /// The kind an input stream's channel is named under.
 ///
-/// Not a [`HostObjects`](crate::core::hosts::HostObjects) kind: nothing is
+/// Not a [`HostObjects`] kind: nothing is
 /// filed under it, because there is no object for a device to open — see the
 /// module docs. It is the one kind that is a channel and not a table entry,
 /// which is also why the host-object seal cannot reach this stream: a frontend
@@ -759,7 +763,7 @@ impl InputSink for KeyboardSink {
 /// seam was written for and `web/src/rsemu.js`'s `BUTTONS` already publishes it
 /// to a page under those names. No two of these consoles agree on a bit order
 /// and none of them is going to, so *some* order has to be the currency and the
-/// rest translate ([`Pads::set`]).
+/// rest translate ([`PadPort::set`]).
 ///
 /// Deliberately not `dev::nes::input::buttons` re-exported: this is a host
 /// convention and has to exist in a build with no NES in it at all. A test
@@ -796,7 +800,7 @@ pub mod buttons {
     pub const NONE: u16 = 0x00;
 }
 
-/// Which host button a keysym is, for [`PadSink`].
+/// Which host button a keysym is, for [`PadPortSink`].
 ///
 /// The arrow keys, `Z` and `X` for B and A, Return for Start and either Shift
 /// for Select, and for a SNES pad `A`/`S` for Y/X and `Q`/`W` for the
@@ -822,275 +826,97 @@ pub const fn button(keysym: Keysym) -> Option<u16> {
     }
 }
 
-/// Whichever console's controllers this machine has, behind one host mask.
+/// A console's controller ports, as a frontend drives them: one host mask per
+/// port.
 ///
-/// Translating [`buttons`] onto a console's own pins is a *host* job, exactly
-/// as turning a palette index into a colour is: a person presses "A" and each
-/// console receives whatever "A" is wired to. This enum is where that happens,
-/// and it is the translation `wasm::rsemu_set_buttons` performs — the same code
-/// now, rather than a second copy of it that could drift.
-///
-/// A build with no controller device at all has no variants here, which is why
-/// every use of it carries the same `any(...)` gate.
-#[cfg(any(
-    feature = "dev-nes",
-    feature = "dev-gb",
-    feature = "dev-sms",
-    feature = "dev-snes"
-))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(
-        feature = "dev-nes",
-        feature = "dev-gb",
-        feature = "dev-sms",
-        feature = "dev-snes"
-    )))
-)]
-#[derive(Debug, Clone)]
-pub enum Pads {
-    /// Two NES ports, in the shift register's own order — no translation.
-    #[cfg(feature = "dev-nes")]
-    Nes(Arc<crate::dev::nes::input::Pad>),
-    /// The Game Boy's one matrix.
-    #[cfg(feature = "dev-gb")]
-    Gb(Arc<crate::dev::gb::joypad::GbPad>),
-    /// Two Master System ports, plus the console's own Pause button.
-    #[cfg(feature = "dev-sms")]
-    Sms(Arc<crate::dev::sms::io::SmsPads>),
-    /// Two SNES ports: all twelve buttons, translated to the pad's own
-    /// B-first order.
-    #[cfg(feature = "dev-snes")]
-    Snes(Arc<crate::dev::snes::input::Pad>),
+/// Implemented by each console on its own pad port (`dev::nes::input::Pad`,
+/// `dev::gb::joypad::GbPad`, `dev::sms::io::SmsPads`,
+/// `dev::snes::input::Pad`), which is where translating [`buttons`] onto
+/// that console's pins lives: a person presses "A" and each console receives
+/// whatever "A" is wired to. Turning a host convention into a console's bit
+/// order is the console's knowledge, so the seam carries only the mask.
+pub trait PadPort: Send + Sync + fmt::Debug {
+    /// Apply the host mask (bits from [`buttons`]) to controller `port`.
+    ///
+    /// A port the console does not have is ignored, as is a button it does
+    /// not have: pressing a second controller on a Game Boy would be inventing
+    /// hardware.
+    fn set(&self, port: usize, mask: u16);
 }
 
-#[cfg(any(
-    feature = "dev-nes",
-    feature = "dev-gb",
-    feature = "dev-sms",
-    feature = "dev-snes"
-))]
-impl Pads {
-    /// Apply the host mask for controller `port`.
-    pub fn set(&self, port: usize, mask: u16) {
-        match self {
-            // The low byte is the NES's own order; the SNES's four extra
-            // buttons are not on its pad.
-            #[cfg(feature = "dev-nes")]
-            Pads::Nes(pad) => pad.set(port, mask as u8),
-            // One pad, so port 1 is nobody: a Game Boy has a single matrix and
-            // pressing a second controller on it would be inventing hardware.
-            //
-            // Bit order (Pan Docs, "Joypad Input", and `dev::gb::joypad`):
-            // 0 Right, 1 Left, 2 Up, 3 Down, 4 A, 5 B, 6 Select, 7 Start.
-            #[cfg(feature = "dev-gb")]
-            Pads::Gb(pad) => {
-                if port != 0 {
-                    return;
-                }
-                let mut out = 0u8;
-                for (from, to) in [
-                    (buttons::RIGHT, 0),
-                    (buttons::LEFT, 1),
-                    (buttons::UP, 2),
-                    (buttons::DOWN, 3),
-                    (buttons::A, 4),
-                    (buttons::B, 5),
-                    (buttons::SELECT, 6),
-                    (buttons::START, 7),
-                ] {
-                    if mask & from != 0 {
-                        out |= 1 << to;
-                    }
-                }
-                pad.set_buttons(out);
-            }
-            // Six lines a pad (`dev::sms::io::Button`): 0 Up, 1 Down, 2 Left,
-            // 3 Right, 4 button 1, 5 button 2. A and B become the two buttons
-            // the console actually has.
-            //
-            // **Start is the Pause button**, which is not on the pad at all —
-            // it is a switch on the console driving `/NMI`. Holding it is
-            // correct rather than approximate: the pin latches the rising edge,
-            // so one press is one interrupt however long a thumb rests on it.
-            // Select has nowhere to go, and inventing a seventh line for it
-            // would be worse than dropping it.
-            #[cfg(feature = "dev-sms")]
-            Pads::Sms(pads) => {
-                let mut out = 0u8;
-                for (from, to) in [
-                    (buttons::UP, 0),
-                    (buttons::DOWN, 1),
-                    (buttons::LEFT, 2),
-                    (buttons::RIGHT, 3),
-                    (buttons::A, 4),
-                    (buttons::B, 5),
-                ] {
-                    if mask & from != 0 {
-                        out |= 1 << to;
-                    }
-                }
-                pads.set_buttons(port, out);
-                if port == 0 {
-                    pads.set_pause(mask & buttons::START != 0);
-                }
-            }
-            // The SNES pad's own order (`dev::snes::input::buttons`), B first.
-            #[cfg(feature = "dev-snes")]
-            Pads::Snes(pad) => {
-                use crate::dev::snes::input::buttons as snes;
-                let mut out = 0u16;
-                for (from, to) in [
-                    (buttons::B, snes::B),
-                    (buttons::Y, snes::Y),
-                    (buttons::SELECT, snes::SELECT),
-                    (buttons::START, snes::START),
-                    (buttons::UP, snes::UP),
-                    (buttons::DOWN, snes::DOWN),
-                    (buttons::LEFT, snes::LEFT),
-                    (buttons::RIGHT, snes::RIGHT),
-                    (buttons::A, snes::A),
-                    (buttons::X, snes::X),
-                    (buttons::L, snes::L),
-                    (buttons::R, snes::R),
-                ] {
-                    if mask & from != 0 {
-                        out |= to;
-                    }
-                }
-                pad.set(port, out);
-            }
-        }
-    }
+/// How a frontend finds a family's pad port in a built machine, without
+/// naming the family.
+///
+/// Each console family exports one (`dev::nes::input::pads::HOOK`, …) and
+/// registers it with [`Catalog::add_pad_hook`](crate::machine::Catalog::add_pad_hook);
+/// a frontend asks [`take_pad`] over the catalog's table.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct PadHook {
+    /// Which family this is, for diagnostics and to keep a catalog from
+    /// registering it twice.
+    pub name: &'static str,
+    /// This family's pad port in `hosts`, if the machine opened one.
+    pub take: fn(&HostObjects) -> Option<Arc<dyn PadPort>>,
+}
 
-    /// Whatever this build's machine opened, found by name in `hosts`.
-    ///
-    /// The same name-based seam each console uses, and the **only** input door:
-    /// each family's `pads` module is what a recorder registers as a channel, so
-    /// a button pressed through this is a button a replay reproduces.
-    ///
-    /// All three families file their port under the same
-    /// [`HostKind`] — `pad`. So listing that kind
-    /// and hoping a NES-typed `get` succeeds is exactly the defect this
-    /// function exists to remove — the downcast fails for a Game Boy, quietly,
-    /// and the guest never sees a button. Each family is asked for *its own*
-    /// type instead, and the first that answers wins: no machine has two
-    /// consoles' controllers on it.
+impl PadHook {
+    /// A hook named `name` that finds its port with `take`.
     #[must_use]
-    pub fn take(hosts: &crate::core::hosts::HostObjects) -> Option<Pads> {
-        #[cfg(feature = "dev-nes")]
-        {
-            use crate::dev::nes::input::pads;
-            if let Some(pad) = pads::names(hosts)
-                .iter()
-                .find_map(|n| pads::get(hosts, n).ok().flatten())
-            {
-                return Some(Pads::Nes(pad));
-            }
-        }
-        #[cfg(feature = "dev-gb")]
-        {
-            use crate::dev::gb::joypad::pads;
-            if let Some(pad) = pads::names(hosts)
-                .iter()
-                .find_map(|n| pads::get(hosts, n).ok().flatten())
-            {
-                return Some(Pads::Gb(pad));
-            }
-        }
-        #[cfg(feature = "dev-sms")]
-        {
-            use crate::dev::sms::io::pads;
-            if let Some(pads) = pads::names(hosts)
-                .iter()
-                .find_map(|n| pads::get(hosts, n).ok().flatten())
-            {
-                return Some(Pads::Sms(pads));
-            }
-        }
-        #[cfg(feature = "dev-snes")]
-        {
-            use crate::dev::snes::input::pads;
-            if let Some(pad) = pads::names(hosts)
-                .iter()
-                .find_map(|n| pads::get(hosts, n).ok().flatten())
-            {
-                return Some(Pads::Snes(pad));
-            }
-        }
-        None
+    pub const fn new(
+        name: &'static str,
+        take: fn(&HostObjects) -> Option<Arc<dyn PadPort>>,
+    ) -> PadHook {
+        PadHook { name, take }
     }
 }
 
-/// An [`InputSink`] that holds buttons down on a console's controller.
+/// The pad port of whichever console this machine has: the first hook in
+/// `hooks` that answers.
+///
+/// Each family is asked for *its own* type, because every console files its
+/// port under the same `pad` kind and a downcast to the wrong one fails
+/// quietly. No machine has two consoles' controllers on it, so the first
+/// answer is the answer. `None` for a machine with no controllers, which is not
+/// an error.
+#[must_use]
+pub fn take_pad(hooks: &[PadHook], hosts: &HostObjects) -> Option<Arc<dyn PadPort>> {
+    hooks.iter().find_map(|hook| (hook.take)(hosts))
+}
+
+/// An [`InputSink`] that holds buttons down on controller `port` of a
+/// [`PadPort`].
 ///
 /// Level rather than edge: a pad is a latch the console samples, so what the
 /// sink keeps is the held mask, and the guest reads whatever is set when it
 /// strobes.
-#[cfg(any(
-    feature = "dev-nes",
-    feature = "dev-gb",
-    feature = "dev-sms",
-    feature = "dev-snes"
-))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(
-        feature = "dev-nes",
-        feature = "dev-gb",
-        feature = "dev-sms",
-        feature = "dev-snes"
-    )))
-)]
 #[derive(Debug)]
-pub struct PadSink {
-    pads: Pads,
+pub struct PadPortSink {
+    pad: Arc<dyn PadPort>,
     port: usize,
-    held: core::sync::atomic::AtomicU16,
+    held: AtomicU16,
 }
 
-#[cfg(any(
-    feature = "dev-nes",
-    feature = "dev-gb",
-    feature = "dev-sms",
-    feature = "dev-snes"
-))]
-impl PadSink {
-    /// Drive controller `port` of `pads`.
+impl PadPortSink {
+    /// Drive controller `port` of `pad`.
     #[must_use]
-    pub fn new(pads: Pads, port: usize) -> PadSink {
-        PadSink {
-            pads,
+    pub fn new(pad: Arc<dyn PadPort>, port: usize) -> PadPortSink {
+        PadPortSink {
+            pad,
             port,
-            held: core::sync::atomic::AtomicU16::new(buttons::NONE),
+            held: AtomicU16::new(buttons::NONE),
         }
-    }
-
-    /// Drive controller `port` of whatever this build's machine opened.
-    ///
-    /// `None` for a machine with no controllers — a serial console, a bare
-    /// display panel — which is not an error and must not be reported as one.
-    #[must_use]
-    pub fn open(hosts: &crate::core::hosts::HostObjects, port: usize) -> Option<PadSink> {
-        Pads::take(hosts).map(|pads| PadSink::new(pads, port))
     }
 
     /// Which buttons this sink is holding.
     #[must_use]
     pub fn held(&self) -> u16 {
-        self.held.load(core::sync::atomic::Ordering::Relaxed)
+        self.held.load(Ordering::Relaxed)
     }
 }
 
-#[cfg(any(
-    feature = "dev-nes",
-    feature = "dev-gb",
-    feature = "dev-sms",
-    feature = "dev-snes"
-))]
-impl InputSink for PadSink {
+impl InputSink for PadPortSink {
     fn deliver(&self, event: InputEvent) {
-        use core::sync::atomic::Ordering;
         let InputEvent::Key { keysym, down } = event else {
             return;
         };
@@ -1104,190 +930,14 @@ impl InputSink for PadSink {
             previous & !bit
         };
         self.held.store(next, Ordering::Relaxed);
-        self.pads.set(self.port, next);
+        self.pad.set(self.port, next);
     }
 }
 
-// ---------------------------------------------------------------------------
-// the pointer
-// ---------------------------------------------------------------------------
-
-/// An [`InputSink`] that moves a USB HID mouse.
-///
-/// The one sink that has to *convert* rather than translate: RFB says where the
-/// pointer is (RFC 6143 §7.5.5, absolute, in framebuffer pixels) and a boot
-/// mouse says how far it moved (HID 1.11 Appendix E.10, relative, one signed
-/// byte per axis). So this keeps the last position it was told about and sends
-/// the difference.
-///
-/// # Two places where the conversion is lossy, and what is done about each
-///
-/// **A jump larger than a report can carry.** The descriptor's logical range is
-/// -127..127, so a pointer that crosses a 640-pixel screen in one event cannot
-/// be expressed. The delta is clamped and *the remainder is kept*: the
-/// reference position advances by what was actually sent, so the next event
-/// continues the movement rather than restarting from the new position. A
-/// continuous drag therefore arrives intact, and only a jump that stops mid-way
-/// leaves the guest's pointer short — which is the honest cost of driving a
-/// relative device from an absolute protocol, and the reason an absolute HID
-/// tablet is the right long-term answer (there is no tablet model in `dev/`
-/// yet).
-///
-/// **The buttons are not in the same order.** RFB's mask is physical — bit 0
-/// left, bit 1 middle, bit 2 right — and HID's is by usage: button 1 primary,
-/// button 2 secondary, button 3 tertiary, which on a mouse is left, *right*,
-/// middle (HID Usage Tables, "Button Page"; HID 1.11 Appendix B.2 for the boot
-/// report). Bits 1 and 2 are therefore swapped on the way through, and getting
-/// this wrong is invisible until somebody right-clicks. The wheel — RFB bits 3
-/// and 4, sent as button presses — has nowhere to go: this device's report is
-/// three bytes with no wheel axis, so it is dropped rather than turned into a
-/// button the guest would see as a click.
-///
-/// # Determinism
-///
-/// Nothing here is timed and nothing here is stamped. The event arrives from
-/// [`Feed`], which the machine hands its round instant, so a recorded session
-/// replays into the same deltas — the sink is a pure function of the events it
-/// has seen, which is exactly what makes it replayable.
-#[cfg(feature = "dev-usb-hid")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-usb-hid")))]
-#[derive(Debug)]
-pub struct MouseSink {
-    mouse: Arc<crate::dev::usb::hid::HidMouse>,
-    /// Where the sink believes the guest's pointer is, in framebuffer pixels.
-    ///
-    /// `None` until the first event: the first thing a client sends is wherever
-    /// the pointer happened to be over its window, and reporting a jump from
-    /// the origin to there would fling the guest's cursor across the screen.
-    at: crate::core::sync::Mutex<Option<(i64, i64)>>,
-}
-
-#[cfg(feature = "dev-usb-hid")]
-impl MouseSink {
-    /// Move `mouse`.
-    #[must_use]
-    pub fn new(mouse: Arc<crate::dev::usb::hid::HidMouse>) -> MouseSink {
-        MouseSink {
-            mouse,
-            at: crate::core::sync::Mutex::new(None),
-        }
-    }
-
-    /// Move whatever mouse this build's machine constructed.
-    ///
-    /// `None` for a machine with no pointer — every board in `machines/` today,
-    /// which is not an error and must not be reported as one.
-    #[must_use]
-    pub fn open(hosts: &crate::core::hosts::HostObjects) -> Option<MouseSink> {
-        mouse::capture::take(hosts).map(MouseSink::new)
-    }
-
-    /// The RFB button mask as a HID boot-report button byte.
-    ///
-    /// Bits 1 and 2 swap; everything above bit 2 — the wheel — is dropped.
-    fn hid_buttons(rfb: u8) -> u8 {
-        (rfb & 0b001) | ((rfb & 0b010) << 1) | ((rfb & 0b100) >> 1)
-    }
-}
-
-#[cfg(feature = "dev-usb-hid")]
-impl InputSink for MouseSink {
-    fn deliver(&self, event: InputEvent) {
-        let InputEvent::Pointer { x, y, buttons } = event else {
-            return;
-        };
-        let (x, y) = (i64::from(x), i64::from(y));
-        let mut at = self.at.lock();
-        // The first event only establishes where the pointer is. A button held
-        // in it still has to reach the guest, so the report is sent either way
-        // — with a zero delta, which is what a click without a move is.
-        let (px, py) = at.unwrap_or((x, y));
-        let dx = (x - px).clamp(-127, 127);
-        let dy = (y - py).clamp(-127, 127);
-        // By what was sent, not by where the client said: the remainder of a
-        // clamped jump is then still owed and arrives with the next event.
-        *at = Some((px + dx, py + dy));
-        drop(at);
-        // Outside the lock, because `motion` takes the device's own
-        // (`CLAUDE.md`'s re-entrancy contract: release, then call outward).
-        #[allow(clippy::cast_possible_truncation)]
-        self.mouse
-            .motion(dx as i8, dy as i8, MouseSink::hid_buttons(buttons));
-    }
-}
-
-/// The interception that gets a host an `Arc<HidMouse>` out of a described
-/// machine.
-///
-/// The same seam every display and sound chip is found through
-/// (`host::display::nes::capture`), and it is host-side on purpose: the device
-/// model publishes nothing, so nothing about `dev/usb/hid.rs` has to know that
-/// a frontend exists.
-///
-/// `dev/usb/hid.rs`'s own module docs say there is no host input seam "because
-/// a real pointer's movements are a non-deterministic input crossing into the
-/// machine, and `CLAUDE.md` requires those to go through the record/replay
-/// seam, which does not exist yet". It exists now, and [`MouseSink`] is
-/// downstream of it: a frontend posts to [`Feed`] and the machine delivers at a
-/// round boundary it stamped, so the condition that doc set is met rather than
-/// waived.
-#[cfg(feature = "dev-usb-hid")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-usb-hid")))]
-pub mod mouse {
-    /// Finding the mouse a build constructed.
-    pub mod capture {
-        use alloc::sync::Arc;
-
-        use crate::core::error::Result;
-        use crate::core::hosts::{Captured, HostKind, HostObjects};
-        use crate::dev::usb::hid::{HidMouse, MOUSE_CLASS};
-        use crate::machine::BuildOptions;
-
-        /// Replace `usb.mouse`'s constructor in `options` with one that keeps a
-        /// handle.
-        ///
-        /// Installed unconditionally rather than only when a frontend is
-        /// listening, for the reason the display captures are: the interception
-        /// changes nothing about the machine — it constructs the same device
-        /// from the same properties and keeps an `Arc` — so whether a host
-        /// wants a pointer must not be able to change what was built.
-        ///
-        /// # Errors
-        ///
-        /// [`crate::Error::Config`] if something else has already claimed this
-        /// build's capture table for this class.
-        pub fn install(options: &mut BuildOptions) -> Result<()> {
-            let seen: Arc<Captured<HidMouse>> =
-                options
-                    .realize
-                    .hosts
-                    .open(HostKind::CAPTURE, MOUSE_CLASS.name, Captured::new)?;
-            options.bindings.replace(MOUSE_CLASS.name, move |props| {
-                let mouse = Arc::new(HidMouse::new(props)?);
-                seen.push(&mouse);
-                Ok(mouse)
-            });
-            Ok(())
-        }
-
-        /// The mouse this build constructed, the most recent one if there are
-        /// several.
-        ///
-        /// `None` when there is none, which is most machines in `machines/`:
-        /// a board needs a USB controller and a display at once, and until
-        /// `usb.xhci-pci` gave a controller a PCI attachment none had both.
-        /// `xhci-pci-mini` is the first, and `tests/xhci_pci.rs` drives a
-        /// pointer through it from this very seam.
-        #[must_use]
-        pub fn take(hosts: &HostObjects) -> Option<Arc<HidMouse>> {
-            hosts
-                .get::<Captured<HidMouse>>(HostKind::CAPTURE, MOUSE_CLASS.name)
-                .ok()
-                .flatten()?
-                .take()
-        }
-    }
-}
+// The console pads and the USB mouse under their old names: the umbrella's
+// compatibility surface over the families, not part of the seam.
+mod compat;
+pub use crate::host::input::compat::*;
 
 #[cfg(feature = "dev-amiga")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]
