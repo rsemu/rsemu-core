@@ -33,6 +33,7 @@ use crate::core::error::{Error, Result};
 use crate::core::hosts::HostObjects;
 use crate::core::registry::Registry;
 use crate::core::state::Migrations;
+use crate::core::trace::cpu::TraceHook;
 use crate::host::input::PadHook;
 use crate::machine::builtin;
 use crate::machine::realize::Bindings;
@@ -105,13 +106,15 @@ impl GeneratedFirmware {
 /// frontend iterates instead of naming device types (design §2.3).
 ///
 /// The tables arrive with the adapters they index, one kind at a time; so far
-/// that is the console pads ([`pads`](Hooks::pads)) and the debugger's
-/// register maps ([`gdb_arches`](Hooks::gdb_arches)).
+/// that is the console pads ([`pads`](Hooks::pads)), the debugger's
+/// register maps ([`gdb_arches`](Hooks::gdb_arches)) and the trace's per-CPU
+/// collectors ([`traces`](Hooks::traces)).
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Hooks {
     pads: Vec<PadHook>,
     gdb_arches: Vec<&'static Arch>,
+    traces: Vec<TraceHook>,
 }
 
 impl Hooks {
@@ -127,6 +130,14 @@ impl Hooks {
     #[must_use]
     pub fn gdb_arches(&self) -> &[&'static Arch] {
         &self.gdb_arches
+    }
+
+    /// Every core family's trace hook, in registration order: what
+    /// `host::trace::install_hooks` installs and the `cpu` channel collects
+    /// through (see [`core::trace::cpu`](crate::core::trace::cpu)).
+    #[must_use]
+    pub fn traces(&self) -> &[TraceHook] {
+        &self.traces
     }
 }
 
@@ -444,6 +455,14 @@ impl Catalog {
             .any(|a| core::ptr::eq(*a, arch))
         {
             self.hooks.gdb_arches.push(arch);
+        }
+    }
+
+    /// Register a core family's trace hook. A second hook with the same name
+    /// is ignored, as for [`add_pad_hook`](Catalog::add_pad_hook).
+    pub fn add_trace_hook(&mut self, hook: TraceHook) {
+        if !self.hooks.traces.iter().any(|h| h.name == hook.name) {
+            self.hooks.traces.push(hook);
         }
     }
 

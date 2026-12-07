@@ -72,7 +72,8 @@
 //! Counters collected *from* a machine rather than pushed into a static — the
 //! per-CPU translation statistics, the per-domain tick totals — have no such
 //! problem, and [`crate::host::trace`] gathers those straight off the
-//! [`Machine`](crate::machine::Machine).
+//! [`Machine`](crate::machine::Machine) — the per-CPU ones through each core
+//! family's [`cpu::TraceHook`].
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -1201,6 +1202,8 @@ impl core::fmt::Display for Event {
         write!(f, " = {:#010x} for {} iterations", self.value, self.count)
     }
 }
+
+pub mod cpu;
 
 #[cfg(test)]
 mod tests;
