@@ -19,6 +19,7 @@
 //! | --- | --- |
 //! | [`builtin`] | what the language ships with: `ram`, `rom`, `clock`, and the `gnd`/`vcc` rails |
 //! | [`catalog`] | what this build can emulate: classes, bindings, machines |
+//! | [`compose`] | [`Catalog`], the same answer assembled family by family |
 //! | [`span`] | byte-offset spans, and mapping them to `file:line:col` |
 //! | [`diag`] | one precise error, rendered with the line and a caret |
 //! | [`lexer`] | hand-written tokenizer, no generator and no regex |
@@ -78,6 +79,7 @@ pub mod ast;
 pub mod builtin;
 pub mod catalog;
 pub mod combinator;
+pub mod compose;
 pub mod diag;
 pub mod lexer;
 // `machine::machine` reads oddly, but the type it holds is `Machine` and the
@@ -98,6 +100,7 @@ pub mod validate;
 mod tests;
 
 pub use crate::machine::ast::SourceUnit;
+pub use crate::machine::compose::{BuiltinImage, Catalog, CatalogEntry, GeneratedFirmware};
 pub use crate::machine::diag::Diagnostic;
 pub use crate::machine::machine::Machine;
 pub use crate::machine::migrate::default_migrations;
