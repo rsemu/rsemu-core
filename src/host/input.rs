@@ -833,24 +833,24 @@ pub const fn button(keysym: Keysym) -> Option<u16> {
 /// A build with no controller device at all has no variants here, which is why
 /// every use of it carries the same `any(...)` gate.
 #[cfg(any(
-    feature = "dev-nes-io",
+    feature = "dev-nes",
     feature = "dev-gb",
     feature = "dev-sms",
-    feature = "dev-snes-scpu"
+    feature = "dev-snes"
 ))]
 #[cfg_attr(
     docsrs,
     doc(cfg(any(
-        feature = "dev-nes-io",
+        feature = "dev-nes",
         feature = "dev-gb",
         feature = "dev-sms",
-        feature = "dev-snes-scpu"
+        feature = "dev-snes"
     )))
 )]
 #[derive(Debug, Clone)]
 pub enum Pads {
     /// Two NES ports, in the shift register's own order — no translation.
-    #[cfg(feature = "dev-nes-io")]
+    #[cfg(feature = "dev-nes")]
     Nes(Arc<crate::dev::nes::input::Pad>),
     /// The Game Boy's one matrix.
     #[cfg(feature = "dev-gb")]
@@ -860,15 +860,15 @@ pub enum Pads {
     Sms(Arc<crate::dev::sms::io::SmsPads>),
     /// Two SNES ports: all twelve buttons, translated to the pad's own
     /// B-first order.
-    #[cfg(feature = "dev-snes-scpu")]
+    #[cfg(feature = "dev-snes")]
     Snes(Arc<crate::dev::snes::input::Pad>),
 }
 
 #[cfg(any(
-    feature = "dev-nes-io",
+    feature = "dev-nes",
     feature = "dev-gb",
     feature = "dev-sms",
-    feature = "dev-snes-scpu"
+    feature = "dev-snes"
 ))]
 impl Pads {
     /// Apply the host mask for controller `port`.
@@ -876,7 +876,7 @@ impl Pads {
         match self {
             // The low byte is the NES's own order; the SNES's four extra
             // buttons are not on its pad.
-            #[cfg(feature = "dev-nes-io")]
+            #[cfg(feature = "dev-nes")]
             Pads::Nes(pad) => pad.set(port, mask as u8),
             // One pad, so port 1 is nobody: a Game Boy has a single matrix and
             // pressing a second controller on it would be inventing hardware.
@@ -936,7 +936,7 @@ impl Pads {
                 }
             }
             // The SNES pad's own order (`dev::snes::input::buttons`), B first.
-            #[cfg(feature = "dev-snes-scpu")]
+            #[cfg(feature = "dev-snes")]
             Pads::Snes(pad) => {
                 use crate::dev::snes::input::buttons as snes;
                 let mut out = 0u16;
@@ -978,7 +978,7 @@ impl Pads {
     /// consoles' controllers on it.
     #[must_use]
     pub fn take(hosts: &crate::core::hosts::HostObjects) -> Option<Pads> {
-        #[cfg(feature = "dev-nes-io")]
+        #[cfg(feature = "dev-nes")]
         {
             use crate::dev::nes::input::pads;
             if let Some(pad) = pads::names(hosts)
@@ -1008,7 +1008,7 @@ impl Pads {
                 return Some(Pads::Sms(pads));
             }
         }
-        #[cfg(feature = "dev-snes-scpu")]
+        #[cfg(feature = "dev-snes")]
         {
             use crate::dev::snes::input::pads;
             if let Some(pad) = pads::names(hosts)
@@ -1028,18 +1028,18 @@ impl Pads {
 /// sink keeps is the held mask, and the guest reads whatever is set when it
 /// strobes.
 #[cfg(any(
-    feature = "dev-nes-io",
+    feature = "dev-nes",
     feature = "dev-gb",
     feature = "dev-sms",
-    feature = "dev-snes-scpu"
+    feature = "dev-snes"
 ))]
 #[cfg_attr(
     docsrs,
     doc(cfg(any(
-        feature = "dev-nes-io",
+        feature = "dev-nes",
         feature = "dev-gb",
         feature = "dev-sms",
-        feature = "dev-snes-scpu"
+        feature = "dev-snes"
     )))
 )]
 #[derive(Debug)]
@@ -1050,10 +1050,10 @@ pub struct PadSink {
 }
 
 #[cfg(any(
-    feature = "dev-nes-io",
+    feature = "dev-nes",
     feature = "dev-gb",
     feature = "dev-sms",
-    feature = "dev-snes-scpu"
+    feature = "dev-snes"
 ))]
 impl PadSink {
     /// Drive controller `port` of `pads`.
@@ -1083,10 +1083,10 @@ impl PadSink {
 }
 
 #[cfg(any(
-    feature = "dev-nes-io",
+    feature = "dev-nes",
     feature = "dev-gb",
     feature = "dev-sms",
-    feature = "dev-snes-scpu"
+    feature = "dev-snes"
 ))]
 impl InputSink for PadSink {
     fn deliver(&self, event: InputEvent) {
@@ -1289,11 +1289,8 @@ pub mod mouse {
     }
 }
 
-#[cfg(any(feature = "dev-amiga-keyboard", feature = "dev-amiga-mouse"))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(feature = "dev-amiga-keyboard", feature = "dev-amiga-mouse")))
-)]
+#[cfg(feature = "dev-amiga")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]
 pub mod amiga;
 
 #[cfg(feature = "dev-mac")]

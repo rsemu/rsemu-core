@@ -574,7 +574,7 @@ fn generated_garbage_never_panics_in_the_resolver_either() {
 /// time, so a described PPU has no bus yet when realize runs. Moving it to
 /// `Instance::bind` is what makes this message reachable at all — a PPU with no
 /// pattern tables would otherwise come up rendering the open bus.
-#[cfg(all(feature = "dev-nes-ppu", feature = "cpu-mos6502"))]
+#[cfg(all(feature = "dev-nes", feature = "cpu-mos6502"))]
 #[test]
 fn a_ppu_without_an_address_space_is_refused() {
     const TEXT: &str = r#"machine "headless" {
@@ -592,7 +592,7 @@ fn a_ppu_without_an_address_space_is_refused() {
 ///
 /// Its tick is counted in one, so catch-up has no target without it — and the
 /// failure without the check is silence, which is the worst kind.
-#[cfg(all(feature = "dev-nes-ppu", feature = "cpu-mos6502"))]
+#[cfg(all(feature = "dev-nes", feature = "cpu-mos6502"))]
 #[test]
 fn a_lazily_advanced_device_without_a_clock_is_refused() {
     const TEXT: &str = r#"machine "unclocked" {
@@ -710,7 +710,7 @@ fn a_threading_statement_survives_a_round_trip_through_the_printer() {
 }
 
 /// Build `text` with this build's registry, bindings and class table.
-#[cfg(all(feature = "dev-nes-ppu", feature = "cpu-mos6502"))]
+#[cfg(all(feature = "dev-nes", feature = "cpu-mos6502"))]
 fn build_text(name: &str, text: &str) -> Result<crate::machine::Machine, String> {
     let options = crate::machine::catalog::build_options().expect("this build's classes");
     let registry = crate::machine::catalog::registry().expect("this build's registry");

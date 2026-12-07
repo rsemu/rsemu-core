@@ -118,7 +118,7 @@ fn a_row_is_stride_bytes_and_stops_at_the_bottom() {
 /// Rendering is off, so every dot shows the backdrop (`$3F00`), which is what
 /// makes the expected picture a single known colour rather than a hash nobody
 /// can check by eye.
-#[cfg(feature = "dev-nes-ppu")]
+#[cfg(feature = "dev-nes")]
 #[test]
 fn a_ppu_frame_becomes_host_pixels() {
     use alloc::sync::Arc;
@@ -174,7 +174,7 @@ fn a_ppu_frame_becomes_host_pixels() {
 }
 
 /// The same conversion, in a format a host window wants rather than a canvas.
-#[cfg(feature = "dev-nes-ppu")]
+#[cfg(feature = "dev-nes")]
 #[test]
 fn a_host_can_ask_for_a_different_byte_order() {
     use alloc::sync::Arc;
@@ -213,7 +213,7 @@ fn a_host_can_ask_for_a_different_byte_order() {
 /// encoder — not the picture a game would draw.
 #[cfg(all(
     feature = "machine-nes",
-    feature = "dev-nes-ppu",
+    feature = "dev-nes",
     feature = "display-png",
     feature = "std"
 ))]
@@ -332,7 +332,7 @@ fn a_nes_boots_renders_and_captures_a_png() {
 /// stays green.
 #[cfg(all(
     feature = "machine-nes",
-    feature = "dev-nes-ppu",
+    feature = "dev-nes",
     feature = "display-png",
     feature = "std"
 ))]

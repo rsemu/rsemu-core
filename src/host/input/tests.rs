@@ -231,7 +231,7 @@ fn typing_at_a_port_puts_scan_codes_in_it() {
 /// arm of [`Pads::set`] passes a mask through untranslated on the strength
 /// of it. If they ever disagree, that arm becomes silently wrong — so this
 /// is the assertion that keeps the shortcut honest.
-#[cfg(feature = "dev-nes-io")]
+#[cfg(feature = "dev-nes")]
 #[test]
 fn the_host_button_order_is_the_nes_shift_registers() {
     use crate::dev::nes::input::buttons as nes;
@@ -262,7 +262,7 @@ fn the_host_button_order_is_the_nes_shift_registers() {
     );
 }
 
-#[cfg(feature = "dev-nes-io")]
+#[cfg(feature = "dev-nes")]
 #[test]
 fn a_pad_holds_what_is_pressed_and_releases_what_is_not() {
     use crate::dev::nes::input::{Pad, buttons};
@@ -288,7 +288,7 @@ fn a_pad_holds_what_is_pressed_and_releases_what_is_not() {
 /// A SNES pad gets all twelve, in its own B-first order: the host's A is
 /// the pad's A (bit 7), not its first bit out, and the four buttons only a
 /// SNES has come from the high byte.
-#[cfg(feature = "dev-snes-scpu")]
+#[cfg(feature = "dev-snes")]
 #[test]
 fn a_snes_pad_gets_twelve_buttons_in_its_own_order() {
     use crate::dev::snes::input::{Pad, buttons as snes};
@@ -392,10 +392,10 @@ fn every_sink_is_send_and_sync() {
     assert_send_sync::<KeyboardSink>();
     assert_send_sync::<Feed>();
     #[cfg(any(
-        feature = "dev-nes-io",
+        feature = "dev-nes",
         feature = "dev-gb",
         feature = "dev-sms",
-        feature = "dev-snes-scpu"
+        feature = "dev-snes"
     ))]
     assert_send_sync::<PadSink>();
 }

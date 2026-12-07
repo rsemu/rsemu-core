@@ -115,8 +115,8 @@ pub mod filter;
 pub mod resample;
 pub mod wav;
 
-#[cfg(feature = "dev-amiga-paula")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga-paula")))]
+#[cfg(feature = "dev-amiga")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]
 pub mod amiga;
 
 #[cfg(feature = "dev-gb")]
@@ -127,16 +127,16 @@ pub mod gb;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-mac")))]
 pub mod mac;
 
-#[cfg(feature = "dev-nes-apu")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes-apu")))]
+#[cfg(feature = "dev-nes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
 pub mod nes;
 
 #[cfg(feature = "dev-sms")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sms")))]
 pub mod sms;
 
-#[cfg(feature = "dev-snes-apu")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-snes-apu")))]
+#[cfg(feature = "dev-snes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-snes")))]
 pub mod snes;
 
 #[cfg(test)]
@@ -152,12 +152,12 @@ mod tests;
 /// because five of them need it — and gated on those five, because a build with
 /// no sound chip in it has no rate to reduce.
 #[cfg(any(
-    feature = "dev-nes-apu",
+    feature = "dev-nes",
     feature = "dev-gb",
     feature = "dev-sms",
-    feature = "dev-amiga-paula",
+    feature = "dev-amiga",
     feature = "dev-mac",
-    feature = "dev-snes-apu"
+    feature = "dev-snes"
 ))]
 pub(crate) const fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {

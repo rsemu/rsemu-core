@@ -385,7 +385,7 @@ fn a_stream_hands_its_queue_to_a_sink() {
 // a real APU
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "dev-nes-apu")]
+#[cfg(feature = "dev-nes")]
 mod nes {
     use super::*;
     use crate::core::props::Props;
@@ -496,7 +496,7 @@ mod nes {
 /// samples converted, filtered, resampled and queued; the other is ignored.
 /// Their state hashes must be equal — if the audio path could ever move
 /// architectural state, this is where it would show.
-#[cfg(all(feature = "machine-nes", feature = "dev-nes-apu"))]
+#[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
 #[test]
 fn listening_does_not_change_the_machine() {
     use crate::core::clock::GlobalTime;

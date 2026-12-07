@@ -80,8 +80,8 @@
 
 pub mod palette;
 
-#[cfg(feature = "dev-amiga-denise")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga-denise")))]
+#[cfg(feature = "dev-amiga")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]
 pub mod amiga;
 
 #[cfg(feature = "dev-bcm2835")]
@@ -100,8 +100,8 @@ pub mod lcd;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-mac")))]
 pub mod mac;
 
-#[cfg(feature = "dev-nes-ppu")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes-ppu")))]
+#[cfg(feature = "dev-nes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
 pub mod nes;
 
 #[cfg(any(
@@ -131,8 +131,8 @@ pub mod nes;
 )]
 pub mod panel;
 
-#[cfg(feature = "dev-pc-video")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-pc-video")))]
+#[cfg(feature = "dev-pc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-pc")))]
 pub mod pc;
 
 #[cfg(feature = "dev-rcar")]
@@ -143,8 +143,8 @@ pub mod rcar;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sms")))]
 pub mod sms;
 
-#[cfg(feature = "dev-snes-ppu")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-snes-ppu")))]
+#[cfg(feature = "dev-snes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-snes")))]
 pub mod snes;
 
 #[cfg(feature = "display-png")]
