@@ -153,6 +153,12 @@ rename the first.
 included — `insert df0 adf:amiga-forever.iso,disk=Workbench` reaches inside a
 disc image — because it calls the same reader.
 
+An SD socket has no size of its own: the card that goes in is as large as its
+image (standard capacity up to 1 GiB, high capacity past it), and its array is
+the image itself, so the guest's writes land in the file that was inserted.
+The card that comes out — including one the run supplied with `--drive` — is
+flushed first, and a swap whose flush fails is refused.
+
 ### The guest is told
 
 A swap the guest does not see corrupts the filesystem it has mounted: its
