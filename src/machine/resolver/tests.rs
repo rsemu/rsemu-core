@@ -325,6 +325,43 @@ fn a_machine_extends_an_included_base_and_is_the_one_resolved() {
 }
 
 #[test]
+fn a_board_sets_the_default_of_a_parameter_its_base_declares() {
+    let mut loader = MemoryLoader::new().with(
+        "board.machine",
+        "machine \"board\" {\n  param size = 1K\n  object ram \"ram\" { size = size }\n}\n",
+    );
+    let text = "include \"board.machine\"\nmachine \"addon\" extends \"board\" {\n  param size \
+                = 4K\n}\n";
+    let m = with_includes(text, &mut loader, &ResolveOptions::new());
+    assert_eq!(
+        m.objects[0].props.get("size"),
+        Some(&Value::Size(4096)),
+        "the base's object takes the board's default"
+    );
+    assert_eq!(m.params.get("size"), Some(&Value::Size(4096)));
+    // The base on its own keeps its own default.
+    let m = with_includes(
+        text,
+        &mut loader,
+        &ResolveOptions::new().with_machine("board"),
+    );
+    assert_eq!(m.objects[0].props.get("size"), Some(&Value::Size(1024)));
+    // And a caller's `-p` wins over both.
+    let m = with_includes(
+        text,
+        &mut loader,
+        &ResolveOptions::new().with_param("size", "8K"),
+    );
+    assert_eq!(m.objects[0].props.get("size"), Some(&Value::Size(8192)));
+}
+
+#[test]
+fn a_parameter_declared_twice_in_one_machine_is_still_a_diagnostic() {
+    let e = error("machine \"m\" {\n  param a = 1\n  param a = 2\n}\n");
+    assert!(e.contains("parameter `a` is declared twice"), "{e}");
+}
+
+#[test]
 fn extending_a_machine_nobody_declared_or_oneself_is_a_diagnostic() {
     let e = error("machine \"a\" extends \"nobody\" { }\n");
     assert!(e.contains("no machine named `nobody` to extend"), "{e}");

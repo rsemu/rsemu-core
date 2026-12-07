@@ -81,6 +81,11 @@
 //!   drift. A machine another one extends is a base, so a description that
 //!   `include`s the base's file and declares one leaf resolves the leaf
 //!   without being told; parameters stay one namespace across the chain.
+//!   A board may re-declare a `param` its base declared, which sets that
+//!   parameter's default for the board (`param sd-size = 32M` in a machine
+//!   that `extends "samd51j20a"`): the board cannot reach into its base's
+//!   objects, so the base's knobs are how it changes them. Declaring one
+//!   twice anywhere else is still an error, and `-p` still wins.
 //! * **`param` is machine-wide.** One namespace, whichever file declared it,
 //!   because `-p ram=8G` names one knob and a scoped parameter would make that
 //!   ambiguous. `param` and `template` are declarations, not statements, so
@@ -754,12 +759,12 @@ impl<'a> Resolver<'a> {
         // 2. Pick the machine block and build its statement list: file-scope
         //    statements first (that is what an `include`d fragment is), then
         //    the machine's own body (its bases' first, if it `extends` one).
-        let (machine, own, body) = self.select_machine(&stmts)?;
+        let (machine, own, body, depth) = self.select_machine(&stmts)?;
 
         // 3. Templates and parameters, from both scopes.
         self.collect_templates(&stmts)?;
         self.collect_templates(&own)?;
-        self.collect_params(&stmts, &own, machine.name.span)?;
+        self.collect_params(&stmts, &own, &depth, machine.name.span)?;
 
         // 4. Expand instances and loops into a flat list of declarations.
         let mut expanded = Vec::new();
@@ -848,10 +853,24 @@ impl<'a> Resolver<'a> {
     }
 
     /// Find the `machine` block to resolve, and the statements that make it up.
+    ///
+    /// The fourth list is parallel to the second (the machines' own bodies):
+    /// how far down the `extends` chain each statement was written, zero for
+    /// the root base, so `collect_params` can tell a board re-declaring its
+    /// base's parameter from a machine declaring one twice.
+    #[allow(clippy::type_complexity)]
     fn select_machine<'s>(
         &self,
         stmts: &'s [Stmt],
-    ) -> Result<(&'s crate::machine::ast::MachineDecl, Vec<Stmt>, Vec<Stmt>), Diagnostic> {
+    ) -> Result<
+        (
+            &'s crate::machine::ast::MachineDecl,
+            Vec<Stmt>,
+            Vec<Stmt>,
+            Vec<usize>,
+        ),
+        Diagnostic,
+    > {
         let machines: Vec<&crate::machine::ast::MachineDecl> = stmts
             .iter()
             .filter_map(|s| match s {
@@ -946,11 +965,13 @@ impl<'a> Resolver<'a> {
             }
         }
         let mut own = Vec::new();
-        for m in chain.iter().rev() {
+        let mut depth = Vec::new();
+        for (level, m) in chain.iter().rev().enumerate() {
             own.extend(m.body.iter().cloned());
+            depth.resize(own.len(), level);
         }
         body.extend(own.iter().cloned());
-        Ok((chosen, own, body))
+        Ok((chosen, own, body, depth))
     }
 
     /// Collect `template` declarations, rejecting duplicates.
@@ -972,27 +993,54 @@ impl<'a> Resolver<'a> {
 
     /// Collect `param` declarations and apply the caller's overrides.
     ///
+    /// `depth` is parallel to `machine`: how far down the `extends` chain
+    /// each statement sits. A machine that re-declares a parameter one of
+    /// its *bases* declared sets that parameter's default for itself — the
+    /// one way a board built on another changes a knob the base exposes,
+    /// since it cannot reach into the base's objects. Anything else declared
+    /// twice is still an error, and a caller's `-p` still wins over both.
+    ///
     /// `scope` is where the machine is named, which is where an override that
     /// matches nothing is reported when there is no better place.
     fn collect_params(
         &mut self,
         file: &[Stmt],
         machine: &[Stmt],
+        depth: &[usize],
         scope: Span,
     ) -> Result<(), Diagnostic> {
         let mut decls: Vec<&ParamDecl> = Vec::new();
+        // Where each name was first declared, at which chain depth (`None`
+        // at file scope), and its index in `decls`.
         let mut seen: BTreeMap<String, Span> = BTreeMap::new();
-        for stmt in file.iter().chain(machine.iter()) {
+        let mut owner: BTreeMap<String, (Option<usize>, usize)> = BTreeMap::new();
+        let levels = file
+            .iter()
+            .map(|_| None)
+            .chain(depth.iter().copied().map(Some));
+        for (stmt, level) in file.iter().chain(machine.iter()).zip(levels) {
             let Stmt::Param(p) = stmt else { continue };
             let name = literal_name(&p.name, "a parameter name")?;
             if let Some(prev) = seen.get(&name) {
-                return Err(Diagnostic::new(
-                    p.name.span,
-                    format!("parameter `{name}` is declared twice"),
-                )
-                .with_note(*prev, "first declared here"));
+                match owner.get(&name) {
+                    Some(&(Some(base), at)) if level.is_some_and(|l| l > base) => {
+                        // A board re-declaring its base's knob: the new
+                        // default replaces the old, in the base's order.
+                        decls[at] = p;
+                        owner.insert(name, (level, at));
+                        continue;
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            p.name.span,
+                            format!("parameter `{name}` is declared twice"),
+                        )
+                        .with_note(*prev, "first declared here"));
+                    }
+                }
             }
             seen.insert(name.clone(), p.name.span);
+            owner.insert(name.clone(), (level, decls.len()));
             self.param_order.push(name);
             decls.push(p);
         }
