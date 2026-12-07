@@ -29,6 +29,28 @@ fn a_machine_reset_request_keeps_the_deepest_kind_asked_for() {
 }
 
 #[test]
+fn a_scoped_reset_is_one_chip_and_an_empty_scope_is_the_machine() {
+    assert_eq!(MachineReset::scope_of("gpu.rcc"), "gpu.");
+    assert_eq!(MachineReset::scope_of("board.copro.rcc"), "board.copro.");
+    assert_eq!(MachineReset::scope_of("rcc"), "");
+
+    let request = MachineReset::default();
+    request.request_scope("gpu.");
+    request.request_scope("se.");
+    request.request_scope("gpu.");
+    assert_eq!(request.take(), None, "no whole-machine reset");
+    assert_eq!(
+        request.take_scopes(),
+        ["gpu.", "se."],
+        "asked-for order, once each"
+    );
+    assert!(request.take_scopes().is_empty(), "taken once");
+    request.request_scope("");
+    assert_eq!(request.take(), Some(ResetKind::Warm));
+    assert!(request.take_scopes().is_empty());
+}
+
+#[test]
 fn deferred_actions_run_in_push_order() {
     let log = Arc::new(AtomicU32::new(0));
     let mut q = Deferred::new();

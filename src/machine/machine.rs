@@ -585,12 +585,20 @@ impl Machine {
     /// handler pushes runs before the next device is touched, in the order it
     /// was pushed.
     pub fn reset(&mut self, kind: ResetKind) {
+        self.reset_where(kind, |_| true);
+    }
+
+    /// [`reset`](Machine::reset), over the devices whose path `pick` accepts.
+    fn reset_where(&mut self, kind: ResetKind, pick: impl Fn(&str) -> bool) {
         // Every lazily advanced device from where a round's close that left
         // none behind would have it (`Scheduler::sync_lazy_devices`): a reset
         // that keeps a counter running counts on from there. Ignored for the
         // reason the clock requests below are.
         let _ = self.sched.sync_every_lazy_device();
         for i in 0..self.devices.len() {
+            if !pick(&self.devices[i].path) {
+                continue;
+            }
             let device = Arc::clone(&self.devices[i].device);
             device.reset(kind);
             self.deferred.drain();
@@ -776,11 +784,26 @@ impl Machine {
 
     /// Carry out a whole-board reset a device asked for during the quantum
     /// that just ended; the boundary is where nothing is in flight.
+    ///
+    /// A reset of one chip on the board (`MachineReset::request_scope`) is
+    /// carried out here too, warm and in declaration order like the whole
+    /// board's, but only over the devices under its instance prefix. It is
+    /// not counted by [`requested_resets`](Machine::requested_resets), which
+    /// counts the whole board's.
     fn take_reset_request(&mut self) {
-        if let Some(kind) = self.reset_request.as_ref().and_then(|r| r.take()) {
+        let Some(request) = self.reset_request.clone() else {
+            return;
+        };
+        let scopes = request.take_scopes();
+        if let Some(kind) = request.take() {
+            // The whole board, which every scoped reset is part of.
             self.reset(kind);
             self.requested_resets += 1;
             self.last_requested_reset = Some(kind);
+            return;
+        }
+        for scope in scopes {
+            self.reset_where(ResetKind::Warm, |path| path.starts_with(scope.as_str()));
         }
     }
 
@@ -1162,6 +1185,15 @@ impl Machine {
             self.deferred.drain();
         }
         self.sweep();
+        // A reset a device asked for while it was being put back is not the
+        // saved machine's — a snapshot carries none; requests live in the
+        // build's host objects, not in the state. A reset pad another device
+        // restores low ahead of the controller that remembers it was already
+        // low is a falling edge that never happened.
+        if let Some(request) = &self.reset_request {
+            let _ = request.take();
+            let _ = request.take_scopes();
+        }
         // A load moves virtual time, so the input seam has to move with it or
         // the next round delivers against an instant the machine has left. This
         // is what makes `Machine::load` sound on its own rather than only

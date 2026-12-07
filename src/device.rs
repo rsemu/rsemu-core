@@ -1448,6 +1448,9 @@ impl Deferred {
 pub struct MachineReset {
     /// The deepest reset owed: 0 none, 1 warm, 2 wake.
     pending: crate::core::sync::AtomicU32,
+    /// Warm resets owed to one chip of the machine rather than all of it,
+    /// as instance-path prefixes, in the order they were asked for.
+    scopes: crate::core::sync::Mutex<Vec<String>>,
 }
 
 impl MachineReset {
@@ -1477,6 +1480,47 @@ impl MachineReset {
     pub fn request_wake(&self) {
         self.pending
             .fetch_max(2, crate::core::sync::Ordering::AcqRel);
+    }
+
+    /// Ask for a warm reset of one chip at the next quantum boundary: every
+    /// device whose instance path begins with `scope`, and nothing else.
+    ///
+    /// What a pin that resets a whole chip raises when the chip is one of
+    /// several on the board — an STM32's NRST pad, driven by the other
+    /// microcontroller — where [`request`](MachineReset::request) would reset
+    /// the chip doing the driving as well. `scope` is the instance prefix
+    /// with its dot (`"gpu."`, `"board.copro."`); a device gets its own from
+    /// [`RealizeCtx::path`] with [`scope_of`](MachineReset::scope_of). An
+    /// empty scope is the whole machine and is filed as
+    /// [`request`](MachineReset::request).
+    ///
+    /// A whole-machine request taken at the same boundary covers it; scoped
+    /// ones otherwise run in the order they were asked for.
+    pub fn request_scope(&self, scope: &str) {
+        if scope.is_empty() {
+            self.request();
+            return;
+        }
+        let mut scopes = self.scopes.lock();
+        if !scopes.iter().any(|s| s == scope) {
+            scopes.push(String::from(scope));
+        }
+    }
+
+    /// The scope a device at instance path `path` belongs to: everything up
+    /// to and including the last dot, or `""` at the top level.
+    ///
+    /// `gpu.rcc` is in `gpu.`, `board.copro.rcc` in `board.copro.`, and
+    /// `rcc` — a chip that is the whole machine — in the machine itself.
+    #[must_use]
+    pub fn scope_of(path: &str) -> &str {
+        path.rfind('.').map_or("", |dot| &path[..=dot])
+    }
+
+    /// The scoped resets owed, clearing them. The machine's side; see
+    /// [`request_scope`](MachineReset::request_scope).
+    pub fn take_scopes(&self) -> Vec<String> {
+        core::mem::take(&mut *self.scopes.lock())
     }
 
     /// The reset owed, clearing it. The machine's side.
