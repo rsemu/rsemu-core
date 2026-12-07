@@ -28,6 +28,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::core::debug::Arch;
 use crate::core::error::{Error, Result};
 use crate::core::hosts::HostObjects;
 use crate::core::registry::Registry;
@@ -104,11 +105,13 @@ impl GeneratedFirmware {
 /// frontend iterates instead of naming device types (design §2.3).
 ///
 /// The tables arrive with the adapters they index, one kind at a time; so far
-/// that is the console pads ([`pads`](Hooks::pads)).
+/// that is the console pads ([`pads`](Hooks::pads)) and the debugger's
+/// register maps ([`gdb_arches`](Hooks::gdb_arches)).
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Hooks {
     pads: Vec<PadHook>,
+    gdb_arches: Vec<&'static Arch>,
 }
 
 impl Hooks {
@@ -117,6 +120,13 @@ impl Hooks {
     #[must_use]
     pub fn pads(&self) -> &[PadHook] {
         &self.pads
+    }
+
+    /// Every register map the registered cores carry, in registration order:
+    /// the slice a gdb stub serves (see [`core::debug`](crate::core::debug)).
+    #[must_use]
+    pub fn gdb_arches(&self) -> &[&'static Arch] {
+        &self.gdb_arches
     }
 }
 
@@ -417,6 +427,23 @@ impl Catalog {
     pub fn add_pad_hook(&mut self, hook: PadHook) {
         if !self.hooks.pads.iter().any(|h| h.name == hook.name) {
             self.hooks.pads.push(hook);
+        }
+    }
+
+    /// Register a core's register map for the debugger. The same map twice
+    /// is kept once.
+    ///
+    /// Order matters where one class has two maps (`cpu.x86`'s 32-bit and
+    /// 64-bit views): the first is what
+    /// [`debug::for_class`](crate::core::debug::for_class) answers with.
+    pub fn add_gdb_arch(&mut self, arch: &'static Arch) {
+        if !self
+            .hooks
+            .gdb_arches
+            .iter()
+            .any(|a| core::ptr::eq(*a, arch))
+        {
+            self.hooks.gdb_arches.push(arch);
         }
     }
 
