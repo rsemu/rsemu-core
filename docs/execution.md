@@ -58,7 +58,8 @@ through a software TLB and then pays the interpreter's cycle, publish and
 scheduler question; the registers live in a slot array generated code reads
 and writes in place; and `jit::x86` lowers `UDIV`/`SDIV` (a zero divisor still
 leaves the block for the interpreter, which owns `CCR.DIV_0_TRP`). The
-FPv4-SP/FPv5-SP instructions and the DSP extension are lifted too, their
+FPv4-SP/FPv5-SP instructions and the DSP extension are lifted too (FPv5-DP's
+double-precision arithmetic is left to the interpreter), their
 arithmetic a pure helper call (`ir::HELPER_PURE`) into the interpreter's own
 function with `FPSCR`, `Q` and `GE` passed through, so results and cumulative
 flags are the interpreter's on every host; `ExecuteFPCheck` (`NOCP`, lazy
