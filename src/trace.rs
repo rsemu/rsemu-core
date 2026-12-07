@@ -805,16 +805,27 @@ impl Exceptions {
 /// the `LEAF` a `static` usually takes: a core's test holds it for the whole of
 /// a run, underneath every lock the machine takes, which no rank but "outside
 /// the ladder" describes.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) static TEST_SERIAL: crate::core::sync::Global<()> =
     crate::core::sync::Global::with_rank(crate::core::sync::LockRank::UNCHECKED, ());
 
 /// Held by a test that asserts what a core's [`Exceptions`] counted: `exc` is
 /// on, and nothing else in the process can switch it off, until it drops.
-#[cfg(test)]
+///
+/// A test fixture, not API: every CPU family's tests hold it, so it is
+/// `pub` under `test-support` (`docs/split/design.md` §4).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 #[allow(dead_code)] // the cores' tests are its callers; a build with no core has none
-pub(crate) struct CountingExceptions {
+pub struct CountingExceptions {
     _serial: crate::core::sync::GlobalGuard<'static, ()>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl core::fmt::Debug for CountingExceptions {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CountingExceptions").finish_non_exhaustive()
+    }
 }
 
 /// Switch `exc` on for the length of a test (see [`CountingExceptions`]).
@@ -822,16 +833,18 @@ pub(crate) struct CountingExceptions {
 /// A core's tests construct the processor *after* calling this or before —
 /// it makes no difference, because the counters are the core's and only the
 /// switch is shared.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 #[allow(dead_code)] // as `CountingExceptions`
-pub(crate) fn counting_exceptions() -> CountingExceptions {
+#[must_use]
+pub fn counting_exceptions() -> CountingExceptions {
     let serial = TEST_SERIAL.lock();
     reset();
     enable(Channel::EXC);
     CountingExceptions { _serial: serial }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for CountingExceptions {
     fn drop(&mut self) {
         reset();
