@@ -27,12 +27,15 @@
 //! whatever the guest's byte order is (§5.2) — an AArch64 guest reads this
 //! blob byte-swapped, as every device tree reader on every architecture always
 //! has. So a single encoder serves every board that will ever want one, and
-//! this file is it, behind `dev-fdt`.
+//! this file is it. It lives in `core` beside the publication seams
+//! ([`dt::riscv`](super::riscv), [`dt::arm`](super::arm)) so that a device
+//! describing itself never has to name a board family; `dev::fdt` (behind
+//! `dev-fdt`) is the same module under its old path.
 //!
 //! What is emphatically *not* shared is the thing that decides which nodes to
-//! write. [`dev::riscv::dt`](crate::dev::riscv::dt) wraps its peripherals in a
+//! write. `dev::riscv::dt` wraps its peripherals in a
 //! `/soc` node, numbers interrupts in one cell out of a PLIC's source table
-//! and emits `riscv,isa`; [`dev::arm::dt`](crate::dev::arm::dt) puts its
+//! and emits `riscv,isa`; `dev::arm::dt` puts its
 //! peripherals at the root, numbers interrupts in three cells out of a GIC —
 //! and *subtracts the base again*, so architectural id 33 is `<0 1 4>` — and
 //! emits a `psci` node. Those are two different documents that happen to be

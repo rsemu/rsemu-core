@@ -20,6 +20,7 @@
 //! | `sched` | event queue, execution budgets, threading modes (§4.2) |
 //! | `wire` | interrupt and GPIO lines (§4.3) |
 //! | `device` | the device trait, lifecycle, composition (§4.4) |
+//! | [`dt`] | device trees: the FDT format, and the seams a device describes itself to a board's tree generator through |
 //! | [`entropy`] | the per-device meter of how much randomness a source has produced |
 //! | `props` | dynamic property values and typed extraction (§4.4) |
 //! | [`rand`] | the seeded stream a device draws "random" bytes from, and how a board's one seed becomes a stream per instance |
@@ -40,6 +41,7 @@
 pub mod build;
 pub mod clock;
 pub mod device;
+pub mod dt;
 pub mod entropy;
 pub mod error;
 pub mod exec;
