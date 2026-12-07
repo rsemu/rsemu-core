@@ -108,7 +108,7 @@ pub use crate::machine::realize::{
     optional_media_slots, realize, realize_with,
 };
 pub use crate::machine::resolver::{ResolveOptions, Resolved, resolve};
-pub use crate::machine::sources::{IncludeLoader, SourceMap};
+pub use crate::machine::sources::{IncludeLoader, Includes, SourceMap};
 pub use crate::machine::span::{SourceFile, Span, Spanned};
 pub use crate::machine::timeline::{DEFAULT_CADENCE, Timeline};
 pub use crate::machine::validate::{ClassTable, ValidateOptions, validate};
@@ -133,11 +133,15 @@ pub fn parse_file(name: &str, text: &str) -> crate::core::Result<SourceUnit> {
 ///
 /// The whole pipeline short of validation, for a description that needs no
 /// search path — the common case for a test, a fixture or an embedded string.
-/// An `include` may still name a description this build ships, as in
-/// [`build`]. A description that includes other files, or that should be
-/// checked against a device registry, wants [`SourceMap`] plus [`resolve`] and
-/// [`validate()`] directly, so that diagnostics can name whichever file they
-/// point into.
+/// Every `include` is refused; a description that includes others wants
+/// [`resolve_file_with`] and a loader, such as the [`Includes`] a
+/// [`BuildOptions`] carries. One that should be checked against a device
+/// registry wants [`SourceMap`] plus [`resolve`] and [`validate()`] directly,
+/// so that diagnostics can name whichever file they point into.
+///
+/// # Errors
+///
+/// [`Error::Config`] for a syntax error, an unresolved name or an `include`.
 ///
 /// [`Error::Config`]: crate::core::Error::Config
 pub fn resolve_file(
@@ -145,9 +149,26 @@ pub fn resolve_file(
     text: &str,
     options: &ResolveOptions,
 ) -> crate::core::Result<Resolved> {
+    resolve_file_with(name, text, &mut sources::NoIncludes, options)
+}
+
+/// [`resolve_file`], with `loader` answering the description's `include`s.
+///
+/// `&options.includes` of the [`BuildOptions`] the machine will be built with
+/// is the loader that resolves a description exactly as [`build`] will.
+///
+/// # Errors
+///
+/// As [`resolve_file`], plus whatever the loader refuses.
+pub fn resolve_file_with(
+    name: &str,
+    text: &str,
+    loader: &mut dyn IncludeLoader,
+    options: &ResolveOptions,
+) -> crate::core::Result<Resolved> {
     let mut map = SourceMap::new();
     let root = map.add(name, text).map_err(|d| map.to_error(&d))?;
-    resolve(&mut map, root, &mut catalog::ShippedIncludes, options).map_err(|d| map.to_error(&d))
+    resolve(&mut map, root, loader, options).map_err(|d| map.to_error(&d))
 }
 
 /// Everything the pipeline needs beyond the source text and the registry.
@@ -167,6 +188,15 @@ pub struct BuildOptions {
     pub classes: ClassTable,
     /// The classes that take part in the memory map and the wire graph.
     pub bindings: Bindings,
+    /// The descriptions an `include` may name. Empty refuses every
+    /// `include`; `catalog::build_options()` fills it with the descriptions
+    /// and chip templates the build ships.
+    pub includes: Includes,
+    /// The snapshot upgrade steps a machine built with these options runs on
+    /// [`Machine::load`]. Empty means a snapshot loads only if every chunk is
+    /// already at its class's current version; `catalog::build_options()`
+    /// fills it with every step the build's classes register.
+    pub migrations: alloc::sync::Arc<crate::core::state::Migrations>,
 }
 
 impl BuildOptions {
@@ -186,6 +216,24 @@ impl BuildOptions {
     #[must_use]
     pub fn with_classes(mut self, classes: ClassTable) -> BuildOptions {
         self.classes = classes;
+        self
+    }
+
+    /// Let an `include` reach the descriptions in `includes`.
+    #[must_use]
+    pub fn with_includes(mut self, includes: Includes) -> BuildOptions {
+        self.includes = includes;
+        self
+    }
+
+    /// Give machines built with these options `migrations` for
+    /// [`Machine::load`].
+    #[must_use]
+    pub fn with_migrations(
+        mut self,
+        migrations: impl Into<alloc::sync::Arc<crate::core::state::Migrations>>,
+    ) -> BuildOptions {
+        self.migrations = migrations.into();
         self
     }
 
@@ -225,10 +273,13 @@ impl BuildOptions {
 /// `file:line:col` and a caret (§5). Realize-time failures name the instance
 /// instead — see [`mod@realize`] for why that is a seam rather than a choice.
 ///
-/// An `include` names one of the descriptions this build ships, by file name
-/// (`include "raspi0.machine"`), through [`catalog::ShippedIncludes`]: that is
-/// how a board that `extends` another is assembled. Anything else needs
-/// [`build_with_includes`] and a loader of the caller's.
+/// An `include` names one of the descriptions in
+/// [`BuildOptions::includes`], by file name (`include "raspi0.machine"`):
+/// that is how a board that `extends` another is assembled, and
+/// `catalog::build_options()` carries every description the build ships.
+/// Anything else needs [`build_with_includes`] and a loader of the caller's.
+///
+/// The machine keeps [`BuildOptions::migrations`] for [`Machine::load`].
 ///
 /// ```
 /// use rsemu::core::Registry;
@@ -259,7 +310,7 @@ pub fn build(
     registry: &crate::core::Registry,
     options: &BuildOptions,
 ) -> crate::core::Result<Machine> {
-    build_with_includes(name, text, &mut catalog::ShippedIncludes, registry, options)
+    build_with_includes(name, text, &mut &options.includes, registry, options)
 }
 
 /// [`build`], for a description that `include`s other files.
@@ -273,6 +324,8 @@ pub fn build(
 /// # Errors
 ///
 /// As [`build`], plus whatever the loader refuses.
+///
+/// `options.includes` is not consulted: `loader` is the whole search path.
 pub fn build_with_includes(
     name: &str,
     text: &str,
@@ -302,25 +355,29 @@ pub fn build_with_includes(
             return Err(map.to_error(&Diagnostic::new(object.class_span, message)));
         }
     }
-    realize::realize_located(&resolved, registry, &options.bindings, &options.realize).map_err(
-        |(e, object)| match (e, object.and_then(|i| resolved.objects.get(i))) {
-            // A property a device's own constructor refused. The validator
-            // catches a wrong *kind* with a caret; a wrong *value* — a size
-            // the host cannot allocate, a geometry the part does not come in
-            // — is only known to the device, which has no spans. This
-            // function has both, so the refusal gets the location §5
-            // promises every config error: under the property when the
-            // device named one that was written, and otherwise under the
-            // object.
-            (crate::core::Error::Property(message), Some(object)) => {
-                let span = named_property(&message)
-                    .and_then(|name| object.prop_spans.get(name))
-                    .unwrap_or(object.name_span);
-                map.to_error(&Diagnostic::new(span, message))
-            }
-            (e, _) => e,
-        },
-    )
+    let mut machine =
+        realize::realize_located(&resolved, registry, &options.bindings, &options.realize)
+            .map_err(
+                |(e, object)| match (e, object.and_then(|i| resolved.objects.get(i))) {
+                    // A property a device's own constructor refused. The validator
+                    // catches a wrong *kind* with a caret; a wrong *value* — a size
+                    // the host cannot allocate, a geometry the part does not come in
+                    // — is only known to the device, which has no spans. This
+                    // function has both, so the refusal gets the location §5
+                    // promises every config error: under the property when the
+                    // device named one that was written, and otherwise under the
+                    // object.
+                    (crate::core::Error::Property(message), Some(object)) => {
+                        let span = named_property(&message)
+                            .and_then(|name| object.prop_spans.get(name))
+                            .unwrap_or(object.name_span);
+                        map.to_error(&Diagnostic::new(span, message))
+                    }
+                    (e, _) => e,
+                },
+            )?;
+    machine.set_migrations(options.migrations.clone());
+    Ok(machine)
 }
 
 /// The property a device's refusal is about, if it said: the name inside

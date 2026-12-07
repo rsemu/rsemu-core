@@ -411,6 +411,11 @@ pub struct Machine {
     /// an [`Error::Spin`], so a resumed run reports the next one rather than the
     /// same one for ever.
     spin_reported: usize,
+    /// The upgrade steps [`Machine::load`] runs: the
+    /// [`BuildOptions::migrations`](crate::machine::BuildOptions::migrations)
+    /// the machine was built with. Shared, because a front end building many
+    /// machines builds the table once; not machine state, never snapshotted.
+    migrations: Arc<Migrations>,
 }
 
 /// The parts a realizer hands to [`Machine::assemble`].
@@ -463,6 +468,7 @@ impl Machine {
             debug_halted: false,
             spin: None,
             spin_reported: 0,
+            migrations: Arc::new(Migrations::new()),
         }
     }
 
@@ -1114,12 +1120,13 @@ impl Machine {
 
     /// Restore what [`Machine::save`] wrote, upgrading older chunks.
     ///
-    /// The migrations are
-    /// [`default_migrations`](crate::machine::default_migrations) — every step
-    /// the classes in this build register — so a save state an earlier build
-    /// wrote loads here with nothing for the caller to arrange. That is the
-    /// point: the load path with users on it is `rsemu_load` in `crate::wasm`,
-    /// behind a button in `web/src/session.js`, and it calls this.
+    /// The migrations are the ones the machine was built with
+    /// ([`BuildOptions::migrations`](crate::machine::BuildOptions::migrations),
+    /// see [`Machine::migrations`]). A catalog build carries every step the
+    /// classes in this build register, so a save state an earlier build wrote
+    /// loads here with nothing for the caller to arrange. That is the point:
+    /// the load path with users on it is `rsemu_load` in `crate::wasm`, behind
+    /// a button in `web/src/session.js`, and it calls this.
     ///
     /// A chunk already at this build's version costs nothing;
     /// [`Migrations::upgrade`] returns the borrowed bytes untouched when the
@@ -1128,19 +1135,31 @@ impl Machine {
     ///
     /// # Errors
     ///
-    /// As [`Machine::load_with`], plus [`Error::State`] if the migration table
-    /// itself is malformed — two classes claiming one step, which is a bug in
-    /// `machine::migrate` and not in the snapshot.
+    /// As [`Machine::load_with`].
     pub fn load(&mut self, bytes: &[u8]) -> Result<()> {
-        self.load_with(bytes, &crate::machine::default_migrations()?)
+        let migrations = Arc::clone(&self.migrations);
+        self.load_with(bytes, &migrations)
+    }
+
+    /// The upgrade steps [`Machine::load`] runs.
+    ///
+    /// What [`BuildOptions::migrations`](crate::machine::BuildOptions::migrations)
+    /// held when the machine was built; empty for a machine
+    /// [`realize`](crate::machine::realize())d directly.
+    pub fn migrations(&self) -> &Migrations {
+        &self.migrations
+    }
+
+    /// Replace the upgrade steps [`Machine::load`] runs.
+    pub fn set_migrations(&mut self, migrations: Arc<Migrations>) {
+        self.migrations = migrations;
     }
 
     /// Restore a snapshot, migrating device chunks through `migrations`.
     ///
-    /// The table is used **as given**: a caller that wants this build's own
-    /// steps as well must start from
-    /// [`default_migrations`](crate::machine::default_migrations) and add to
-    /// it, or an old chunk of a class that *does* have a step will be refused.
+    /// The table is used **as given**: a caller that wants the build's own
+    /// steps as well must start from [`Machine::migrations`] and add to it,
+    /// or an old chunk of a class that *does* have a step will be refused.
     /// [`Machine::load`] is that call, and is what almost everything wants.
     ///
     /// The machine's shape is checked first, so a snapshot taken from a

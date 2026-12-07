@@ -21,7 +21,7 @@
 //! tests and embedders that already hold their files; a CLI implements the
 //! trait over its search path in a dozen lines.
 
-use alloc::borrow::ToOwned;
+use alloc::borrow::{Cow, ToOwned};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -330,6 +330,123 @@ impl IncludeLoader for MemoryLoader {
                 ))
             }
         }
+    }
+}
+
+/// The descriptions an `include` may name, by file stem: what a build carries
+/// in [`BuildOptions::includes`](crate::machine::BuildOptions::includes).
+///
+/// `include "raspi0.machine"` finds the entry whose stem is `raspi0`: a bare
+/// file name, the stem plus `.machine`, with an optional `machines/` in front
+/// for a description written beside the tree. It is how a board that
+/// `extends` another one compiled into the same binary is assembled — wasm
+/// and the C ABI included, which have no filesystem — and how a chip
+/// `template` is reached by a board that carries the chip. Nothing else is
+/// reachable through it: a path that names no entry is an error saying which
+/// ones there are.
+///
+/// Unlike a [`MemoryLoader`], a table is read through a shared reference, so
+/// it can sit inside options that are built once and reused. Entries are
+/// usually borrowed `'static` text (`include_str!`), which makes a clone
+/// cheap. When two entries share a stem the earlier one wins.
+#[derive(Debug, Clone, Default)]
+pub struct Includes {
+    files: Vec<(Cow<'static, str>, Cow<'static, str>)>,
+}
+
+impl Includes {
+    /// An empty table: every `include` is refused.
+    pub fn new() -> Includes {
+        Includes { files: Vec::new() }
+    }
+
+    /// Add the description `text` under the stem `name` (no `.machine`).
+    #[must_use]
+    pub fn with(
+        mut self,
+        name: impl Into<Cow<'static, str>>,
+        text: impl Into<Cow<'static, str>>,
+    ) -> Includes {
+        self.insert(name, text);
+        self
+    }
+
+    /// Add the description `text` under the stem `name` (no `.machine`).
+    pub fn insert(
+        &mut self,
+        name: impl Into<Cow<'static, str>>,
+        text: impl Into<Cow<'static, str>>,
+    ) {
+        self.files.push((name.into(), text.into()));
+    }
+
+    /// The text filed under `stem`, if any.
+    #[must_use]
+    pub fn get(&self, stem: &str) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|(name, _)| name == stem)
+            .map(|(_, text)| &**text)
+    }
+
+    /// Every stem, in the order they were added.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|(name, _)| &**name)
+    }
+
+    /// How many entries the table holds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Whether the table holds nothing at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    fn lookup(&self, path: &str) -> Result<Included, String> {
+        let file = path.strip_prefix("machines/").unwrap_or(path);
+        let found = file
+            .strip_suffix(".machine")
+            .and_then(|stem| self.files.iter().find(|(name, _)| name == stem));
+        if let Some((name, text)) = found {
+            return Ok(Included {
+                name: format!("{name}.machine"),
+                text: String::from(&**text),
+            });
+        }
+        if self.files.is_empty() {
+            return Err(format!(
+                "cannot include `{path}`: these build options carry no descriptions to include"
+            ));
+        }
+        let mut names = String::new();
+        for (i, name) in self.names().enumerate() {
+            if i != 0 {
+                names.push_str(", ");
+            }
+            names.push('`');
+            names.push_str(name);
+            names.push_str(".machine`");
+        }
+        Err(format!(
+            "cannot include `{path}`: it is not a description this build ships, and those are \
+             {names}"
+        ))
+    }
+}
+
+impl IncludeLoader for Includes {
+    fn load(&mut self, path: &str, _from: &str) -> Result<Included, String> {
+        self.lookup(path)
+    }
+}
+
+impl IncludeLoader for &Includes {
+    fn load(&mut self, path: &str, _from: &str) -> Result<Included, String> {
+        self.lookup(path)
     }
 }
 
