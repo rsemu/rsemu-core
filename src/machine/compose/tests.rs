@@ -190,6 +190,21 @@ fn builtins_and_generated_firmware_are_found_by_board_name_or_file() {
     assert!(c.generated_firmware("other").is_none());
 }
 
+#[test]
+fn boards_take_the_order_asked_for_and_the_rest_keep_theirs() {
+    let mut c = Catalog::new();
+    c.add_machine(&BOARD).expect("board");
+    c.add_machine(&PLAIN).expect("plain");
+    let names = |c: &Catalog| c.machines().iter().map(|m| m.name).collect::<Vec<_>>();
+    c.order_machines(&["plain", "absent"]);
+    assert_eq!(names(&c), ["plain", "board"]);
+    // Nothing named: the order they already had.
+    c.order_machines(&[]);
+    assert_eq!(names(&c), ["plain", "board"]);
+    c.order_machines(&["board", "plain"]);
+    assert_eq!(names(&c), ["board", "plain"]);
+}
+
 fn no_capture(_: &mut BuildOptions) -> Result<()> {
     Ok(())
 }

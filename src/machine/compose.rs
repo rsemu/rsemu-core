@@ -365,7 +365,27 @@ impl Catalog {
         }
     }
 
-    /// Every board, in the order they were added.
+    /// Put the boards in a chosen order: those `order` names first, in its
+    /// order, then every other one in the order it was added.
+    ///
+    /// Registration order is composition order — family by family — which is
+    /// an accident of how the families happen to be listed. A composition
+    /// that wants a listing, a picker or an index that stays put when a family
+    /// is added or moves says so here. A name `order` lists that the catalog
+    /// does not have is skipped.
+    pub fn order_machines(&mut self, order: &[&str]) {
+        let place = |m: &&'static CatalogEntry| {
+            order
+                .iter()
+                .position(|name| *name == m.name)
+                .unwrap_or(order.len())
+        };
+        // Stable, so the boards `order` does not name keep their order.
+        self.machines.sort_by_key(place);
+    }
+
+    /// Every board, in the order they were added (or as
+    /// [`order_machines`](Catalog::order_machines) last arranged them).
     #[must_use]
     pub fn machines(&self) -> &[&'static CatalogEntry] {
         &self.machines
