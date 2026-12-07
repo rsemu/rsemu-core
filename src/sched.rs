@@ -152,7 +152,8 @@ use crate::core::clock::{
     Rational, TickLines,
 };
 use crate::core::sync::{
-    AtomicBool, AtomicU32, AtomicU64, Handle, Mutex, Ordering as AtomicOrdering, Pool,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Handle, Mutex,
+    Ordering as AtomicOrdering, Pool,
 };
 
 // ---------------------------------------------------------------------------
@@ -1223,6 +1224,170 @@ struct CursorInner {
     holding: AtomicBool,
     /// How it lets them go.
     release: Mutex<Option<Release>>,
+    /// The other runnables on this one's crystal that are executing beside
+    /// it, for the length of one dispatched round ([`TickCursor::peers`]).
+    peers: Mutex<Option<Peers>>,
+    /// Where this runnable has got to, in its own ticks, as it last said
+    /// for its peers ([`TickCursor::progress`]). Nothing else reads it.
+    progress: AtomicU64,
+    /// [`PHASE_OUT`], [`PHASE_AWAKE`] or [`PHASE_ASLEEP`]: what a peer
+    /// waiting on this runnable needs to know ([`Peers::sleep`]).
+    phase: AtomicU8,
+    /// The runnable is a processor that paces its sleep against its peers
+    /// ([`TickCursor::pace_against_peers`]).
+    paces: AtomicBool,
+}
+
+/// How many runnables a dispatched round has inside their `run` calls at
+/// once ([`Scheduler::most_in_flight`]).
+#[derive(Debug, Default)]
+struct InFlight {
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl InFlight {
+    /// `run`, counted in and out.
+    fn run(&self, runnable: &mut dyn Runnable, budget: Budget) -> Consumed {
+        let now = self.now.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+        self.most.fetch_max(now, AtomicOrdering::AcqRel);
+        let used = runnable.run(budget);
+        self.now.fetch_sub(1, AtomicOrdering::AcqRel);
+        used
+    }
+}
+
+/// How many spin hints a sleeper waiting on its peers lets pass between two
+/// looks at them ([`Peers::sleep`]): a few hundred nanoseconds.
+const SLEEP_LOOK_EVERY: u32 = 16;
+
+/// Not executing in a dispatched round: nobody waits for it.
+const PHASE_OUT: u8 = 0;
+/// Executing, and able to change a peer's inputs at any moment.
+const PHASE_AWAKE: u8 = 1;
+/// Executing, but asleep and waiting on its peers ([`Peers::sleep`]).
+const PHASE_ASLEEP: u8 = 2;
+
+/// The other runnables on one runnable's crystal executing beside it in a
+/// dispatched round — what a processor asleep in a parallel round paces
+/// itself against.
+///
+/// # What it is for
+///
+/// [`TickCursor::couple`] gives the deterministic round processors that hand
+/// work to each other without a round of latency. The dispatched rounds run
+/// the processors at once and cannot take turns, and a processor that goes to
+/// sleep there used to step over the whole of the rest of its budget in no
+/// host time at all: when the other one woke it a moment later, it had
+/// already slept to the round's end and woke a round late, and whatever the
+/// waker then spun on — a reply, a lock handed back — was a round of spinning.
+/// Measured on `esp32` with Blockstream Jade's firmware, that costs a board
+/// whose cores do this all the time six times its host time.
+///
+/// So a processor asleep in a dispatched round sleeps **no further than the
+/// slowest peer that is awake**, as that peer says it has got
+/// ([`TickCursor::progress`]), and waits for it in host time — one host
+/// thread per processor is what the mode spends anyway. An input that wakes
+/// it then lands where the waker stands, give or take how often the waker
+/// says where that is. A peer asleep or finished holds nobody back, so two
+/// sleepers never wait on each other, and a waiting sleeper never holds back
+/// a peer — the round's end is still the barrier.
+///
+/// Only where it is safe to wait: every peer has a host thread of its own
+/// this round. With fewer workers than runnables a peer may not start until
+/// the sleeper has finished, and the scheduler hands out no peers at all.
+/// Nothing of it exists in the deterministic round, which is why it changes
+/// no state hash.
+#[derive(Debug, Clone)]
+pub struct Peers {
+    others: Arc<[TickCursor]>,
+}
+
+impl Peers {
+    /// The lowest position, in the asker's ticks, that a peer still awake
+    /// has said it has reached — or `None` when no peer is awake, and a
+    /// sleeper may sleep as far as it likes.
+    #[must_use]
+    pub fn awake_bound(&self) -> Option<u64> {
+        self.others
+            .iter()
+            .filter(|c| c.inner.phase.load(AtomicOrdering::Acquire) == PHASE_AWAKE)
+            .map(|c| c.inner.progress.load(AtomicOrdering::Acquire))
+            .min()
+    }
+
+    /// The lowest position a peer that has already returned from its `run`
+    /// call stands at, or `None` while none has.
+    ///
+    /// A peer that returns short of the round's planned end has stopped at
+    /// an event it gave a device ([`TickCursor::settle`]), and the round
+    /// will close there: a sleeper that slept past it would sleep through
+    /// the event — a FIFO's interrupt, a timer just armed — that the close
+    /// delivers, and wake a round late. One that returns at the planned end
+    /// stands at or past anything a sleeper is sleeping to, and bounds
+    /// nothing.
+    #[must_use]
+    pub fn gone_bound(&self) -> Option<u64> {
+        self.others
+            .iter()
+            .filter(|c| c.inner.phase.load(AtomicOrdering::Acquire) == PHASE_OUT)
+            .map(|c| c.inner.progress.load(AtomicOrdering::Acquire))
+            .min()
+    }
+
+    /// Sleep from `from` towards `until`, both in the sleeper's own ticks,
+    /// keeping no further ahead than the slowest awake peer
+    /// ([`Peers::awake_bound`]), until `woken` says an input has woken the
+    /// sleeper, the world is stopping, or `until` is reached.
+    ///
+    /// Returns where the sleeper got to, from `from` to `until`, and whether
+    /// its `run` call should **end** there: a peer returned short of the
+    /// round's end at or before it ([`Peers::gone_bound`]), so the round
+    /// closes there, and a sleeper that went on would be ahead of the close
+    /// that wakes it. The core ends the call as it ends one at a stop.
+    ///
+    /// Waits in host time, with the sleeper marked asleep so that nobody
+    /// waits for it in turn.
+    pub fn sleep(
+        &self,
+        me: &TickCursor,
+        from: u64,
+        until: u64,
+        mut woken: impl FnMut() -> bool,
+    ) -> (u64, bool) {
+        me.inner.phase.store(PHASE_ASLEEP, AtomicOrdering::Release);
+        let mut at = from;
+        let mut ends = false;
+        loop {
+            let mut bound = self.awake_bound().map_or(until, |b| b.min(until));
+            if let Some(gone) = self.gone_bound()
+                && gone < until
+            {
+                bound = bound.min(gone);
+                ends = true;
+            }
+            if bound > at {
+                at = bound;
+                me.progress(at);
+            }
+            if ends {
+                // Nobody awake can move the close back out: stop here.
+                if self.awake_bound().is_none_or(|b| b >= at) {
+                    break;
+                }
+            }
+            if at >= until || woken() || me.exit_requested() {
+                break;
+            }
+            // Not every cycle: each look at a peer's progress takes the line
+            // it writes away from it, and the writer pays for that.
+            for _ in 0..SLEEP_LOOK_EVERY {
+                core::hint::spin_loop();
+            }
+        }
+        me.inner.phase.store(PHASE_AWAKE, AtomicOrdering::Release);
+        (at, ends)
+    }
 }
 
 impl TickCursor {
@@ -1283,8 +1448,59 @@ impl TickCursor {
                 asleep: AtomicBool::new(false),
                 holding: AtomicBool::new(false),
                 release: Mutex::new(None),
+                peers: Mutex::new(None),
+                progress: AtomicU64::new(0),
+                phase: AtomicU8::new(PHASE_OUT),
+                paces: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Say that this runnable is a processor that paces its sleep against
+    /// the others on its crystal that say the same ([`Peers`],
+    /// [`TickCursor::peers`]). Asked at realize, like
+    /// [`TickCursor::stop_at_new_events`]; it changes nothing in the
+    /// deterministic round.
+    ///
+    /// It also says what a dispatched round's host threads are for: on a
+    /// board with two or more such runnables on one crystal, they are the
+    /// ones dispatched, and every other runnable takes its turn on the
+    /// thread that drives the round.
+    pub fn pace_against_peers(&self) {
+        self.inner.paces.store(true, AtomicOrdering::Relaxed);
+    }
+
+    /// The runnables executing beside this one on its crystal, for a core
+    /// that paces its sleep against them ([`Peers`]): `Some` only inside a
+    /// `run` call of a dispatched round that gave every one of them a host
+    /// thread. Taken once per call.
+    #[must_use]
+    pub fn peers(&self) -> Option<Peers> {
+        self.inner.peers.lock().clone()
+    }
+
+    /// Say where this runnable has got to, in its own ticks, for a peer
+    /// asleep beside it ([`Peers::sleep`]). One relaxed store, and no other
+    /// effect: nothing is caught up, and nothing reads it outside a
+    /// dispatched round. A core with peers says it every few instructions.
+    #[inline]
+    pub fn progress(&self, at: u64) {
+        self.inner.progress.store(at, AtomicOrdering::Release);
+    }
+
+    /// This runnable's `run` call has returned, standing at `at`: nobody
+    /// waits for it now, and a sleeper does not sleep past it
+    /// ([`Peers::gone_bound`]).
+    fn leave(&self, at: u64) {
+        self.inner.progress.store(at, AtomicOrdering::Release);
+        self.inner.phase.store(PHASE_OUT, AtomicOrdering::Release);
+    }
+
+    /// Enter a dispatched round standing at `at`, with `peers` beside it.
+    fn enter(&self, at: u64, peers: Option<Peers>) {
+        self.inner.progress.store(at, AtomicOrdering::Release);
+        self.inner.phase.store(PHASE_AWAKE, AtomicOrdering::Release);
+        *self.inner.peers.lock() = peers;
     }
 
     /// The counter this cursor shares with the rest of its crystal.
@@ -1678,8 +1894,8 @@ impl TickCursor {
     ///
     /// `None`, always, outside a scheduled `run` call, for a runnable that
     /// did not call [`TickCursor::stop_at_new_events`], and under
-    /// [`ThreadingMode::Parallel`], whose round delivers a device's events
-    /// at its end.
+    /// [`ThreadingMode::Accel`], whose round delivers a device's events at
+    /// its end.
     #[inline]
     pub fn settle(&self, now: u64) -> Option<u64> {
         if self.inner.touched.load(AtomicOrdering::Relaxed) == 0 {
@@ -1696,7 +1912,7 @@ impl TickCursor {
     /// `None` exactly where `settle` answers `None` always: outside a
     /// scheduled `run` call, for a runnable that did not call
     /// [`TickCursor::stop_at_new_events`], and under
-    /// [`ThreadingMode::Parallel`]. It belongs to the one call it was taken
+    /// [`ThreadingMode::Accel`]. It belongs to the one call it was taken
     /// in; kept past it, it answers for a round that is over.
     #[must_use]
     pub fn stops(&self) -> Option<Stops> {
@@ -2350,11 +2566,11 @@ impl Stops {
     #[cold]
     pub fn settle_touched(&self, now: u64) -> Option<u64> {
         // Cleared before the devices are read: an access that lands after
-        // this is looked at by the next call. A load and a store, as in
-        // `LazySlot::touch` and for its reason — only the deterministic
-        // round builds a view, and it runs one runnable at a time.
-        let mut touched = self.touched.load(AtomicOrdering::Relaxed);
-        self.touched.store(0, AtomicOrdering::Relaxed);
+        // this is looked at by the next call. One swap, because under the
+        // dispatched modes another runnable's access may set a bit in this
+        // mark at any moment ([`TouchBoard`]), and a load and a store would
+        // drop it.
+        let mut touched = self.touched.swap(0, AtomicOrdering::Relaxed);
         let view = &*self.view;
         let before = view.stop.load(AtomicOrdering::Relaxed);
         let mut stop = before;
@@ -2573,6 +2789,60 @@ impl LineSrc {
                     cap: u64::MAX,
                 })
             }
+        }
+    }
+}
+
+/// The touch marks of a round that runs several runnables at once: one per
+/// runnable, where the deterministic round has one for the machine.
+///
+/// The machine's mark is a load and a store, set by whichever device was
+/// reached and cleared by the one runnable that is executing when it asks
+/// ([`Stops::settle_touched`]). With several executing at once that is two
+/// races: a device reached by one runnable is marked over another's mark, and
+/// the runnable that asks first clears what the other has not looked at — the
+/// runnable whose write *gave* the device its event can find the mark empty,
+/// and run on past the event to the round's planned end. So here a device
+/// sets its bit in **every** runnable's mark, with an atomic `or`, and each
+/// runnable takes its own with a swap: whoever caused an event, every
+/// runnable it falls inside the budget of hears of it, and each decides for
+/// itself from its own stop view.
+///
+/// A fixed number of marks, so that a device reaches them without a lock: a
+/// runnable past the last shares the last, which can cost it a look it did
+/// not need or let another take one it did — a stop missed, which is an
+/// event delivered at the round's close, as it was before any of this.
+#[derive(Debug)]
+struct TouchBoard {
+    marks: [Arc<AtomicU64>; TOUCH_MARKS],
+    /// How many of `marks` belong to a runnable.
+    used: AtomicUsize,
+}
+
+/// How many runnables have a touch mark of their own ([`TouchBoard`]).
+const TOUCH_MARKS: usize = 16;
+
+impl TouchBoard {
+    fn new() -> TouchBoard {
+        TouchBoard {
+            marks: core::array::from_fn(|_| Arc::new(AtomicU64::new(0))),
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    /// The mark for the runnable registered `index`th.
+    fn enlist(&self, index: usize) -> Arc<AtomicU64> {
+        let at = index.min(TOUCH_MARKS - 1);
+        self.used.fetch_max(at + 1, AtomicOrdering::Relaxed);
+        Arc::clone(&self.marks[at])
+    }
+
+    /// Set `bit` in every runnable's mark.
+    #[inline]
+    fn touch(&self, bit: u64) {
+        let used = self.used.load(AtomicOrdering::Relaxed);
+        for mark in self.marks.iter().take(used) {
+            mark.fetch_or(bit, AtomicOrdering::Relaxed);
         }
     }
 }
@@ -3348,6 +3618,10 @@ struct LazySlot {
     /// The machine's touch mark: this slot sets its own bit when a guest
     /// access reaches the device. See [`TickCursor::settle`].
     touched: Arc<AtomicU64>,
+    /// Under the dispatched modes, every runnable's own mark instead
+    /// ([`TouchBoard`]); `None` under [`ThreadingMode::Deterministic`], whose
+    /// one runnable at a time needs only the machine's.
+    board: Option<Arc<TouchBoard>>,
     /// Whether this scheduler's rounds build stop views at all
     /// ([`LazyHandle::ends_runs`]): the mode it was made in, which never
     /// changes.
@@ -3439,13 +3713,18 @@ impl LazySlot {
     ///
     /// A load and a store rather than one atomic `or`: under
     /// [`ThreadingMode::Deterministic`] exactly one runnable executes at a
-    /// time, so there is nobody to race, and the dispatched round — where two
-    /// could — builds no stop view and so never acts on the mark.
+    /// time, so there is nobody to race. The dispatched round, where several
+    /// do, marks every runnable's own mark instead ([`TouchBoard`]).
     #[inline]
     fn touch(&self) {
-        let mark = self.touched.load(AtomicOrdering::Relaxed);
-        self.touched
-            .store(mark | touch_bit(self.id), AtomicOrdering::Relaxed);
+        match &self.board {
+            None => {
+                let mark = self.touched.load(AtomicOrdering::Relaxed);
+                self.touched
+                    .store(mark | touch_bit(self.id), AtomicOrdering::Relaxed);
+            }
+            Some(board) => board.touch(touch_bit(self.id)),
+        }
         self.dirty.store(true, AtomicOrdering::Relaxed);
     }
 
@@ -4529,10 +4808,16 @@ impl LazyHandle {
 
     /// Whether an event this device takes on in the middle of a round can
     /// end the `run` call of the runnable whose access caused it
-    /// ([`TickCursor::settle`]): true under [`ThreadingMode::Deterministic`],
-    /// whose rounds build the view that answers, and false in the dispatched
-    /// modes, where the event is delivered at the round's end however early
-    /// it fell.
+    /// ([`TickCursor::settle`]): true under [`ThreadingMode::Deterministic`]
+    /// and [`ThreadingMode::Parallel`], whose rounds build the view that
+    /// answers, and false under [`ThreadingMode::Accel`], where the event is
+    /// delivered at the round's end however early it fell.
+    ///
+    /// Under `Parallel` the runnable that caused the event stops there and
+    /// the others, already in flight, run on to the round's planned end, so
+    /// a change the device makes at the event reaches them at the round's
+    /// close — what a change any one processor makes has always reached the
+    /// others at in that mode.
     ///
     /// For a device that keeps derived state it must drop **before the next
     /// instruction** — a mapping that has just stopped being true — and so
@@ -5201,6 +5486,16 @@ pub struct Scheduler {
     /// runnable's cursor (which reads it in [`TickCursor::settle`]). Derived
     /// state: meaningful only inside a `run` call, and in no snapshot.
     touched: Arc<AtomicU64>,
+    /// The touch marks of the dispatched modes, one per runnable
+    /// ([`TouchBoard`]); `None` under [`ThreadingMode::Deterministic`].
+    board: Option<Arc<TouchBoard>>,
+    /// Per runnable, the stop view its last dispatched round handed back,
+    /// to be filled again ([`Scheduler::spare_stop`]'s counterpart for a
+    /// round that holds several at once).
+    spare_stops: Vec<Option<Arc<StopView>>>,
+    /// How many runnables are inside their `run` call right now, and the
+    /// most that ever were at once ([`Scheduler::most_in_flight`]).
+    in_flight: Arc<InFlight>,
     /// The turn-taking state of the round under way, shared with every
     /// runnable's cursor ([`TickCursor::couple`]). Derived state, as the
     /// touch mark is.
@@ -5274,6 +5569,7 @@ impl Scheduler {
         // workers nobody uses is a pool of threads nobody uses.
         let pool = matches!(config.mode, ThreadingMode::Parallel | ThreadingMode::Accel)
             .then(|| Arc::new(Pool::new(config.workers)));
+        let config_deterministic = config.mode.is_deterministic();
         Scheduler {
             forest,
             queue,
@@ -5304,6 +5600,9 @@ impl Scheduler {
             clocks: Arc::new(ClockControl::new()),
             readers: Arc::new(Readers::default()),
             touched: Arc::new(AtomicU64::new(0)),
+            board: (!config_deterministic).then(|| Arc::new(TouchBoard::new())),
+            spare_stops: Vec::new(),
+            in_flight: Arc::new(InFlight::default()),
             turns: Arc::new(Turns::default()),
             mid_round_stops: 0,
         }
@@ -5318,6 +5617,15 @@ impl Scheduler {
     pub fn set_pool(&mut self, pool: Arc<Pool>) {
         self.pool = Some(pool);
         self.republish_contention();
+    }
+
+    /// The most runnables that have been inside their `run` calls at one
+    /// instant, over this scheduler's life: two or more is two host threads
+    /// executing guest code at once, which only a dispatched round with a
+    /// worker can make. A diagnostic, in no snapshot.
+    #[must_use]
+    pub fn most_in_flight(&self) -> usize {
+        self.in_flight.most.load(AtomicOrdering::Acquire)
     }
 
     /// The task pool, if this scheduler has one.
@@ -5639,12 +5947,14 @@ impl Scheduler {
             .iter()
             .find(|slot| self.ticks_alike(slot.domain, domain))
             .map_or_else(|| Arc::new(AtomicU64::new(0)), |slot| slot.cursor.counter());
-        let cursor = TickCursor::with_exit_on(
-            self.safe.flag(),
-            counter,
-            Arc::clone(&self.touched),
-            Arc::clone(&self.turns),
-        );
+        // Under the dispatched modes each runnable looks for its own
+        // accesses in a mark of its own ([`TouchBoard`]).
+        let touched = match &self.board {
+            Some(board) => board.enlist(self.runnables.len()),
+            None => Arc::clone(&self.touched),
+        };
+        let cursor =
+            TickCursor::with_exit_on(self.safe.flag(), counter, touched, Arc::clone(&self.turns));
         self.readers.cursors.lock().push(cursor.clone());
         self.runnables.push(RunnableSlot {
             domain,
@@ -5684,7 +5994,8 @@ impl Scheduler {
             read_at_readers: AtomicBool::new(false),
             readers: Arc::clone(&self.readers),
             touched: Arc::clone(&self.touched),
-            ends_runs: self.config.mode == ThreadingMode::Deterministic,
+            board: self.board.clone(),
+            ends_runs: self.config.mode != ThreadingMode::Accel,
             quiet,
             event: AtomicU64::new(u64::MAX),
             dirty: AtomicBool::new(true),
@@ -6899,16 +7210,38 @@ impl Scheduler {
     /// [`ThreadingMode::Parallel`]'s own documentation says where the crossover
     /// lies rather than claiming there is not one.
     ///
-    /// # An event that appears mid-round waits for the round's end
+    /// # An event that appears mid-round ends the round there
     ///
-    /// The deterministic round lets a runnable end the round at an event a
-    /// device took on while it executed ([`TickCursor::settle`]). This one
-    /// does not: every runnable is already in flight towards the target the
-    /// round was planned with, and there is no instant to pull the others in
-    /// to that they have not, some of them, already passed. So no stop view
-    /// is built here, `settle` answers `None`, and such an event is delivered
-    /// at the round's close, up to one quantum late — what both modes did
-    /// before the deterministic one learned better.
+    /// As in the deterministic round, a runnable that gives a device an
+    /// event while it executes — a write that starts a timer or a DMA
+    /// transfer — is told to stop at it ([`TickCursor::settle`]), and the
+    /// round closes at the instant it stopped on. The others are already in
+    /// flight towards the target the round was planned with and cannot be
+    /// pulled in: they run on to it and stand ahead of the round's close,
+    /// in positions of their own ([`Scheduler::advance_runnable`]), until
+    /// the crystal catches up. Each runnable's stop view and touch mark are
+    /// its own ([`TouchBoard`]), so it is the runnable whose access made the
+    /// event that is sure to hear of it.
+    ///
+    /// This is not a refinement. Without it a processor that started a DMA
+    /// transfer and polled for its end polled to the end of a round planned
+    /// before the transfer existed — a whole quantum per transfer — and
+    /// `m5stickv`'s MaixPy, formatting its SPIFFS with thousands of them,
+    /// took most of a minute of guest time to get through a format the
+    /// deterministic round finishes in a tenth of a second.
+    ///
+    /// Not under [`Source::Host`], where a round's end is the wall's to say.
+    ///
+    /// # Which runnables get a thread
+    ///
+    /// Every one, on a board none of whose processors asks to be paced
+    /// against its peers ([`TickCursor::pace_against_peers`]) — and on one
+    /// whose processors do, those processors, two or more on one crystal;
+    /// everything else (a UART's pump, a DMA engine) takes its turn on the
+    /// thread that drives the round, which is cheaper than a dispatch. A
+    /// processor asleep then sleeps no further ahead than the slowest peer
+    /// awake, and waits for it ([`Peers`]), when every one of them has a
+    /// thread.
     ///
     /// # The round-robin cursor
     ///
@@ -7005,12 +7338,39 @@ impl Scheduler {
         // counter at the reader's own position involves nobody else, which is
         // why this — unlike the live views above — needs no rule about who
         // shares a crystal.
+        //
+        // And its stop view, for the same reason: what it converts is a
+        // device's event into *this* runnable's ticks, from this runnable's
+        // own position. See "An event that appears mid-round" above.
+        let mut anchors: Vec<Option<u64>> = alloc::vec![None; count];
+        let mut stopping: Vec<bool> = alloc::vec![false; count];
+        // What `stop_view` asks of a slot is whether it is caught up along
+        // this runnable's cursor, and nothing here records a turn: the slot
+        // itself is asked (`LazySlot::places_writes_for`).
+        self.turn.known = false;
+        if self.spare_stops.len() != count {
+            self.spare_stops.resize_with(count, || None);
+        }
         for index in 0..count {
-            if let Ok(at) = self.forest.ticks(self.runnables[index].domain) {
+            let anchor = self.forest.ticks(self.runnables[index].domain).ok();
+            if let Some(at) = anchor {
                 self.runnables[index].cursor.set_anchor(at);
             }
+            anchors[index] = anchor;
             let view = self.read_view(index, target);
             self.runnables[index].cursor.set_view(view);
+            let cursor = self.runnables[index].cursor.clone();
+            if source == Source::Emulated
+                && cursor.wants_stops()
+                && allowed[index] > 0
+                && self.runnables[index].inner.is_some()
+            {
+                self.spare_stop = self.spare_stops[index].take();
+                let view = self.stop_view(index, target, allowed[index]);
+                self.spare_stops[index] = self.spare_stop.take();
+                stopping[index] = view.is_some();
+                cursor.open_stops(view);
+            }
         }
 
         let mut used_by: Vec<Option<Consumed>> = alloc::vec![None; count];
@@ -7028,11 +7388,74 @@ impl Scheduler {
             .filter(|(_, (ticks, slot))| **ticks > 0 && slot.inner.is_some())
             .map(|(index, _)| index)
             .collect();
-        let here = work.pop();
 
         // Cloned out of `self` so the submission loop can borrow the runnables
         // mutably while it holds the pool.
         let pool = self.pool.clone();
+        let threads = pool.as_ref().map_or(0, |p| p.workers());
+        // The processors of a multiprocessor: runnables that pace themselves
+        // against their peers ([`TickCursor::pace_against_peers`]) and share
+        // a crystal, at one rate, with another that does and has work this
+        // round. On a board that
+        // has them, they are what the host threads are for, and everything
+        // else — a UART's pump, a DMA engine's few ticks — runs on this thread
+        // before this thread's own processor: a dispatch costs more than such
+        // a runnable's whole turn, and a board with three UARTs paid three of
+        // them a round. A board with none (two processors on two crystals)
+        // dispatches every runnable, as it always did.
+        let paces = |i: usize| {
+            self.runnables[i]
+                .cursor
+                .inner
+                .paces
+                .load(AtomicOrdering::Relaxed)
+        };
+        let crowd: Vec<usize> = work
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let domain = self.runnables[i].domain;
+                paces(i)
+                    && work.iter().any(|&j| {
+                        j != i && paces(j) && self.ticks_alike(domain, self.runnables[j].domain)
+                    })
+            })
+            .collect();
+        let mut first: Vec<usize> = Vec::new();
+        if crowd.len() > 1 && threads > 0 {
+            first = work
+                .iter()
+                .copied()
+                .filter(|i| !crowd.contains(i))
+                .collect();
+            work = crowd;
+        }
+        let here = work.pop();
+        // Who paces a sleep against whom ([`Peers`]): the processors of one
+        // crystal, all executing — and only when every one of them has a host
+        // thread, since a sleeper waiting on a peer that is queued behind it
+        // would wait for ever.
+        let running: Vec<usize> = work.iter().copied().chain(here).collect();
+        let paced = source == Source::Emulated && running.len() > 1 && work.len() <= threads;
+        for &index in first.iter().chain(&running) {
+            let peers = if paced && paces(index) {
+                let domain = self.runnables[index].domain;
+                let others: Vec<TickCursor> = running
+                    .iter()
+                    .filter(|&&j| {
+                        j != index && paces(j) && self.ticks_alike(domain, self.runnables[j].domain)
+                    })
+                    .map(|&j| self.runnables[j].cursor.clone())
+                    .collect();
+                (!others.is_empty()).then(|| Peers {
+                    others: Arc::from(others),
+                })
+            } else {
+                None
+            };
+            let at = anchors[index].unwrap_or(0);
+            self.runnables[index].cursor.enter(at, peers);
+        }
         let mut handles: Vec<Dispatched> = Vec::with_capacity(work.len());
         for index in work {
             let budget = Budget {
@@ -7043,14 +7466,22 @@ impl Scheduler {
                 .inner
                 .take()
                 .expect("checked just above");
+            let cursor = self.runnables[index].cursor.clone();
+            let in_flight = Arc::clone(&self.in_flight);
+            let anchor = anchors[index].unwrap_or(0);
             match pool.as_ref() {
                 // The job owns the runnable for the length of the round, which
                 // is what makes `&mut self` on `Runnable::run` reachable from a
                 // worker thread at all: the box moves there and comes back.
+                //
+                // It leaves the round itself, on its own thread, the moment
+                // its call returns: a peer asleep and waiting on it must not
+                // wait for the barrier, which waits for that peer.
                 Some(pool) => handles.push((
                     index,
                     pool.submit(move || {
-                        let used = runnable.run(budget);
+                        let used = in_flight.run(&mut *runnable, budget);
+                        cursor.leave(anchor.saturating_add(used.ticks));
                         (runnable, used)
                     }),
                 )),
@@ -7058,15 +7489,17 @@ impl Scheduler {
                 // parallel machine on a backend with no threads is still a
                 // machine that runs (§11.3).
                 None => {
-                    let used = runnable.run(budget);
+                    let used = in_flight.run(&mut *runnable, budget);
+                    cursor.leave(anchor.saturating_add(used.ticks));
                     self.runnables[index].inner = Some(runnable);
                     used_by[index] = Some(used);
                 }
             }
         }
 
-        // This thread's share, running alongside everything submitted above.
-        if let Some(index) = here {
+        // This thread's share, running alongside everything submitted above:
+        // the runnables that are not a multiprocessor's, then its own.
+        for index in first.iter().copied().chain(here) {
             let budget = Budget {
                 until: target,
                 ticks: allowed[index],
@@ -7075,7 +7508,9 @@ impl Scheduler {
                 .inner
                 .take()
                 .expect("checked just above");
-            let used = runnable.run(budget);
+            let used = self.in_flight.run(&mut *runnable, budget);
+            let at = anchors[index].unwrap_or(0).saturating_add(used.ticks);
+            self.runnables[index].cursor.leave(at);
             self.runnables[index].inner = Some(runnable);
             used_by[index] = Some(used);
         }
@@ -7086,9 +7521,23 @@ impl Scheduler {
             self.runnables[index].inner = Some(runnable);
             used_by[index] = Some(used);
         }
+        for &index in first.iter().chain(&running) {
+            self.runnables[index].cursor.enter(0, None);
+            self.runnables[index].cursor.leave(0);
+        }
+        let mut stops: Vec<Option<u64>> = alloc::vec![None; count];
+        for index in 0..count {
+            if !stopping[index] {
+                continue;
+            }
+            let (stop, view) = self.runnables[index].cursor.close_stops();
+            stops[index] = stop;
+            self.spare_stops[index] = view;
+        }
         self.disarm_parallel_cursors();
 
         let mut consumed = Vec::with_capacity(count);
+        let mut target = target;
         for index in 0..count {
             let used = used_by[index].unwrap_or_default();
             match source {
@@ -7099,6 +7548,27 @@ impl Scheduler {
                 Source::Host => self.check_consumption(index, allowed[index], used)?,
             }
             consumed.push((RunnableId(index as u32), used.ticks));
+            // A runnable told to stop at a device's new event, which did: the
+            // round ends where it stands, exactly as the deterministic round
+            // ends at the first such stop. The others ran on to the planned
+            // target, and stand ahead of it — the position a runnable has of
+            // its own ([`Scheduler::advance_runnable`]) — so they sit out the
+            // rounds that bring the crystal's counter up to them.
+            if let (Some(stop), Some(anchor)) = (stops[index], anchors[index])
+                && used.ticks < allowed[index]
+                && anchor.saturating_add(used.ticks) >= stop
+            {
+                let domain = self.runnables[index].domain;
+                let osc = self.forest.root_of(domain)?;
+                let here = self
+                    .forest
+                    .global_time_of_units(osc, self.forest.position(domain)?)?;
+                if here < target {
+                    target = here;
+                    why = Ended::LAZY;
+                    self.mid_round_stops += 1;
+                }
+            }
         }
         if self.exit_was_requested() {
             why = Ended::EXIT;

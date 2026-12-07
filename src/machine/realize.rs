@@ -1463,26 +1463,17 @@ impl<'a> Realizer<'a> {
                     })
                     .map_err(|e| config(built.path.clone(), e.to_string()))?;
                 built.device.attach_cursor(cursor.clone());
-                // Coupling is the deterministic round's (`TickCursor::couple`):
-                // a board that asks for it and is run any other way would
-                // run without what it asked for, and silently. Measured on
-                // `rp2350a`, the one board that asks, `parallel` was also
-                // four times slower with one core computing and twelve with
-                // two, its flash read through the device path because a
-                // mapping cannot be dropped under a core already in flight.
-                if cursor.is_coupled() && !sched.config().mode.is_deterministic() {
-                    return Err(config(
-                        built.path.clone(),
-                        format!(
-                            "this processor is coupled to the others on its board \
-                             (`interleave`), which only `deterministic` threading honours; \
-                             under `{}` they would run uncoupled, a signal from one to \
-                             the other up to a round late. Run it in `deterministic` \
-                             threading, or set `interleave = 0` on every core",
-                            sched.config().mode
-                        ),
-                    ));
-                }
+                // Coupling (`TickCursor::couple`, `interleave`) is the
+                // deterministic round's, and the dispatched rounds run without
+                // it: two processors in flight at once see each other's
+                // signals when the host lets them, which is what `parallel`
+                // promises. A coupled board is not refused there: it runs
+                // each processor on a thread of its own, a processor asleep
+                // keeps no further ahead than the one awake and waits for it
+                // (`core::sched::Peers`) — which is what coupling bought the
+                // deterministic round — and a device's event that a
+                // processor's access starts still ends the round where it
+                // falls (`Scheduler::run_quantum_dispatched`).
                 runnable = Some(id);
             }
             let mut lazy = None;
