@@ -89,6 +89,32 @@ pub struct EntropyReading {
     pub internal: u64,
 }
 
+impl EntropyReading {
+    /// `self` with [`draws`](Self::draws) set: how another crate builds
+    /// one of these, the struct being `#[non_exhaustive]`.
+    #[must_use]
+    pub const fn with_draws(mut self, draws: u64) -> Self {
+        self.draws = draws;
+        self
+    }
+
+    /// `self` with [`delivered`](Self::delivered) set: how another crate builds
+    /// one of these, the struct being `#[non_exhaustive]`.
+    #[must_use]
+    pub const fn with_delivered(mut self, delivered: u64) -> Self {
+        self.delivered = delivered;
+        self
+    }
+
+    /// `self` with [`internal`](Self::internal) set: how another crate builds
+    /// one of these, the struct being `#[non_exhaustive]`.
+    #[must_use]
+    pub const fn with_internal(mut self, internal: u64) -> Self {
+        self.internal = internal;
+        self
+    }
+}
+
 impl EntropyMeter {
     /// A meter that has counted nothing.
     #[must_use]
