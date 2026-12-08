@@ -699,6 +699,40 @@ pub struct AccessConstraints {
 }
 
 impl AccessConstraints {
+    /// `self` with [`min`](Self::min) set: how another crate builds
+    /// one of these, the struct being `#[non_exhaustive]`.
+    #[must_use]
+    pub const fn with_min(mut self, min: Width) -> Self {
+        self.min = min;
+        self
+    }
+
+    /// `self` with [`max`](Self::max) set: how another crate builds
+    /// one of these, the struct being `#[non_exhaustive]`.
+    #[must_use]
+    pub const fn with_max(mut self, max: Width) -> Self {
+        self.max = max;
+        self
+    }
+
+    /// `self` with [`allow_bulk`](Self::allow_bulk) set: how another crate builds
+    /// one of these, the struct being `#[non_exhaustive]`.
+    #[must_use]
+    pub const fn with_allow_bulk(mut self, allow_bulk: bool) -> Self {
+        self.allow_bulk = allow_bulk;
+        self
+    }
+
+    /// `self` with [`drives_data_bus`](Self::drives_data_bus) set: how another crate builds
+    /// one of these, the struct being `#[non_exhaustive]`.
+    #[must_use]
+    pub const fn with_drives_data_bus(mut self, drives_data_bus: bool) -> Self {
+        self.drives_data_bus = drives_data_bus;
+        self
+    }
+}
+
+impl AccessConstraints {
     /// Anything goes: any width, any alignment, little-endian, bursts allowed.
     pub const ANY: AccessConstraints = AccessConstraints {
         min: Width::U8,
