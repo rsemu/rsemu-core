@@ -2082,6 +2082,27 @@ impl TickCursor {
         true
     }
 
+    /// Tell this runnable, which is executing, to end its turn at its next
+    /// look at its stops ([`LazyHandle::yield_executing`]). The same request
+    /// [`TickCursor::hold_input`] makes of a signaller, without the
+    /// coupling: whether it can be made is `can_yield`, which the
+    /// deterministic round sets for every turn that has a stop view.
+    fn yield_turn(&self) -> bool {
+        let inner = &*self.inner;
+        let turns = &*inner.turns;
+        // Loads and stores, as in `hold_waiting` and for its reason: only
+        // the deterministic round sets `can_yield`, one runnable at a time.
+        if !turns.can_yield.load(AtomicOrdering::Relaxed) {
+            return false;
+        }
+        turns.yield_now.store(true, AtomicOrdering::Relaxed);
+        let mark = inner.touched.load(AtomicOrdering::Relaxed);
+        inner
+            .touched
+            .store(mark | YIELD_TOUCH, AtomicOrdering::Relaxed);
+        true
+    }
+
     /// Whether this runnable asked for [`TickCursor::settle`] to answer.
     fn wants_stops(&self) -> bool {
         self.inner.stops.load(AtomicOrdering::Relaxed)
@@ -2862,6 +2883,11 @@ struct Readers {
     /// ([`LazyHandle::input_tick`]). Never set by a dispatched round, where
     /// several execute at once and an input does not say whose it is.
     executing: AtomicUsize,
+    /// Some device asked for the runnables on its crystal to take their
+    /// turn after everyone else's ([`LazyHandle::trail`]). Set at realize
+    /// and never cleared, so a machine rebuilt to take a snapshot orders
+    /// its turns exactly as the saved one did; one load a round when false.
+    trailing: AtomicBool,
 }
 
 /// [`Readers::executing`] between `run` calls.
@@ -2872,6 +2898,7 @@ impl Default for Readers {
         Readers {
             cursors: Mutex::new(Vec::new()),
             executing: AtomicUsize::new(NOBODY_EXECUTING),
+            trailing: AtomicBool::new(false),
         }
     }
 }
@@ -3445,6 +3472,11 @@ pub struct SchedulerConfig {
     /// of it counted from the origin, so a deadline that is a whole number of
     /// quanta lands exactly on a boundary and leaves nothing deferred. See
     /// [`Scheduler::run_quantum_until`].
+    ///
+    /// A machine file may state one (`quantum = 20us`), for a board whose
+    /// chips wait on each other in real time; `RealizeOptions` in
+    /// `crate::machine::realize` documents which of the run, the board and
+    /// this field wins.
     pub quantum: GlobalTime,
     /// An explicit ceiling on the ticks handed out in one budget, in the
     /// runnable's own ticks. `None` — the default — leaves a budget bounded
@@ -3642,6 +3674,10 @@ struct LazySlot {
     /// runnable's read view. Set at realize and never cleared, so a machine
     /// rebuilt from a snapshot asks for exactly the same views.
     read_at_readers: AtomicBool,
+    /// Whether the runnables on this device's crystal take their turn after
+    /// everyone else's ([`LazyHandle::trail`]). Set at realize and never
+    /// cleared, as `read_at_readers` is and for its reason.
+    trails: AtomicBool,
     /// Every runnable's cursor, for [`LazyHandle::reader_tick`].
     readers: Arc<Readers>,
     /// The machine's touch mark: this slot sets its own bit when a guest
@@ -4999,6 +5035,89 @@ impl LazyHandle {
             .store(true, AtomicOrdering::Relaxed);
     }
 
+    /// Ask for the runnables on this device's crystal to take their turn
+    /// **after** every other runnable in each deterministic round.
+    ///
+    /// # What it is for
+    ///
+    /// A device that is the near end of a link from another chip — the pads
+    /// of a co-processor that a main processor bit-bangs (`i2c.bridge`) — is
+    /// driven from a crystal that is not its own. The deterministic round
+    /// runs each runnable from where it stands to the round's target, one
+    /// after another, and the round-robin decides who goes first. When the
+    /// co-processor goes first it executes the whole round before the main
+    /// processor's first edge reaches it, and its answer to that edge — a
+    /// clock stretch it ends once its firmware has looked — comes no sooner
+    /// than the next round, up to a quantum after the edge. A bit-banging
+    /// driver that gives up on a stretch after a few hundred microseconds
+    /// gives up.
+    ///
+    /// Run last, the co-processor never stands ahead of a processor on
+    /// another crystal while that one executes, so whatever reaches it can
+    /// still be answered within the round: the device ends the sender's turn
+    /// where the answer is needed ([`LazyHandle::yield_executing`]) and the
+    /// co-processor executes up to that instant before anyone goes on.
+    ///
+    /// # What it costs
+    ///
+    /// Nothing on a machine where no device asks — one load a round. Where
+    /// one does, the order of the others is the round-robin's as before; the
+    /// trailing runnables follow them in the same rotation, and a runnable
+    /// asleep still goes after both ([`Runnable::parked`]).
+    /// [`ThreadingMode::Parallel`] and [`ThreadingMode::Accel`] ignore it:
+    /// their runnables are in flight together.
+    ///
+    /// Asked at realize, from
+    /// [`Device::attach_lazy`](crate::core::device::Device::attach_lazy), so
+    /// a machine rebuilt to take a snapshot orders its turns exactly as the
+    /// saved one did; the order is in no snapshot.
+    pub fn trail(&self) {
+        self.slot.trails.store(true, AtomicOrdering::Relaxed);
+        self.slot
+            .readers
+            .trailing
+            .store(true, AtomicOrdering::Relaxed);
+    }
+
+    /// End the turn of the runnable executing **now** at the instruction
+    /// making this access, so that every runnable still to take its turn in
+    /// this round — this device's own crystal's among them — executes up to
+    /// that instant before anyone goes further. Returns whether a turn was
+    /// asked to end.
+    ///
+    /// # What it is for
+    ///
+    /// Bringing this device's side of a link up to the time of the other
+    /// side, when the other side has done something that only this side's
+    /// firmware can answer and is about to wait for the answer: an I²C
+    /// target that stretches SCL until its software has looked
+    /// (`i2c.bridge`). Without it the sender's turn runs on to the round's
+    /// end — up to a quantum — polling a line that nothing in the round can
+    /// release, because what would release it has not had its turn. With
+    /// [`LazyHandle::trail`] the device's own runnables are always among
+    /// those still to come.
+    ///
+    /// The round then ends at the instant the sender stopped on, as it ends
+    /// at an event a device takes on mid-round ([`TickCursor::settle`]),
+    /// and the next round starts from there. Deterministic: where the turn
+    /// ends is the sender's own instruction boundary.
+    ///
+    /// # When it does nothing
+    ///
+    /// `false` outside a deterministic round's `run` call (between rounds,
+    /// from a round's close, under [`ThreadingMode::Parallel`] or
+    /// [`ThreadingMode::Accel`]), and for a runnable that took no stop view
+    /// ([`TickCursor::stop_at_new_events`]), which runs its budget out as it
+    /// always did. A device calls it for an input from another crystal;
+    /// called from its own crystal's runnable it only ends that turn early.
+    /// Takes no lock but the readers' leaf.
+    pub fn yield_executing(&self) -> bool {
+        self.slot
+            .readers
+            .executing()
+            .is_some_and(|cursor| cursor.yield_turn())
+    }
+
     /// Where the runnable whose accesses carry `requester` stands in this
     /// device's domain, **without moving the device** — or where the scheduler
     /// last published the device, when that is further or when no runnable can
@@ -6085,6 +6204,7 @@ impl Scheduler {
             }),
             contended: AtomicBool::new(contended),
             read_at_readers: AtomicBool::new(false),
+            trails: AtomicBool::new(false),
             readers: Arc::clone(&self.readers),
             touched: Arc::clone(&self.touched),
             board: self.board.clone(),
@@ -6779,21 +6899,21 @@ impl Scheduler {
         let mut consumed = Vec::with_capacity(self.runnables.len());
         let count = self.runnables.len();
         self.open_turns(coupled);
-        // The round-robin's order, with every sleeper moved behind every
-        // runnable that is not one — which on a machine with no sleeper, and
-        // on one that couples nothing, is the round-robin's order.
+        // The round-robin's order, with every runnable on a crystal a device
+        // asked to trail ([`LazyHandle::trail`]) moved behind the rest, and
+        // every sleeper behind both — which on a machine with no sleeper and
+        // no trailing crystal, and on one that couples nothing, is the
+        // round-robin's order.
         let first = self.cursor;
+        let trailing = self.trailing_runnables() & !coupled.parked;
         // The runnable that ended its turn because it changed a waiting
         // runnable's input, if one did: it goes first in the next round.
         let mut signaller = None;
-        let order = (0..count)
-            .map(|i| (first + i) % count)
-            .filter(|index| coupled.parked & runnable_bit(*index) == 0)
-            .chain(
-                (0..count)
-                    .map(|i| (first + i) % count)
-                    .filter(|index| coupled.parked & runnable_bit(*index) != 0),
-            );
+        let rotation = move || (0..count).map(move |i| (first + i) % count);
+        let order = rotation()
+            .filter(|index| (coupled.parked | trailing) & runnable_bit(*index) == 0)
+            .chain(rotation().filter(|index| trailing & runnable_bit(*index) != 0))
+            .chain(rotation().filter(|index| coupled.parked & runnable_bit(*index) != 0));
         for index in order {
             let id = RunnableId(index as u32);
             let domain = self.runnables[index].domain;
@@ -6836,12 +6956,12 @@ impl Scheduler {
                 let view = self.stop_view(index, target, allowed);
                 // A runnable with a stop view can be told to end its turn
                 // where it changes a waiting runnable's input
-                // ([`TickCursor::hold_input`]).
-                if coupled.all != 0 {
-                    self.turns
-                        .can_yield
-                        .store(view.is_some(), AtomicOrdering::Relaxed);
-                }
+                // ([`TickCursor::hold_input`]), or where a device on
+                // another crystal needs its own side to catch up
+                // ([`LazyHandle::yield_executing`]).
+                self.turns
+                    .can_yield
+                    .store(view.is_some(), AtomicOrdering::Relaxed);
                 cursor.open_stops(view);
             }
             // Whose instructions an input a device receives during this
@@ -6858,12 +6978,15 @@ impl Scheduler {
             } else {
                 None
             };
-            if coupled.all != 0 {
+            if stops {
                 self.turns.can_yield.store(false, AtomicOrdering::Relaxed);
                 self.turns.yield_now.store(false, AtomicOrdering::Relaxed);
-                if signaller.is_none() && self.turns.yielded.load(AtomicOrdering::Relaxed) {
-                    signaller = Some(index);
-                }
+            }
+            if coupled.all != 0
+                && signaller.is_none()
+                && self.turns.yielded.load(AtomicOrdering::Relaxed)
+            {
+                signaller = Some(index);
             }
             self.spare_read = cursor.set_view(None);
             self.disarm_live_cursors(&cursor, armed);
@@ -8664,6 +8787,36 @@ impl Scheduler {
             }
         }
         idle
+    }
+
+    /// Which runnables take their turn after the others this round, one bit
+    /// each in registration order: those on a crystal a device asked to
+    /// trail ([`LazyHandle::trail`]). Zero after one load on a machine where
+    /// no device asked. Asked every round, because which crystal a domain
+    /// runs from is runtime state a clock mux changes.
+    fn trailing_runnables(&self) -> u64 {
+        if self.runnables.len() < 2 || !self.readers.trailing.load(AtomicOrdering::Relaxed) {
+            return 0;
+        }
+        let mut crystals: Vec<OscillatorId> = Vec::new();
+        for slot in &self.lazy {
+            if slot.trails.load(AtomicOrdering::Relaxed)
+                && let Ok(osc) = self.forest.root_of(slot.domain)
+                && !crystals.contains(&osc)
+            {
+                crystals.push(osc);
+            }
+        }
+        let mut trailing = 0;
+        for (index, slot) in self.runnables.iter().enumerate().take(64) {
+            if self
+                .active_root(slot.domain)
+                .is_some_and(|osc| crystals.contains(&osc))
+            {
+                trailing |= runnable_bit(index);
+            }
+        }
+        trailing
     }
 
     /// Whether two domains count the same thing: the same oscillator at the
