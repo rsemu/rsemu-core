@@ -71,6 +71,8 @@ pub enum Stmt {
     Wire(WireStmt),
     /// `threading parallel`
     Threading(ThreadingStmt),
+    /// `quantum = 20us`
+    Quantum(QuantumStmt),
     /// `include "pci-common.machine"`
     Include(IncludeStmt),
     /// `template cpu_complex(id, freq = 1 MHz) { … }`
@@ -99,6 +101,7 @@ impl Stmt {
             Stmt::Map(s) => s.span,
             Stmt::Wire(s) => s.span,
             Stmt::Threading(s) => s.span,
+            Stmt::Quantum(s) => s.span,
             Stmt::Include(s) => s.span,
             Stmt::Template(s) => s.span,
             Stmt::Instance(s) => s.span,
@@ -306,6 +309,22 @@ pub struct WireStmt {
 pub struct ThreadingStmt {
     /// The mode, as the bare word was spelled.
     pub mode: Spanned<String>,
+    /// The whole statement.
+    pub span: Span,
+}
+
+/// `quantum = 20us` — the span of virtual time one scheduling round of this
+/// board covers, unless the run says otherwise.
+///
+/// Syntactic, as [`ThreadingStmt`] is: the value is an expression, and the
+/// resolver is what decides whether it is a duration. See
+/// [`Resolved::quantum`](crate::machine::resolver::Resolved::quantum) for what
+/// it is for and who overrides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuantumStmt {
+    /// The span of time: a duration literal (`20us`) or anything that
+    /// evaluates to one, a parameter included.
+    pub value: Expr,
     /// The whole statement.
     pub span: Span,
 }
@@ -745,6 +764,9 @@ fn dump_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
         }
         Stmt::Threading(s) => {
             out.push_str(&format!("threading {}\n", s.mode.node));
+        }
+        Stmt::Quantum(s) => {
+            out.push_str(&format!("quantum = {}\n", dump_expr(&s.value)));
         }
         Stmt::Include(s) => {
             out.push_str(&format!("include {}\n", quote(&s.path.node)));

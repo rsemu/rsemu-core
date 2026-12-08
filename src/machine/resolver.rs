@@ -133,12 +133,13 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::core::clock::GlobalTime;
 use crate::core::props::{Duration, Link, Props, Value};
 use crate::core::sched::ThreadingMode;
 use crate::machine::ast::{
     BinOp, DropStmt, Expr, ForStmt, InstanceStmt, MapStmt, Name, NamePart, ObjectDecl, OscDecl,
-    ParamDecl, Path, Property, ReplaceStmt, SpaceDecl, Stmt, TemplateDecl, ThreadingStmt, UnOp,
-    WireStmt,
+    ParamDecl, Path, Property, QuantumStmt, ReplaceStmt, SpaceDecl, Stmt, TemplateDecl,
+    ThreadingStmt, UnOp, WireStmt,
 };
 use crate::machine::builtin::Rail;
 use crate::machine::diag::Diagnostic;
@@ -549,6 +550,28 @@ pub struct Resolved {
     /// Where the `threading` statement was written, for a diagnostic that
     /// wants to point at it.
     pub threading_span: Option<Span>,
+    /// The scheduler quantum the board declared with a `quantum` statement
+    /// (`quantum = 20us`), if it declared one.
+    ///
+    /// # Why a board may say it
+    ///
+    /// [`SchedulerConfig::quantum`](crate::core::sched::SchedulerConfig::quantum)
+    /// is how far apart two processors' turns may land, and on most boards
+    /// that is a matter of speed only: catch-up makes every access exact
+    /// whatever it is. On a board whose chips talk to each other in real
+    /// time — two MCUs on a bit-banged bus, each waiting for the other within
+    /// a few hundred microseconds — it is a fact the firmware can see, so
+    /// the board is entitled to state the interleaving it needs, as it is
+    /// entitled to state its threading mode.
+    ///
+    /// Like [`Resolved::threading`] it is a **default**:
+    /// [`RealizeOptions::quantum`](crate::machine::realize::RealizeOptions::quantum)
+    /// overrides it, and it overrides
+    /// [`RealizeOptions::scheduler`](crate::machine::realize::RealizeOptions::scheduler)'s
+    /// quantum, which is the fallback for a board that says nothing.
+    pub quantum: Option<GlobalTime>,
+    /// Where the `quantum` statement was written.
+    pub quantum_span: Option<Span>,
     /// The whole `machine` block.
     pub span: Span,
 }
@@ -1496,6 +1519,10 @@ impl Resolver<'_> {
                 props: self.substitute_props(&w.props, env)?,
                 span: w.span,
             }),
+            Stmt::Quantum(q) => Stmt::Quantum(QuantumStmt {
+                value: self.substitute_expr(&q.value, env)?,
+                span: q.span,
+            }),
             Stmt::Drop(d) => Stmt::Drop(DropStmt {
                 target: self.substitute_path(&d.target, env)?,
                 span: d.span,
@@ -2043,6 +2070,8 @@ impl Resolver<'_> {
             name_span: machine.name.span,
             threading: None,
             threading_span: None,
+            quantum: None,
+            quantum_span: None,
             span: machine.span,
         };
 
@@ -2078,6 +2107,7 @@ impl Resolver<'_> {
                     None => out.wires.push(self.wire(w, scope)?),
                 },
                 Stmt::Threading(t) => self.threading(t, &mut out)?,
+                Stmt::Quantum(q) => self.quantum(q, scope, &mut out)?,
                 _ => {}
             }
         }
@@ -2383,6 +2413,47 @@ impl Resolver<'_> {
             _ => {
                 out.threading = Some(mode);
                 out.threading_span = Some(stmt.span);
+                Ok(())
+            }
+        }
+    }
+
+    /// `quantum = 20us`: a positive duration, said once — or said again
+    /// with the same value, as `threading` may be.
+    fn quantum(
+        &self,
+        stmt: &QuantumStmt,
+        scope: &str,
+        out: &mut Resolved,
+    ) -> Result<(), Diagnostic> {
+        let nanos = match self.value(&stmt.value, scope)? {
+            Value::Duration(d) => d.as_nanos(),
+            _ => {
+                return Err(Diagnostic::new(
+                    stmt.value.span(),
+                    "a quantum is a duration, written with its unit: `quantum = 20us`",
+                ));
+            }
+        };
+        if nanos == 0 {
+            return Err(Diagnostic::new(
+                stmt.value.span(),
+                "a quantum of zero would never end a round; it must be longer than that",
+            ));
+        }
+        let quantum = GlobalTime::from_nanos(nanos);
+        match out.quantum {
+            Some(first) if first != quantum => Err(Diagnostic::new(
+                stmt.value.span(),
+                format!(
+                    "this machine already declared `quantum = {}ns`, and `quantum = {nanos}ns` \
+                     here contradicts it",
+                    first.as_nanos_nearest()
+                ),
+            )),
+            _ => {
+                out.quantum = Some(quantum);
+                out.quantum_span = Some(stmt.span);
                 Ok(())
             }
         }

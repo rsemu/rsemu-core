@@ -544,6 +544,10 @@ fn shift_stmt(stmt: &mut Stmt, base: u32) {
             s.mode.span = shift(s.mode.span, base);
             s.span = shift(s.span, base);
         }
+        Stmt::Quantum(s) => {
+            shift_expr(&mut s.value, base);
+            s.span = shift(s.span, base);
+        }
         Stmt::Include(s) => {
             s.path.span = shift(s.path.span, base);
             s.span = shift(s.span, base);

@@ -775,8 +775,12 @@ pub struct RealizeOptions {
     /// must say so in `threading`; setting `scheduler.mode` alone is a default
     /// for a file that declares nothing.
     ///
-    /// The worker count, the quantum and the rate control are *only* here,
-    /// because those are properties of the run and never of the board.
+    /// [`SchedulerConfig::quantum`] is a fallback in the same way: a machine
+    /// file's `quantum` statement overrides it, and
+    /// [`quantum`](RealizeOptions::quantum) overrides them both.
+    ///
+    /// The worker count and the rate control are *only* here, because those
+    /// are properties of the run and never of the board.
     pub scheduler: SchedulerConfig,
     /// The threading mode this **run** insists on, whatever the machine file
     /// declares.
@@ -803,6 +807,24 @@ pub struct RealizeOptions {
     /// and PPU do not, because one drives the oscillator tree and the other is
     /// computed from it. A board is entitled to say which of those it is.
     pub threading: Option<crate::core::sched::ThreadingMode>,
+    /// The scheduler quantum this **run** insists on, whatever the machine
+    /// file declares.
+    ///
+    /// Three voices, as for [`threading`](RealizeOptions::threading), and in
+    /// the same order: this, when it is `Some`, beats a `quantum` statement
+    /// in the machine file
+    /// ([`Resolved::quantum`](crate::machine::resolver::Resolved::quantum)),
+    /// which beats [`SchedulerConfig::quantum`] in
+    /// [`scheduler`](RealizeOptions::scheduler). The last is a field rather
+    /// than an option, so it cannot say whether a caller set it on purpose:
+    /// a caller who must have a quantum on a board that may declare its own
+    /// says so here.
+    ///
+    /// A board gets a say because on a board whose chips wait for each other
+    /// in real time, how finely their turns interleave is something the
+    /// firmware can see (`Resolved::quantum` has the argument). `None`, the
+    /// default, lets it.
+    pub quantum: Option<crate::core::clock::GlobalTime>,
     /// The bytes bound to the machine's media slots. See [`MediaTable`].
     pub media: MediaTable,
     /// The host objects this build's devices open by name: character ports,
@@ -884,6 +906,15 @@ impl RealizeOptions {
     #[must_use]
     pub fn with_threading(mut self, mode: crate::core::sched::ThreadingMode) -> Self {
         self.threading = Some(mode);
+        self
+    }
+
+    /// Insist on `quantum` whatever the machine file declares.
+    ///
+    /// See [`quantum`](RealizeOptions::quantum).
+    #[must_use]
+    pub fn with_quantum(mut self, quantum: crate::core::clock::GlobalTime) -> Self {
+        self.quantum = Some(quantum);
         self
     }
 }
@@ -1080,6 +1111,10 @@ impl<'a> Realizer<'a> {
         let mut config = self.options.scheduler.clone();
         if let Some(mode) = self.options.threading.or(self.machine.threading) {
             config.mode = mode;
+        }
+        // The same three voices for the quantum (`RealizeOptions::quantum`).
+        if let Some(quantum) = self.options.quantum.or(self.machine.quantum) {
+            config.quantum = quantum;
         }
         let mut sched = Scheduler::new(core::mem::take(&mut self.forest), config);
         // `ThreadingMode::Accel` reads a round's elapsed virtual time off an

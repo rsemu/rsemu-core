@@ -261,7 +261,7 @@ fn golden_unknown_keyword() {
     assert_eq!(
         render_error("machine \"nes\" {\n  objekt ram \"wram\" { size = 2K }\n}\n"),
         "\
-error: unknown statement `objekt`; expected one of `machine`, `param`, `osc`, `space`, `object`, `map`, `wire`, `threading`, `include`, `template`, `instance`, `for`, `drop`, `replace`
+error: unknown statement `objekt`; expected one of `machine`, `param`, `osc`, `space`, `object`, `map`, `wire`, `threading`, `quantum`, `include`, `template`, `instance`, `for`, `drop`, `replace`
  --> nes.machine:2:3
   |
 2 |   objekt ram \"wram\" { size = 2K }
@@ -668,4 +668,128 @@ fn a_threading_statement_survives_a_round_trip_through_the_printer() {
     assert!(once.contains("threading parallel"), "{once}");
     let twice = dump("declared.machine", &once);
     assert_eq!(once, twice, "printing is idempotent");
+}
+
+// ---------------------------------------------------------------------------
+// `quantum` — how finely a board's turns interleave, as a default (#215)
+// ---------------------------------------------------------------------------
+
+/// A minimal board that declares the quantum it wants.
+const QUANTUM: &str = r#"machine "quantum" {
+  quantum = 20us
+  osc master = 1 MHz
+  space bus { width = 16 }
+}
+"#;
+
+fn quantum_of(text: &str) -> Option<crate::core::clock::GlobalTime> {
+    resolve_file("quantum.machine", text, &ResolveOptions::new())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .quantum
+}
+
+fn quantum_error(text: &str) -> String {
+    resolve_file("quantum.machine", text, &ResolveOptions::new())
+        .expect_err("refused")
+        .to_string()
+}
+
+#[test]
+fn a_machine_file_can_declare_its_quantum() {
+    use crate::core::clock::GlobalTime;
+    assert_eq!(quantum_of(QUANTUM), Some(GlobalTime::from_nanos(20_000)));
+    let m = resolve_file("quantum.machine", QUANTUM, &ResolveOptions::new()).unwrap();
+    assert!(m.quantum_span.is_some());
+    // Every duration suffix the language has, and a parameter carrying one.
+    for (written, nanos) in [("500ns", 500), ("1ms", 1_000_000), ("1s", 1_000_000_000)] {
+        assert_eq!(
+            quantum_of(&QUANTUM.replace("20us", written)),
+            Some(GlobalTime::from_nanos(nanos)),
+            "{written}"
+        );
+    }
+    let param = QUANTUM.replace(
+        "  quantum = 20us\n",
+        "  param slice = 50us\n  quantum = slice\n",
+    );
+    assert_eq!(quantum_of(&param), Some(GlobalTime::from_nanos(50_000)));
+}
+
+#[test]
+fn a_file_that_says_nothing_leaves_the_quantum_to_the_caller() {
+    assert_eq!(quantum_of(&QUANTUM.replace("  quantum = 20us\n", "")), None);
+}
+
+#[test]
+fn a_quantum_must_be_a_positive_duration() {
+    let text = quantum_error(&QUANTUM.replace("20us", "20"));
+    assert!(text.contains("a quantum is a duration"), "{text}");
+    let text = quantum_error(&QUANTUM.replace("20us", "\"20us\""));
+    assert!(text.contains("a quantum is a duration"), "{text}");
+    let text = quantum_error(&QUANTUM.replace("20us", "0us"));
+    assert!(text.contains("quantum of zero"), "{text}");
+    // A space before the unit is not a duration: `us` is then a statement.
+    let text = render_error(&QUANTUM.replace("20us", "20 us"));
+    assert!(text.contains("unknown statement `us`"), "{text}");
+    let text = render_error(&QUANTUM.replace("quantum = 20us", "quantum 20us"));
+    assert!(text.contains("`=`"), "{text}");
+}
+
+#[test]
+fn two_quantum_statements_that_disagree_are_refused_and_that_agree_are_fine() {
+    let text = quantum_error(
+        &QUANTUM.replace("  quantum = 20us\n", "  quantum = 20us\n  quantum = 1ms\n"),
+    );
+    assert!(text.contains("contradicts"), "{text}");
+    let same = QUANTUM.replace(
+        "  quantum = 20us\n",
+        "  quantum = 20us\n  quantum = 20000ns\n",
+    );
+    assert_eq!(
+        quantum_of(&same),
+        Some(crate::core::clock::GlobalTime::from_nanos(20_000))
+    );
+}
+
+#[test]
+fn a_quantum_statement_survives_a_round_trip_through_the_printer() {
+    let once = dump("quantum.machine", QUANTUM);
+    assert!(once.contains("quantum = "), "{once}");
+    let twice = dump("quantum.machine", &once);
+    assert_eq!(once, twice, "printing is idempotent");
+}
+
+/// The run beats the board, the board beats the caller's fallback — the
+/// order `threading` has.
+#[test]
+fn the_run_overrides_the_boards_quantum_which_overrides_the_fallback() {
+    use crate::core::clock::GlobalTime;
+    use crate::core::sched::DEFAULT_QUANTUM;
+    use crate::machine::{BuildOptions, build};
+    let quiet = QUANTUM.replace("  quantum = 20us\n", "");
+    let quantum = |text: &str, options: &BuildOptions| {
+        build(
+            "quantum.machine",
+            text,
+            &crate::core::Registry::new(),
+            options,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .scheduler()
+        .config()
+        .quantum
+    };
+    let us = |n: u64| GlobalTime::from_nanos(n * 1_000);
+
+    let mut options = BuildOptions::new();
+    assert_eq!(quantum(&quiet, &options), DEFAULT_QUANTUM);
+    assert_eq!(quantum(QUANTUM, &options), us(20), "the board's own");
+
+    options.realize.scheduler.quantum = us(100);
+    assert_eq!(quantum(&quiet, &options), us(100), "the caller's fallback");
+    assert_eq!(quantum(QUANTUM, &options), us(20), "the board beats it");
+
+    options.realize.quantum = Some(us(5));
+    assert_eq!(quantum(&quiet, &options), us(5), "the run insists");
+    assert_eq!(quantum(QUANTUM, &options), us(5), "over the board too");
 }

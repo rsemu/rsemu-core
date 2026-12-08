@@ -12,7 +12,7 @@
 //! ```text
 //! unit      := stmt* EOF
 //! stmt      := machine | param | osc | space | object | map | wire
-//!            | threading | include | template | instance | for
+//!            | threading | quantum | include | template | instance | for
 //!            | drop | replace                -- drop, replace: machine body only
 //! machine   := "machine" STRING ("extends" STRING)? block
 //! param     := "param" name ("=" expr)?
@@ -22,6 +22,7 @@
 //! map       := "map" name expr "size" expr "=" expr props?
 //! wire      := "wire" path "->" path props?
 //! threading := "threading" ("deterministic" | "parallel")
+//! quantum   := "quantum" "=" expr           -- a duration: `20us`
 //! include   := "include" STRING
 //! template  := "template" name ("(" param-list ")")? block
 //! instance  := "instance" name "=" name ("(" arg-list ")")?
@@ -74,8 +75,8 @@ use alloc::vec::Vec;
 
 use crate::machine::ast::{
     Arg, BinOp, DropStmt, Expr, ForStmt, FreqUnit, IncludeStmt, InstanceStmt, MachineDecl, MapStmt,
-    Name, NamePart, ObjectDecl, OscDecl, ParamDecl, Path, Property, ReplaceStmt, SourceUnit,
-    SpaceDecl, Stmt, TemplateDecl, TemplateParam, ThreadingStmt, UnOp, WireStmt,
+    Name, NamePart, ObjectDecl, OscDecl, ParamDecl, Path, Property, QuantumStmt, ReplaceStmt,
+    SourceUnit, SpaceDecl, Stmt, TemplateDecl, TemplateParam, ThreadingStmt, UnOp, WireStmt,
 };
 use crate::machine::diag::Diagnostic;
 use crate::machine::lexer::{Token, TokenKind, tokenize};
@@ -99,6 +100,7 @@ const STATEMENT_KEYWORDS: &[&str] = &[
     "map",
     "wire",
     "threading",
+    "quantum",
     "include",
     "template",
     "instance",
@@ -305,6 +307,7 @@ impl Parser {
             "map" => self.map_stmt(start),
             "wire" => self.wire_stmt(start),
             "threading" => self.threading_stmt(start),
+            "quantum" => self.quantum_stmt(start),
             "include" => self.include_stmt(start),
             "template" => self.template_stmt(start),
             "instance" => self.instance_stmt(start),
@@ -510,6 +513,18 @@ impl Parser {
         self.advance();
         Ok(Stmt::Threading(ThreadingStmt {
             mode,
+            span: start.join(self.prev_span()),
+        }))
+    }
+
+    /// `quantum = 20us` — an expression, which the resolver requires to be
+    /// a duration, so that a parameter can carry it.
+    fn quantum_stmt(&mut self, start: Span) -> Result<Stmt, Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let value = self.expr()?;
+        Ok(Stmt::Quantum(QuantumStmt {
+            value,
             span: start.join(self.prev_span()),
         }))
     }
