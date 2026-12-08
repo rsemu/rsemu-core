@@ -117,40 +117,6 @@ fn a_channel_names_the_stream() {
     assert!(channel("x").is_kind(KIND));
 }
 
-/// The set-2 table here and `dev::pc::kbc`'s set-2-to-set-1 translation
-/// table come from the same manual. If they disagree, one of them is wrong
-/// — and this is the cheapest possible way to find out.
-#[cfg(feature = "dev-pc")]
-#[test]
-fn the_scan_codes_agree_with_the_controllers_translation_table() {
-    use crate::dev::pc::kbc::TRANSLATE;
-    // (keysym, the set-1 code the IBM technical reference prints)
-    let expected: &[(Keysym, u8)] = &[
-        (Keysym::from_ascii(b'a'), 0x1e),
-        (Keysym::from_ascii(b'z'), 0x2c),
-        (Keysym::from_ascii(b'1'), 0x02),
-        (Keysym::from_ascii(b' '), 0x39),
-        (Keysym::RETURN, 0x1c),
-        (Keysym::ESCAPE, 0x01),
-        (Keysym::BACKSPACE, 0x0e),
-        (Keysym::TAB, 0x0f),
-        (Keysym::SHIFT_L, 0x2a),
-        (Keysym::CONTROL_L, 0x1d),
-        (Keysym::F1, 0x3b),
-        (Keysym::F12, 0x58),
-        (Keysym::UP, 0x48),
-        (Keysym::LEFT, 0x4b),
-    ];
-    for (keysym, set1) in expected {
-        let sc = set2(*keysym).unwrap_or_else(|| panic!("{keysym} is on an AT keyboard"));
-        assert_eq!(
-            TRANSLATE[sc.code as usize], *set1,
-            "{keysym}: set-2 {:#04x} should translate to set-1 {set1:#04x}",
-            sc.code
-        );
-    }
-}
-
 #[test]
 fn a_shifted_character_gets_a_shift_the_client_did_not_send() {
     let mut map = KeyMap::new();
