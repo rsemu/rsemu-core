@@ -355,6 +355,169 @@ fn a_board_sets_the_default_of_a_parameter_its_base_declares() {
     assert_eq!(m.objects[0].props.get("size"), Some(&Value::Size(8192)));
 }
 
+/// A base board for the edit tests: a CPU, a secure chip with a pull-up, a
+/// wake wire and an I²C link, a screen on two GPIOs, and the CPU's RAM.
+const EDIT_BASE: &str = "machine \"board\" {
+  osc xtal = 1 MHz
+  space mem { width = 32 }
+  object cpu \"cpu\" { clock = xtal / 1, space = mem }
+  object ram \"ram\" { size = 1K }
+  map mem 0 size 1K = ram
+  object chip \"se\" { clock = xtal / 1 }
+  wire vcc -> chip.sda
+  wire cpu.pa23 -> chip.sda
+  object oled \"lcd\" { variant = \"a\", base = 96 }
+  wire cpu.pb17 -> oled.dc
+  wire cpu.pb16 -> oled.res
+}
+";
+
+/// `EDIT_BASE` plus a board built on it.
+fn edited(body: &str) -> Resolved {
+    let mut loader = MemoryLoader::new().with("board.machine", EDIT_BASE);
+    let text =
+        format!("include \"board.machine\"\nmachine \"unit\" extends \"board\" {{\n{body}}}\n");
+    with_includes(&text, &mut loader, &ResolveOptions::new())
+}
+
+/// The same, rendering the diagnostic it must produce.
+fn edit_error(body: &str) -> String {
+    let mut loader = MemoryLoader::new().with("board.machine", EDIT_BASE);
+    let text =
+        format!("include \"board.machine\"\nmachine \"unit\" extends \"board\" {{\n{body}}}\n");
+    include_error(&text, &mut loader)
+}
+
+fn wire_text(m: &Resolved) -> Vec<String> {
+    let mut out: Vec<String> = m
+        .wires
+        .iter()
+        .map(|w| {
+            format!(
+                "{}.{} -> {}.{}",
+                m.objects[w.from.object.0 as usize].name,
+                w.from.port,
+                m.objects[w.to.object.0 as usize].name,
+                w.to.port
+            )
+        })
+        .collect();
+    out.extend(m.ties.iter().map(|t| {
+        format!(
+            "{} -> {}.{}",
+            t.rail, m.objects[t.to.object.0 as usize].name, t.to.port
+        )
+    }));
+    out
+}
+
+#[test]
+fn a_board_drops_a_part_of_its_base_with_its_wires() {
+    let m = edited("  drop object chip\n");
+    let names: Vec<&str> = m.objects.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["cpu", "ram", "oled"]);
+    assert_eq!(
+        wire_text(&m),
+        ["cpu.pb17 -> oled.dc", "cpu.pb16 -> oled.res"],
+        "the wake wire and the rail tied to the chip go with it"
+    );
+
+    // A map onto the dropped object goes too.
+    let m = edited("  drop object ram\n");
+    assert!(m.maps.is_empty());
+    assert_eq!(m.objects.len(), 3);
+
+    // The name is free afterwards, and a new part takes it with new wires.
+    let m = edited("  drop object oled\n  object oled \"lcd2\" { }\n  wire cpu.pb17 -> oled.dc\n");
+    let (_, oled) = m.object_named("oled").expect("redeclared");
+    assert_eq!(oled.class, "lcd2");
+    assert_eq!(m.objects.last().map(|o| o.name.as_str()), Some("oled"));
+    assert_eq!(
+        wire_text(&m),
+        [
+            "cpu.pa23 -> chip.sda",
+            "cpu.pb17 -> oled.dc",
+            "vcc -> chip.sda"
+        ]
+    );
+}
+
+#[test]
+fn a_board_replaces_a_part_of_its_base_in_place() {
+    let m = edited("  replace object oled \"lcd\" { variant = \"b\", flip = true }\n");
+    let names: Vec<&str> = m.objects.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["cpu", "ram", "chip", "oled"], "same place, same id");
+    let (_, oled) = m.object_named("oled").expect("kept");
+    assert_eq!(oled.props.get("variant"), Some(&Value::Str("b".into())));
+    assert_eq!(oled.props.get("flip"), Some(&Value::Bool(true)));
+    assert_eq!(
+        oled.props.get("base"),
+        None,
+        "nothing is merged from the old"
+    );
+    assert_eq!(
+        wire_text(&m),
+        [
+            "cpu.pa23 -> chip.sda",
+            "cpu.pb17 -> oled.dc",
+            "cpu.pb16 -> oled.res",
+            "vcc -> chip.sda"
+        ],
+        "the base's wires now reach the replacement"
+    );
+    // A replacement may change the class, and links in it resolve.
+    let m = edited("  replace object chip \"se2\" { clock = xtal / 2, peer = cpu }\n");
+    let (_, chip) = m.object_named("chip").expect("kept");
+    assert_eq!(chip.class, "se2");
+    assert_eq!(chip.clock.map(|c| (c.mul, c.div)), Some((1, 2)));
+    assert!(matches!(chip.props.get("peer"), Some(Value::Link(_))));
+}
+
+#[test]
+fn an_edit_must_name_an_object_declared_before_it() {
+    let e = edit_error("  drop object atecc\n");
+    assert!(e.contains("no object named `atecc` to be dropped"), "{e}");
+    let e = edit_error("  replace object olde \"lcd\"\n");
+    assert!(e.contains("(did you mean `oled`?)"), "{e}");
+    let e = edit_error("  drop object mem\n");
+    assert!(e.contains("`mem` is an address space"), "{e}");
+    // An edit acts on what precedes it, never on what follows.
+    let e = edit_error("  drop object led\n  object led \"x\" { }\n");
+    assert!(e.contains("no object named `led`"), "{e}");
+    // Dropping twice: the second finds nothing.
+    let e = edit_error("  drop object chip\n  drop object chip\n");
+    assert!(e.contains("no object named `chip`"), "{e}");
+    // A wire written after the drop does not see the object.
+    let e = edit_error("  drop object chip\n  wire cpu.x -> chip.y\n");
+    assert!(e.contains("no object named `chip`"), "{e}");
+}
+
+#[test]
+fn dropping_a_part_something_else_still_names_is_a_diagnostic() {
+    let e =
+        edit_error("  object probe \"x\" { watch = chip, clock = cpu / 2 }\n  drop object chip\n");
+    assert!(e.contains("still names `chip`"), "{e}");
+    assert!(e.contains("dropped here"), "{e}");
+    // A clock counts: dropping the part another is clocked from is refused.
+    let e = edit_error("  object probe \"x\" { clock = cpu / 2 }\n  drop object cpu\n");
+    assert!(e.contains("still names `cpu`"), "{e}");
+}
+
+#[test]
+fn edits_reach_into_a_template_instance_by_its_qualified_name() {
+    let text = "template pair() {\n  object a \"x\" { }\n  object b \"x\" { }\n  wire a.o -> \
+                b.i\n}\nmachine \"m\" {\n  instance p = pair()\n  drop object p.a\n  replace \
+                object p.b \"y\" { }\n}\n";
+    let m = machine(text);
+    let names: Vec<(&str, &str)> = m
+        .objects
+        .iter()
+        .map(|o| (o.name.as_str(), o.class.as_str()))
+        .collect();
+    assert_eq!(names, [("p.b", "y")]);
+    assert!(m.wires.is_empty());
+}
+
 #[test]
 fn a_parameter_declared_twice_in_one_machine_is_still_a_diagnostic() {
     let e = error("machine \"m\" {\n  param a = 1\n  param a = 2\n}\n");

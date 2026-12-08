@@ -13,6 +13,7 @@
 //! unit      := stmt* EOF
 //! stmt      := machine | param | osc | space | object | map | wire
 //!            | threading | include | template | instance | for
+//!            | drop | replace                -- drop, replace: machine body only
 //! machine   := "machine" STRING ("extends" STRING)? block
 //! param     := "param" name ("=" expr)?
 //! osc       := "osc" name "=" expr freq-unit
@@ -25,6 +26,8 @@
 //! template  := "template" name ("(" param-list ")")? block
 //! instance  := "instance" name "=" name ("(" arg-list ")")?
 //! for       := "for" name "in" expr (".." | "..=") expr block
+//! drop      := "drop" "object" path
+//! replace   := "replace" "object" path STRING props?
 //! props     := "{" (name "=" expr ","?)* "}"
 //! expr      := additive
 //! additive  := multiplicative (("+"|"-") multiplicative)*
@@ -48,6 +51,12 @@
 //!   requires templates "instantiated N times" but shows no syntax; a named
 //!   instantiation is chosen because a template declares several objects and
 //!   the instance name is the natural namespace for them.
+//! * **`drop` and `replace` say `object`.** `drop object atecc` rather than
+//!   `drop atecc`, so the statement reads the same way the declaration it
+//!   undoes does, and so a later `drop wire …` has somewhere to go. Both are
+//!   legal only directly inside a `machine` block: they edit what the
+//!   machine's base declared, and inside a `template` or a `for` they would
+//!   edit a different set of declarations on every expansion.
 //! * **One error, then stop.** No resynchronisation: a recovering parser
 //!   invents cascades, and §5 asks for a message a person can act on.
 //!
@@ -64,9 +73,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::machine::ast::{
-    Arg, BinOp, Expr, ForStmt, FreqUnit, IncludeStmt, InstanceStmt, MachineDecl, MapStmt, Name,
-    NamePart, ObjectDecl, OscDecl, ParamDecl, Path, Property, SourceUnit, SpaceDecl, Stmt,
-    TemplateDecl, TemplateParam, ThreadingStmt, UnOp, WireStmt,
+    Arg, BinOp, DropStmt, Expr, ForStmt, FreqUnit, IncludeStmt, InstanceStmt, MachineDecl, MapStmt,
+    Name, NamePart, ObjectDecl, OscDecl, ParamDecl, Path, Property, ReplaceStmt, SourceUnit,
+    SpaceDecl, Stmt, TemplateDecl, TemplateParam, ThreadingStmt, UnOp, WireStmt,
 };
 use crate::machine::diag::Diagnostic;
 use crate::machine::lexer::{Token, TokenKind, tokenize};
@@ -94,6 +103,8 @@ const STATEMENT_KEYWORDS: &[&str] = &[
     "template",
     "instance",
     "for",
+    "drop",
+    "replace",
 ];
 
 /// Parse a whole file into an AST.
@@ -122,7 +133,9 @@ pub fn parse(src: &SourceFile<'_>) -> Result<SourceUnit, Diagnostic> {
 enum Scope {
     /// Top level of a file.
     File,
-    /// Inside a `machine`, `template` or `for` body.
+    /// Directly inside a `machine` body, where `drop` and `replace` are legal.
+    Machine,
+    /// Inside a `template` or `for` body.
     Block,
 }
 
@@ -251,6 +264,11 @@ impl Parser {
     /// A `{ … }` body of statements. `open` is the brace's span, so that an
     /// unclosed block can point at it.
     fn block(&mut self, open: Span) -> Result<Vec<Stmt>, Diagnostic> {
+        self.block_in(open, Scope::Block)
+    }
+
+    /// [`Parser::block`], with the statements in it parsed as `scope`.
+    fn block_in(&mut self, open: Span, scope: Scope) -> Result<Vec<Stmt>, Diagnostic> {
         self.enter(open)?;
         let mut stmts = Vec::new();
         loop {
@@ -263,7 +281,7 @@ impl Parser {
                     .expected("`}`")
                     .with_note(open, "this `{` is never closed"));
             }
-            stmts.push(self.stmt(Scope::Block)?);
+            stmts.push(self.stmt(scope)?);
         }
     }
 
@@ -291,6 +309,14 @@ impl Parser {
             "template" => self.template_stmt(start),
             "instance" => self.instance_stmt(start),
             "for" => self.for_stmt(start),
+            "drop" | "replace" if scope == Scope::Machine => self.edit_stmt(start, &word),
+            "drop" | "replace" => Err(Diagnostic::new(
+                start,
+                format!(
+                    "`{word}` only appears directly inside a `machine` block: it edits what the \
+                     machine's base declared"
+                ),
+            )),
             other => Err(Diagnostic::new(
                 start,
                 format!(
@@ -311,11 +337,43 @@ impl Parser {
             None
         };
         let open = self.expect(&TokenKind::LBrace, "`{`")?.span;
-        let body = self.block(open)?;
+        let body = self.block_in(open, Scope::Machine)?;
         Ok(Stmt::Machine(MachineDecl {
             name,
             base,
             body,
+            span: start.join(self.prev_span()),
+        }))
+    }
+
+    /// `drop object atecc`, or `replace object oled "class" { … }`.
+    fn edit_stmt(&mut self, start: Span, word: &str) -> Result<Stmt, Diagnostic> {
+        self.advance();
+        if !self.at_ident("object") {
+            return Err(self.expected(&format!(
+                "`object`, as in `{word} object <name>`: an object is what a machine can drop \
+                 or replace"
+            )));
+        }
+        self.advance();
+        let target = self.path()?;
+        if word == "drop" {
+            return Ok(Stmt::Drop(DropStmt {
+                target,
+                span: start.join(self.prev_span()),
+            }));
+        }
+        let class = self.expect_string("the replacement's quoted device class")?;
+        let props = if self.at(&TokenKind::LBrace) {
+            let open = self.advance().span;
+            self.props(open)?
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt::Replace(ReplaceStmt {
+            target,
+            class,
+            props,
             span: start.join(self.prev_span()),
         }))
     }

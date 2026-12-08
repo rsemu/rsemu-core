@@ -86,6 +86,27 @@
 //!   that `extends "samd51j20a"`): the board cannot reach into its base's
 //!   objects, so the base's knobs are how it changes them. Declaring one
 //!   twice anywhere else is still an error, and `-p` still wins.
+//! * **`drop object` and `replace object` edit what came before them.** A
+//!   board that `extends` another and lacks one of its parts writes `drop
+//!   object atecc`; one with a different part in the same place writes
+//!   `replace object oled "solomon.ssd1306" { … }`. Both are legal only
+//!   directly in a `machine` body and act, in order, on the expanded
+//!   statements *before* them — the prelude, the bases, and anything earlier
+//!   in the same body — never on what follows. The object must be declared
+//!   there, by its fully qualified name (`core0.cpu` for one a template
+//!   instance made), or the edit is an error: an edit that silently did
+//!   nothing would be a typo nobody finds.
+//!   - `drop` removes the object, every `wire` with a pin on it (a rail tied
+//!     to one of its pins included) and every `map` whose target is it or a
+//!     region of it. A property, clock or map bound before it that still
+//!     names the object is an error pointing there, because a link to nothing
+//!     would otherwise resolve to a plain string. The name is free afterwards:
+//!     `drop` then `object` under the same name declares a new part, with
+//!     wires of its own.
+//!   - `replace` swaps the declaration where it stands — same position, so
+//!     the same [`ObjectId`] — for the new class and properties, nothing
+//!     merged from the old; links in it resolve from the scope the original
+//!     was declared in. Wires and maps naming it now name the replacement.
 //! * **`param` is machine-wide.** One namespace, whichever file declared it,
 //!   because `-p ram=8G` names one knob and a scoped parameter would make that
 //!   ambiguous. `param` and `template` are declarations, not statements, so
@@ -115,8 +136,9 @@ use alloc::vec::Vec;
 use crate::core::props::{Duration, Link, Props, Value};
 use crate::core::sched::ThreadingMode;
 use crate::machine::ast::{
-    BinOp, Expr, ForStmt, InstanceStmt, MapStmt, Name, NamePart, ObjectDecl, OscDecl, ParamDecl,
-    Path, Property, SpaceDecl, Stmt, TemplateDecl, ThreadingStmt, UnOp, WireStmt,
+    BinOp, DropStmt, Expr, ForStmt, InstanceStmt, MapStmt, Name, NamePart, ObjectDecl, OscDecl,
+    ParamDecl, Path, Property, ReplaceStmt, SpaceDecl, Stmt, TemplateDecl, ThreadingStmt, UnOp,
+    WireStmt,
 };
 use crate::machine::builtin::Rail;
 use crate::machine::diag::Diagnostic;
@@ -772,7 +794,11 @@ impl<'a> Resolver<'a> {
         let mut trail = Vec::new();
         self.expand(&body, "", &mut env, &mut trail, 0, &mut expanded)?;
 
-        // 5. Tables, then values and links.
+        // 5. `drop object` and `replace object`, in order, each on what
+        //    precedes it.
+        let expanded = apply_edits(expanded)?;
+
+        // 6. Tables, then values and links.
         self.build_tables(&expanded)?;
         self.finish(machine, &expanded)
     }
@@ -1206,6 +1232,14 @@ impl Resolver<'_> {
                 }
                 Stmt::For(f) => self.expand_for(f, scope, env, trail, depth, out)?,
                 Stmt::Instance(i) => self.expand_instance(i, scope, env, trail, depth, out)?,
+                // The parser only accepts these directly in a machine body; a
+                // tree built by hand gets the same answer here.
+                Stmt::Drop(_) | Stmt::Replace(_) if depth > 0 => {
+                    return Err(Diagnostic::new(
+                        stmt.span(),
+                        "`drop` and `replace` only appear directly inside a `machine` block",
+                    ));
+                }
                 other => {
                     self.produced = self.produced.saturating_add(1);
                     if self.produced > self.options.max_statements {
@@ -1462,6 +1496,16 @@ impl Resolver<'_> {
                 props: self.substitute_props(&w.props, env)?,
                 span: w.span,
             }),
+            Stmt::Drop(d) => Stmt::Drop(DropStmt {
+                target: self.substitute_path(&d.target, env)?,
+                span: d.span,
+            }),
+            Stmt::Replace(r) => Stmt::Replace(ReplaceStmt {
+                target: self.substitute_path(&r.target, env)?,
+                class: r.class.clone(),
+                props: self.substitute_props(&r.props, env)?,
+                span: r.span,
+            }),
             other => other.clone(),
         })
     }
@@ -1634,6 +1678,213 @@ impl Resolver<'_> {
                 "a loop bound must be a whole number that fits in 64 bits",
             )),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2½: edits
+// ---------------------------------------------------------------------------
+
+/// Apply every `drop object` and `replace object`, in order, each to the
+/// statements before it. See the module documentation for the rules.
+fn apply_edits(stmts: Vec<Scoped>) -> Result<Vec<Scoped>, Diagnostic> {
+    let mut out: Vec<Scoped> = Vec::with_capacity(stmts.len());
+    for Scoped { scope, stmt } in stmts {
+        match stmt {
+            Stmt::Drop(d) => drop_object(&d, &scope, &mut out)?,
+            Stmt::Replace(r) => replace_object(r, &scope, &mut out)?,
+            stmt => out.push(Scoped { scope, stmt }),
+        }
+    }
+    Ok(out)
+}
+
+/// The fully qualified name of every object in `stmts`.
+fn object_names(stmts: &[Scoped]) -> BTreeSet<String> {
+    stmts
+        .iter()
+        .filter_map(|s| match &s.stmt {
+            Stmt::Object(o) => Some(format!("{}{}", s.scope, o.name.as_literal()?)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Which statement of `out` declares the object an edit names, and that
+/// object's fully qualified name.
+fn edit_target(
+    target: &Path,
+    scope: &str,
+    verb: &str,
+    out: &[Scoped],
+) -> Result<(usize, String), Diagnostic> {
+    let Some(text) = target.as_literal() else {
+        return Err(Diagnostic::new(
+            target.span,
+            "this name was never substituted",
+        ));
+    };
+    for prefix in scopes(scope) {
+        let full = format!("{prefix}{text}");
+        let found = out.iter().position(|s| match &s.stmt {
+            Stmt::Object(o) => o
+                .name
+                .as_literal()
+                .is_some_and(|n| format!("{}{n}", s.scope) == full),
+            _ => false,
+        });
+        if let Some(i) = found {
+            return Ok((i, full));
+        }
+    }
+    // Something else of that name gets a message that says what it is.
+    for s in out {
+        let (name, what) = match &s.stmt {
+            Stmt::Osc(o) => (&o.name, "an oscillator"),
+            Stmt::Space(sp) => (&sp.name, "an address space"),
+            _ => continue,
+        };
+        if name
+            .as_literal()
+            .is_some_and(|n| format!("{}{n}", s.scope) == text)
+        {
+            return Err(Diagnostic::new(
+                target.span,
+                format!("`{text}` is {what}, and only an object can be {verb}"),
+            )
+            .with_note(name.span, "declared here"));
+        }
+    }
+    let names = object_names(out);
+    let candidates: Vec<&str> = names.iter().map(String::as_str).collect();
+    let hint = crate::core::props::suggest(&text, &candidates)
+        .map_or_else(String::new, |n| format!(" (did you mean `{n}`?)"));
+    Err(Diagnostic::new(
+        target.span,
+        format!(
+            "no object named `{text}` to be {verb}{hint}: an edit acts on what the machine's \
+             base, or an earlier statement, declared"
+        ),
+    ))
+}
+
+/// `drop object x`: the object, its wires and its maps go; anything else
+/// before the `drop` that still names it is an error.
+fn drop_object(stmt: &DropStmt, scope: &str, out: &mut Vec<Scoped>) -> Result<(), Diagnostic> {
+    let (at, full) = edit_target(&stmt.target, scope, "dropped", out)?;
+    // References resolve against what was declared when the edit was
+    // written, the dropped object included.
+    let names = object_names(out);
+    out.remove(at);
+    let names_it = |path: &Path, scope: &str| {
+        object_named_by(path, scope, &names, true) == Some(full.as_str())
+    };
+    out.retain(|s| match &s.stmt {
+        Stmt::Wire(w) => !(names_it(&w.from, &s.scope) || names_it(&w.to, &s.scope)),
+        Stmt::Map(m) => find_reference(&m.target, &s.scope, &names, &full, 0).is_none(),
+        _ => true,
+    });
+    for s in out.iter() {
+        let (exprs, props): (Vec<&Expr>, &[Property]) = match &s.stmt {
+            Stmt::Object(o) => (Vec::new(), &o.props),
+            Stmt::Space(sp) => (Vec::new(), &sp.props),
+            Stmt::Map(m) => (alloc::vec![&m.base, &m.size], &m.props),
+            Stmt::Wire(w) => (Vec::new(), &w.props),
+            Stmt::Osc(o) => (alloc::vec![&o.freq], &[]),
+            _ => continue,
+        };
+        for expr in exprs.into_iter().chain(props.iter().map(|p| &p.value)) {
+            if let Some(span) = find_reference(expr, &s.scope, &names, &full, 0) {
+                return Err(Diagnostic::new(
+                    span,
+                    format!(
+                        "this still names `{full}`, which a `drop` removes; drop or replace what \
+                         names it as well"
+                    ),
+                )
+                .with_note(stmt.span, "dropped here"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `replace object x "class" { … }`: a new declaration in the old one's place.
+fn replace_object(stmt: ReplaceStmt, scope: &str, out: &mut [Scoped]) -> Result<(), Diagnostic> {
+    let (at, _) = edit_target(&stmt.target, scope, "replaced", out)?;
+    let Some(slot) = out.get_mut(at) else {
+        return Ok(());
+    };
+    let Stmt::Object(old) = &slot.stmt else {
+        return Ok(());
+    };
+    // The name keeps its own text (the object's, without the scope the
+    // statement carries) and takes the edit's span, which is where a later
+    // diagnostic about the replacement should point.
+    let name = Name {
+        parts: old.name.parts.clone(),
+        span: stmt.target.span,
+    };
+    slot.stmt = Stmt::Object(ObjectDecl {
+        name,
+        class: stmt.class,
+        props: stmt.props,
+        span: stmt.span,
+    });
+    Ok(())
+}
+
+/// The object a dotted path names among `names`, searched the way
+/// [`Resolver::object_path`] searches: innermost namespace first, longest
+/// object name first.
+fn object_named_by<'n>(
+    path: &Path,
+    scope: &str,
+    names: &'n BTreeSet<String>,
+    want_port: bool,
+) -> Option<&'n str> {
+    let mut segments = Vec::with_capacity(path.segments.len());
+    for seg in &path.segments {
+        segments.push(seg.as_literal()?);
+    }
+    let limit = if want_port {
+        segments.len().saturating_sub(1)
+    } else {
+        segments.len()
+    };
+    for prefix in scopes(scope) {
+        for take in (1..=limit).rev() {
+            let candidate = format!("{prefix}{}", segments.get(..take)?.join("."));
+            if let Some(found) = names.get(&candidate) {
+                return Some(found.as_str());
+            }
+        }
+    }
+    None
+}
+
+/// Where `expr` names the object `full`, if it does anywhere.
+fn find_reference(
+    expr: &Expr,
+    scope: &str,
+    names: &BTreeSet<String>,
+    full: &str,
+    depth: u32,
+) -> Option<Span> {
+    // Substitution splices whole expressions, so a tree can be deeper than
+    // the parser's cap; past this, give up looking rather than recurse on.
+    if depth > 4 * crate::machine::parser::MAX_DEPTH {
+        return None;
+    }
+    let walk = |e: &Expr| find_reference(e, scope, names, full, depth + 1);
+    match expr {
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) => None,
+        Expr::Path(p) => (object_named_by(p, scope, names, false) == Some(full)).then_some(p.span),
+        Expr::Call { args, .. } => args.iter().find_map(walk),
+        Expr::Unary { operand, .. } => walk(operand),
+        Expr::Binary { lhs, rhs, .. } => walk(lhs).or_else(|| walk(rhs)),
+        Expr::List { items, .. } => items.iter().find_map(walk),
+        Expr::Map { entries, .. } => entries.iter().find_map(|p| walk(&p.value)),
     }
 }
 

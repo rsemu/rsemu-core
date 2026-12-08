@@ -280,3 +280,46 @@ fn a_net_attribute_block_is_checked_for_syntax_like_any_other() {
         "a property still needs a value"
     );
 }
+
+#[test]
+fn drop_and_replace_parse_inside_a_machine_body() {
+    assert_eq!(
+        dump(
+            "machine \"b\" extends \"a\" {\n  drop object core0.atecc\n  replace object oled \
+             \"solomon.ssd1306\" { variant = \"ssd1312\" }\n  replace object rom \"rom\"\n}\n"
+        ),
+        "machine \"b\" {\n  drop object core0.atecc\n  replace object oled \"solomon.ssd1306\" \
+         { variant = \"ssd1312\" }\n  replace object rom \"rom\" {}\n}\n"
+    );
+    // Still ordinary words everywhere else: an object may be called `drop`.
+    assert_eq!(
+        dump("machine \"m\" { object drop \"x\" }\n"),
+        "machine \"m\" {\n  object drop \"x\" {}\n}\n"
+    );
+}
+
+#[test]
+fn drop_and_replace_are_refused_outside_a_machine_body() {
+    for text in [
+        "drop object atecc\n",
+        "replace object oled \"x\"\n",
+        "machine \"m\" { for i in 0..2 { drop object led$i } }\n",
+        "template t() { replace object oled \"x\" }\n",
+    ] {
+        let message = err(text);
+        assert!(
+            message.contains("only appears directly inside a `machine` block"),
+            "{text}: {message}"
+        );
+    }
+}
+
+#[test]
+fn drop_and_replace_say_what_they_act_on() {
+    let message = err("machine \"m\" { drop atecc }\n");
+    assert!(message.contains("expected `object`"), "{message}");
+    let message = err("machine \"m\" { replace object oled { a = 1 } }\n");
+    assert!(message.contains("quoted device class"), "{message}");
+    let message = err("machine \"m\" { drop object }\n");
+    assert!(message.starts_with("expected"), "{message}");
+}

@@ -588,6 +588,16 @@ fn shift_stmt(stmt: &mut Stmt, base: u32) {
             }
             s.span = shift(s.span, base);
         }
+        Stmt::Drop(s) => {
+            shift_path(&mut s.target, base);
+            s.span = shift(s.span, base);
+        }
+        Stmt::Replace(s) => {
+            shift_path(&mut s.target, base);
+            s.class.span = shift(s.class.span, base);
+            shift_props(&mut s.props, base);
+            s.span = shift(s.span, base);
+        }
     }
 }
 

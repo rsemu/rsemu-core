@@ -261,7 +261,7 @@ fn golden_unknown_keyword() {
     assert_eq!(
         render_error("machine \"nes\" {\n  objekt ram \"wram\" { size = 2K }\n}\n"),
         "\
-error: unknown statement `objekt`; expected one of `machine`, `param`, `osc`, `space`, `object`, `map`, `wire`, `threading`, `include`, `template`, `instance`, `for`
+error: unknown statement `objekt`; expected one of `machine`, `param`, `osc`, `space`, `object`, `map`, `wire`, `threading`, `include`, `template`, `instance`, `for`, `drop`, `replace`
  --> nes.machine:2:3
   |
 2 |   objekt ram \"wram\" { size = 2K }

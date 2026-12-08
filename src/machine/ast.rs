@@ -79,6 +79,12 @@ pub enum Stmt {
     Instance(InstanceStmt),
     /// `for i in 0..4 { … }`
     For(ForStmt),
+    /// `drop object atecc` — take an object its base declared out of a
+    /// machine that `extends` it, with every wire and map that touches it.
+    Drop(DropStmt),
+    /// `replace object oled "solomon.ssd1306" { … }` — redefine an object its
+    /// base declared, in place, keeping the base's wires and maps to it.
+    Replace(ReplaceStmt),
 }
 
 impl Stmt {
@@ -97,6 +103,8 @@ impl Stmt {
             Stmt::Template(s) => s.span,
             Stmt::Instance(s) => s.span,
             Stmt::For(s) => s.span,
+            Stmt::Drop(s) => s.span,
+            Stmt::Replace(s) => s.span,
         }
     }
 }
@@ -379,6 +387,43 @@ pub struct ForStmt {
     pub inclusive: bool,
     /// The body, stored unexpanded.
     pub body: Vec<Stmt>,
+    /// The whole statement.
+    pub span: Span,
+}
+
+/// `drop object atecc`
+///
+/// Only legal directly inside a `machine` block. It removes an object that
+/// something *before* it declared — in practice the base of a machine that
+/// `extends` another — together with every `wire` that has a pin on it and
+/// every `map` whose target is it or a region of it. The name is then free:
+/// the same block may declare a new object under it, with wires of its own.
+/// What the resolver does with it is written down in
+/// [`resolver`](mod@crate::machine::resolver).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropStmt {
+    /// The object being dropped, as its fully qualified name: `atecc`, or
+    /// `core0.cpu` for one a template instance declared.
+    pub target: Path,
+    /// The whole statement.
+    pub span: Span,
+}
+
+/// `replace object oled "solomon.ssd1306" { variant = "ssd1312" }`
+///
+/// Only legal directly inside a `machine` block. The object something before
+/// it declared is redefined where it stands — new class, new properties, the
+/// old ones discarded rather than merged — and every `wire` and `map` that
+/// named it now names the replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceStmt {
+    /// The object being replaced, as its fully qualified name.
+    pub target: Path,
+    /// The replacement's device class.
+    pub class: Spanned<String>,
+    /// The replacement's properties, in source order. Nothing is inherited
+    /// from the object it replaces.
+    pub props: Vec<Property>,
     /// The whole statement.
     pub span: Span,
 }
@@ -744,6 +789,18 @@ fn dump_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
                 dump_expr(&s.end)
             ));
             dump_body(&s.body, depth, out);
+        }
+        Stmt::Drop(s) => {
+            out.push_str(&format!("drop object {}\n", dump_path(&s.target)));
+        }
+        Stmt::Replace(s) => {
+            out.push_str(&format!(
+                "replace object {} {} ",
+                dump_path(&s.target),
+                quote(&s.class.node)
+            ));
+            dump_props(&s.props, out);
+            out.push('\n');
         }
     }
 }
