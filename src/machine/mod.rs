@@ -51,8 +51,8 @@
 //! # Example
 //!
 //! ```
-//! use rsemu::machine::resolver::ResolveOptions;
-//! use rsemu::machine::resolve_file;
+//! use rsemu_core::machine::resolver::ResolveOptions;
+//! use rsemu_core::machine::resolve_file;
 //!
 //! let text = r#"
 //! machine "nes" {
@@ -72,12 +72,11 @@
 //! let ppu = machine.objects[1].clock.expect("a clock");
 //! assert_eq!((cpu.div, ppu.div), (12, 4));
 //! assert_eq!(machine.wires[0].to.port, "nmi");
-//! # Ok::<(), rsemu::Error>(())
+//! # Ok::<(), rsemu_core::Error>(())
 //! ```
 
 pub mod ast;
 pub mod builtin;
-pub mod catalog;
 pub mod combinator;
 pub mod compose;
 pub mod diag;
@@ -86,7 +85,6 @@ pub mod lexer;
 // module is where a reader looks for it.
 #[allow(clippy::module_inception)]
 pub mod machine;
-pub mod migrate;
 pub mod parser;
 pub mod rational;
 pub mod realize;
@@ -103,7 +101,6 @@ pub use crate::machine::ast::SourceUnit;
 pub use crate::machine::compose::{BuiltinImage, Catalog, CatalogEntry, GeneratedFirmware};
 pub use crate::machine::diag::Diagnostic;
 pub use crate::machine::machine::Machine;
-pub use crate::machine::migrate::default_migrations;
 pub use crate::machine::parser::parse;
 pub use crate::machine::rational::Rational;
 pub use crate::machine::realize::{
@@ -261,7 +258,7 @@ impl BuildOptions {
         name: impl Into<alloc::string::String>,
         value: impl Into<alloc::string::String>,
     ) -> BuildOptions {
-        self.resolve = core::mem::take(&mut self.resolve).with_param(name, value);
+        self.resolve = ::core::mem::take(&mut self.resolve).with_param(name, value);
         self
     }
 }
@@ -285,8 +282,8 @@ impl BuildOptions {
 /// The machine keeps [`BuildOptions::migrations`] for [`Machine::load`].
 ///
 /// ```
-/// use rsemu::core::Registry;
-/// use rsemu::machine::{BuildOptions, build};
+/// use rsemu_core::Registry;
+/// use rsemu_core::machine::{BuildOptions, build};
 ///
 /// // No device features are enabled in this build, so the machine this
 /// // registry can assemble is one with no devices in it — which still has
@@ -300,7 +297,7 @@ impl BuildOptions {
 /// assert_eq!(machine.name(), "empty");
 /// assert_eq!(machine.spaces().len(), 1);
 /// assert!(machine.devices().is_empty());
-/// # Ok::<(), rsemu::Error>(())
+/// # Ok::<(), rsemu_core::Error>(())
 /// ```
 ///
 /// # Errors

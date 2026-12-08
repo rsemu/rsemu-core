@@ -1,7 +1,7 @@
 use super::*;
+use ::core::sync::atomic::{AtomicU32, Ordering};
 use alloc::string::ToString;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 #[test]
 fn a_wake_is_a_power_on_and_a_warm_reset_is_not() {

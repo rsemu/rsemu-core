@@ -623,8 +623,8 @@ impl Resolved {
 /// diagnostic renders against it whichever file it points into.
 ///
 /// ```
-/// use rsemu::machine::resolver::{ResolveOptions, resolve};
-/// use rsemu::machine::sources::{NoIncludes, SourceMap};
+/// use rsemu_core::machine::resolver::{ResolveOptions, resolve};
+/// use rsemu_core::machine::sources::{NoIncludes, SourceMap};
 ///
 /// let mut map = SourceMap::new();
 /// let root = map.add(
@@ -643,7 +643,7 @@ impl Resolved {
 /// // The CPU:PPU ratio is exact, and it is 3 whatever the crystal is.
 /// assert_eq!(machine.objects.len(), 2);
 /// assert_eq!(machine.wires.len(), 1);
-/// # Ok::<(), rsemu::Error>(())
+/// # Ok::<(), rsemu_core::Error>(())
 /// ```
 pub fn resolve(
     map: &mut SourceMap,
@@ -718,7 +718,7 @@ struct Resolver<'a> {
     /// be global: `template t(a) { instance i = t2(a = a + a) }` doubles its
     /// argument at every level, so a per-statement limit would not see the
     /// bomb until it had already been built.
-    nodes: core::cell::Cell<u32>,
+    nodes: ::core::cell::Cell<u32>,
 }
 
 /// A name bound to an expression, and where the binding came from.
@@ -780,7 +780,7 @@ impl<'a> Resolver<'a> {
             decls: BTreeMap::new(),
             produced: 0,
             barren: 0,
-            nodes: core::cell::Cell::new(0),
+            nodes: ::core::cell::Cell::new(0),
         }
     }
 
@@ -991,7 +991,7 @@ impl<'a> Resolver<'a> {
                     ),
                 ));
             };
-            if chain.iter().any(|m| core::ptr::eq(*m, found)) {
+            if chain.iter().any(|m| ::core::ptr::eq(*m, found)) {
                 return Err(Diagnostic::new(
                     base.span,
                     format!(

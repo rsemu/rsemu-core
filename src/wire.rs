@@ -104,11 +104,11 @@
 //! `core::sync::Mutex`.
 
 use crate::core::sync::Mutex;
+use ::core::fmt;
+use ::core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
 
 /// The state of a signal line.
 ///
@@ -565,7 +565,7 @@ pub trait WireSink: Send + Sync {
     /// delivery*) — which it may only when every sink on its nets is one of
     /// the fabric's own slave pins, and `Any` is how it recognises them
     /// without `core` learning what an SPI bus is.
-    fn as_any(&self) -> Option<&dyn core::any::Any> {
+    fn as_any(&self) -> Option<&dyn ::core::any::Any> {
         None
     }
 }

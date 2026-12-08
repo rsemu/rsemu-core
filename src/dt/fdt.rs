@@ -352,7 +352,7 @@ impl FdtNode {
     pub fn prop_str(&self, name: &str) -> Option<&str> {
         let bytes = self.prop(name)?;
         let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-        core::str::from_utf8(&bytes[..end]).ok()
+        ::core::str::from_utf8(&bytes[..end]).ok()
     }
 
     /// Property `name` as one big-endian cell.
@@ -480,7 +480,7 @@ impl FdtTree {
                         .iter()
                         .position(|b| *b == 0)
                         .ok_or_else(|| malformed("an unterminated node name"))?;
-                    let name = core::str::from_utf8(&rest[..len])
+                    let name = ::core::str::from_utf8(&rest[..len])
                         .map_err(|_| malformed("a node name is not UTF-8"))?;
                     stack.push(FdtNode::new(name));
                     at = (at + len + 1 + 3) & !3;
@@ -508,7 +508,7 @@ impl FdtTree {
                         .iter()
                         .position(|b| *b == 0)
                         .ok_or_else(|| malformed("an unterminated property name"))?;
-                    let name = core::str::from_utf8(&name_bytes[..end])
+                    let name = ::core::str::from_utf8(&name_bytes[..end])
                         .map_err(|_| malformed("a property name is not UTF-8"))?;
                     stack
                         .last_mut()
@@ -862,7 +862,7 @@ fn merge(into: &mut FdtNode, from: &FdtNode) {
 }
 
 /// The big-endian cell of `prop` at byte offset `at`, checked.
-fn cell_range(node: &FdtNode, prop: &str, at: usize) -> Result<core::ops::Range<usize>> {
+fn cell_range(node: &FdtNode, prop: &str, at: usize) -> Result<::core::ops::Range<usize>> {
     let len = node.prop(prop).map_or(0, <[u8]>::len);
     match at.checked_add(4) {
         Some(end) if end <= len => Ok(at..end),

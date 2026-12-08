@@ -113,8 +113,8 @@ use alloc::vec::Vec;
 
 use crate::core::clock::{ClockForest, DomainId, Rational as ClockRational};
 pub use crate::core::device::SinkPin;
-use core::any::Any;
-use core::fmt;
+use ::core::any::Any;
+use ::core::fmt;
 
 use crate::core::device::{
     CycleGate, Deferred, Device, DeviceClass, Export, ExportId, RealizeCtx, ResetKind,
@@ -964,8 +964,8 @@ pub(crate) fn realize_located(
     registry: &Registry,
     bindings: &Bindings,
     options: &RealizeOptions,
-) -> core::result::Result<Machine, (Error, Option<usize>)> {
-    let failed = core::cell::Cell::new(None);
+) -> ::core::result::Result<Machine, (Error, Option<usize>)> {
+    let failed = ::core::cell::Cell::new(None);
     Realizer::new(machine, registry, bindings, options, &failed)
         .run()
         .map_err(|e| (e, failed.get()))
@@ -1034,7 +1034,7 @@ struct Realizer<'a> {
     machine_objects: Arc<HostObjects>,
     /// Set to the index of the object whose constructor failed, for
     /// [`realize_located`].
-    failed: &'a core::cell::Cell<Option<usize>>,
+    failed: &'a ::core::cell::Cell<Option<usize>>,
 }
 
 impl<'a> Realizer<'a> {
@@ -1043,7 +1043,7 @@ impl<'a> Realizer<'a> {
         registry: &'a Registry,
         bindings: &'a Bindings,
         options: &'a RealizeOptions,
-        failed: &'a core::cell::Cell<Option<usize>>,
+        failed: &'a ::core::cell::Cell<Option<usize>>,
     ) -> Realizer<'a> {
         Realizer {
             failed,
@@ -1098,7 +1098,7 @@ impl<'a> Realizer<'a> {
     fn assemble(&mut self) -> Result<Machine> {
         self.realize_devices()?;
         let mut spaces = self.map_regions()?;
-        let shared: Vec<(String, Arc<AddressSpace>)> = core::mem::take(&mut spaces)
+        let shared: Vec<(String, Arc<AddressSpace>)> = ::core::mem::take(&mut spaces)
             .into_iter()
             .map(|(name, space)| (name, space.into_shared()))
             .collect();
@@ -1116,7 +1116,7 @@ impl<'a> Realizer<'a> {
         if let Some(quantum) = self.options.quantum.or(self.machine.quantum) {
             config.quantum = quantum;
         }
-        let mut sched = Scheduler::new(core::mem::take(&mut self.forest), config);
+        let mut sched = Scheduler::new(::core::mem::take(&mut self.forest), config);
         // `ThreadingMode::Accel` reads a round's elapsed virtual time off an
         // injected `core::sched::HostClock` and has **no other source of
         // it**: a machine realized in that mode with no clock fails
@@ -1145,8 +1145,8 @@ impl<'a> Realizer<'a> {
             devices,
             nets,
             sweep,
-            shape: core::mem::take(&mut self.shape),
-            deferred: core::mem::take(&mut self.deferred),
+            shape: ::core::mem::take(&mut self.shape),
+            deferred: ::core::mem::take(&mut self.deferred),
             reset_request: crate::core::device::MachineReset::open(&self.machine_objects).ok(),
         });
         // A machine is born cold, and the sweep that follows a reset is what
@@ -1564,7 +1564,7 @@ impl<'a> Realizer<'a> {
     // -- the memory map ----------------------------------------------------
 
     fn map_regions(&mut self) -> Result<Vec<(String, AddressSpace)>> {
-        let spaces = core::mem::take(&mut self.spaces);
+        let spaces = ::core::mem::take(&mut self.spaces);
         // Built in statement order, then applied one space at a time. Two
         // passes rather than one because a topology guard is where a batch of
         // maps becomes a single flatten, and two guards at once is a lock-order
@@ -1648,14 +1648,14 @@ impl<'a> Realizer<'a> {
             MapTarget::Region { .. } => {
                 let region = self.base_region(target, at)?;
                 match size.cmp(&region.len()) {
-                    core::cmp::Ordering::Equal => Ok(region),
-                    core::cmp::Ordering::Less => Ok(Arc::new(Region::alias(
+                    ::core::cmp::Ordering::Equal => Ok(region),
+                    ::core::cmp::Ordering::Less => Ok(Arc::new(Region::alias(
                         format!("{}[{size:#x}]", region.name()),
                         region,
                         0,
                         size,
                     )?)),
-                    core::cmp::Ordering::Greater => Err(config(
+                    ::core::cmp::Ordering::Greater => Err(config(
                         at.to_string(),
                         format!(
                             "`{}` is {:#x} bytes but the mapping is {size:#x}; use mirror() to \
@@ -2094,7 +2094,7 @@ impl<'a> Realizer<'a> {
             let Some(pin) = pins.lookup(wire.from.object, &wire.from.port) else {
                 continue;
             };
-            if core::mem::replace(&mut seen[pin], true) {
+            if ::core::mem::replace(&mut seen[pin], true) {
                 continue;
             }
             out.push(PinRef {

@@ -270,10 +270,10 @@
 //! `load`, where a fault has nowhere to go, and would fail in the unsafe
 //! direction if the mapping had changed since.
 
+use ::core::fmt;
+use ::core::sync::atomic::{AtomicU64, Ordering};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::AddressSpace;
 

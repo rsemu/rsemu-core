@@ -21,11 +21,11 @@
 //! that the same workload reaches the same state hash with tracing installed
 //! and without, which is exactly the assertion a wrong default variant fails.
 
+use ::core::any::Any;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::any::Any;
 
 use crate::core::error::Result;
 use crate::core::hosts::{Captured, HostKind, HostObjects};
@@ -86,7 +86,7 @@ impl TraceHook {
 ///
 /// # Errors
 ///
-/// [`Error::Config`](crate::Error::Config) if something else has already
+/// [`Error::Config`](crate::core::Error::Config) if something else has already
 /// claimed this build's capture table under `class`.
 pub fn capture<T, F>(options: &mut BuildOptions, class: &'static str, make: F) -> Result<()>
 where

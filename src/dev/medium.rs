@@ -67,11 +67,11 @@
 //! `dev::amiga::floppy::Floppy`, `dev::sd::slots::Slot`) still exist and still
 //! do what they did; what they no longer do is *be the only route*.
 
+use ::core::any::Any;
+use ::core::fmt;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::any::Any;
-use core::fmt;
 
 use crate::core::device::{Export, ExportId};
 use crate::core::error::{BusError, Error, Result};

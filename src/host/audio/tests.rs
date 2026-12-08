@@ -216,7 +216,7 @@ fn stereo_channels_stay_apart() {
     let info = StreamInfo::new(96_000, 1, 2, SampleFormat::S16);
     let mut resampler = Resampler::new(info, 48_000);
     assert_eq!(resampler.channels(), 2);
-    let input: Vec<i16> = core::iter::repeat_n([10_000i16, -10_000], 64)
+    let input: Vec<i16> = ::core::iter::repeat_n([10_000i16, -10_000], 64)
         .flatten()
         .collect();
     let mut out = AudioBuffer::new(SampleFormat::S16, 2);

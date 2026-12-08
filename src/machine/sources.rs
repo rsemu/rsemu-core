@@ -55,13 +55,13 @@ struct Entry {
 /// it. Bases only ever grow, so [`SourceMap::locate`] is a binary search.
 ///
 /// ```
-/// use rsemu::machine::sources::SourceMap;
+/// use rsemu_core::machine::sources::SourceMap;
 ///
 /// let mut map = SourceMap::new();
 /// let root = map.add("nes.machine", "machine \"nes\" {}\n")?;
 /// let unit = map.parse(root)?;
 /// assert_eq!(unit.stmts.len(), 1);
-/// # Ok::<(), rsemu::machine::Diagnostic>(())
+/// # Ok::<(), rsemu_core::machine::Diagnostic>(())
 /// ```
 #[derive(Debug, Default)]
 pub struct SourceMap {

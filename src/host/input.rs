@@ -70,19 +70,19 @@
 //! so a wasm embedder and a deterministic test get the same path a VNC server
 //! gets. Only the thing *producing* the events needs an operating system.
 
+use ::core::fmt;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt;
 
-use core::sync::atomic::{AtomicU16, Ordering};
+use ::core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::core::error::Result;
 use crate::core::hosts::{HostKind, HostObjects};
 use crate::core::record::{Channel, InputSink as RecordSink};
 use crate::core::sync::{LockRank, Mutex};
 
-use super::chardev::CharPort;
+use crate::host::chardev::CharPort;
 use crate::machine::BuildOptions;
 
 // ---------------------------------------------------------------------------
@@ -1026,12 +1026,6 @@ pub fn install_hooks(hooks: &[InputHook], options: &mut BuildOptions) -> Result<
 pub fn open_sinks(hooks: &[InputHook], hosts: &HostObjects) -> Vec<Arc<dyn InputSink>> {
     hooks.iter().filter_map(|hook| (hook.open)(hosts)).collect()
 }
-
-// The console pads, the USB mouse and the input adapters under their old
-// names: the umbrella's compatibility surface over the families, not part of
-// the seam.
-mod compat;
-pub use crate::host::input::compat::*;
 
 #[cfg(test)]
 mod tests;

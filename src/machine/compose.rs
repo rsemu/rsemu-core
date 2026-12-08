@@ -173,7 +173,7 @@ impl Hooks {
 /// What one build can emulate, assembled family by family.
 ///
 /// ```
-/// use rsemu::machine::{Catalog, CatalogEntry};
+/// use rsemu_core::machine::{Catalog, CatalogEntry};
 ///
 /// static TINY: CatalogEntry = CatalogEntry {
 ///     name: "tiny",
@@ -198,7 +198,7 @@ impl Hooks {
 /// assert_eq!(runs, 1);
 /// let (machine, _hosts) = catalog.build("tiny", &[])?;
 /// assert_eq!(machine.name(), "tiny");
-/// # Ok::<(), rsemu::Error>(())
+/// # Ok::<(), rsemu_core::Error>(())
 /// ```
 #[derive(Debug)]
 pub struct Catalog {
@@ -501,7 +501,7 @@ impl Catalog {
             .hooks
             .gdb_arches
             .iter()
-            .any(|a| core::ptr::eq(*a, arch))
+            .any(|a| ::core::ptr::eq(*a, arch))
         {
             self.hooks.gdb_arches.push(arch);
         }

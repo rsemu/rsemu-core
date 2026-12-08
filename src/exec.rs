@@ -167,8 +167,8 @@ impl ExitReason {
     }
 }
 
-impl core::fmt::Display for ExitReason {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ::core::fmt::Display for ExitReason {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         match self.name() {
             Some(name) => f.write_str(name),
             None => write!(f, "exit reason #{}", self.0),
@@ -427,7 +427,7 @@ impl Run {
 /// mutability (`ROADMAP.md` §0). `Debug` is a supertrait for the same reason
 /// [`CharDevice`](crate::host::chardev::CharDevice) has one — anything holding
 /// a collection of these has to be able to derive its own.
-pub trait ExitingCore: Send + Sync + core::fmt::Debug {
+pub trait ExitingCore: Send + Sync + ::core::fmt::Debug {
     /// Which reasons currently leave the core.
     fn exit_mask(&self) -> ExitMask;
 

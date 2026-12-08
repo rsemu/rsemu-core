@@ -172,7 +172,7 @@ impl Parser {
 
     /// Whether the current token is of this kind, ignoring any payload.
     fn at(&self, kind: &TokenKind) -> bool {
-        core::mem::discriminant(&self.cur().kind) == core::mem::discriminant(kind)
+        ::core::mem::discriminant(&self.cur().kind) == ::core::mem::discriminant(kind)
     }
 
     fn eat(&mut self, kind: &TokenKind) -> bool {

@@ -1,10 +1,10 @@
 //! Crate-wide error and result types.
 
+use ::core::fmt;
 use alloc::string::String;
-use core::fmt;
 
 /// The result type used throughout rsemu.
-pub type Result<T> = core::result::Result<T, Error>;
+pub type Result<T> = ::core::result::Result<T, Error>;
 
 /// Everything that can go wrong, from config parsing to a guest bus fault.
 ///

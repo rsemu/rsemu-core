@@ -14,7 +14,7 @@
 //! Every operation is checked. A machine file is untrusted input, so overflow
 //! is an error to report, never a panic and never a wrap.
 
-use core::fmt;
+use ::core::fmt;
 
 /// A rational number in lowest terms, with a strictly positive denominator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

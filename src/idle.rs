@@ -357,7 +357,7 @@ struct Record<S> {
     registers: Vec<Restore>,
     /// The RAM it wrote, as runs of adjacent bytes: an address and a range
     /// of `bytes`, what the run held.
-    ram: Vec<(u64, core::ops::Range<usize>)>,
+    ram: Vec<(u64, ::core::ops::Range<usize>)>,
     bytes: Vec<u8>,
     flags: u8,
     /// The addresses its instructions were fetched from, `[lo, hi)`.

@@ -45,7 +45,7 @@
 //! # Example
 //!
 //! ```
-//! use rsemu::host::display::{PixelFormat, Surface};
+//! use rsemu_core::host::display::{PixelFormat, Surface};
 //!
 //! let mut surface = Surface::new(PixelFormat::RGBA8888, 4, 2);
 //! surface.fill([0, 0, 0]);
@@ -85,24 +85,13 @@
 //! `u64` as `CLAUDE.md` requires, and are converted to `usize` only where the
 //! buffer is actually indexed.
 
-// The adapters under their old `host::display::<name>` paths: the umbrella's
-// compatibility surface over the families, not part of the seam.
-mod compat;
-// Empty in a build with no display family, which is what the allow is for.
-#[allow(unused_imports, unreachable_pub)]
-pub use crate::host::display::compat::*;
-
-#[cfg(feature = "display-png")]
-#[cfg_attr(docsrs, doc(cfg(feature = "display-png")))]
-pub mod png;
-
 #[cfg(test)]
 mod tests;
 
+use ::core::fmt;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt;
 
 use crate::core::error::Result;
 use crate::core::hosts::HostObjects;

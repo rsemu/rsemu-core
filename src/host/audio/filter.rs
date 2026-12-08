@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 use super::{Pole, PoleKind, StreamInfo};
 
 /// τ = 2π, to the precision an `f64` holds. The one constant in the module.
-const TAU: f64 = core::f64::consts::TAU;
+const TAU: f64 = ::core::f64::consts::TAU;
 
 /// One first-order section, with its state.
 #[derive(Debug, Clone, Copy, PartialEq)]

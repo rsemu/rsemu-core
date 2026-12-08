@@ -27,12 +27,12 @@
 //! it, and *then* act outward — or push the action onto a [`Deferred`] queue and
 //! let the caller run it once your handler has returned. See [`Deferred`].
 
+use ::core::any::Any;
+use ::core::fmt;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::any::Any;
-use core::fmt;
 
 use crate::core::clock::ClockControl;
 use crate::core::error::{Error, Result};
@@ -1414,7 +1414,7 @@ impl Deferred {
         // Not a `for` over `actions`: an action may push more, and those must
         // run in this drain rather than being stranded until the next one.
         while !self.actions.is_empty() {
-            let batch = core::mem::take(&mut self.actions);
+            let batch = ::core::mem::take(&mut self.actions);
             for action in batch {
                 action();
                 ran += 1;
@@ -1526,7 +1526,7 @@ impl MachineReset {
     /// The scoped resets owed, clearing them. The machine's side; see
     /// [`request_scope`](MachineReset::request_scope).
     pub fn take_scopes(&self) -> Vec<String> {
-        core::mem::take(&mut *self.scopes.lock())
+        ::core::mem::take(&mut *self.scopes.lock())
     }
 
     /// The reset owed, clearing it. The machine's side.

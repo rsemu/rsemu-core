@@ -8,7 +8,7 @@ use crate::core::sync::Mutex;
 use crate::core::value::Width;
 use crate::core::wire::{Drive, FanIn, Level, Resolve, WireSink};
 use crate::machine::{BuildOptions, build};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use ::core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 // -----------------------------------------------------------------
 // test.ram — memory, and the region a `map` statement names

@@ -61,7 +61,7 @@ use super::{
     AddressSpace, EntryKind, FlatTarget, MemAttrs, MemResult, Perms, RamStore, RomStore, SpaceView,
 };
 use crate::core::value::{Endian, Width};
-use core::sync::atomic::Ordering;
+use ::core::sync::atomic::Ordering;
 
 /// The memory behind a [`DirectSpan`].
 #[derive(Debug, Clone)]

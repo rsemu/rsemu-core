@@ -306,8 +306,8 @@
 //!
 //! [`ThreadingMode::Deterministic`]: crate::core::sched::ThreadingMode::Deterministic
 
-use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use ::core::fmt;
+use ::core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::core::sync::{LockRank, Mutex, MutexGuard, fence};
 
@@ -403,7 +403,7 @@ impl BusLock {
                     _inner: inner,
                 };
             }
-            core::hint::spin_loop();
+            ::core::hint::spin_loop();
         }
         let inner = self.inner.lock();
         self.claim();

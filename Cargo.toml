@@ -1,0 +1,189 @@
+[package]
+name          = "rsemu-core"
+version       = "0.1.0"
+edition       = "2024"
+# The floor rsemu holds to (its Cargo.toml says why); CI builds on it.
+rust-version  = "1.91"
+authors       = ["Karpeles Lab Inc."]
+license       = "MIT"
+description   = "The rsemu emulator framework: address spaces, clocks, scheduler, wires, devices, snapshots, the machine-description language and the composable catalog"
+repository    = "https://github.com/rsemu/rsemu-core"
+homepage      = "https://github.com/rsemu/rsemu"
+readme        = "README.md"
+keywords      = ["emulator", "emulation", "no_std"]
+categories    = ["emulators", "no-std"]
+# What ships is what a dependent compiles: `src/` and the files it
+# `include_str!`s. Tests, docs, scripts and CI stay in the repository, and so
+# do the in-tree unit-test files, which only `cfg(test)` declares.
+exclude = [
+    "/.github",
+    "/docs",
+    "/scripts",
+    "/tests",
+    "/fuzz",
+    "/benches",
+    "/CLAUDE.md",
+    "/release-plz.toml",
+    "/CHANGELOG.md",
+    "/src/**/tests.rs",
+    "/src/**/tests/",
+    "/src/**/tests_*.rs",
+    "/src/**/*tests.rs",
+    "/src/**/conformance.rs",
+    "/machines/tests",
+]
+
+[dependencies]
+
+[features]
+# `std` is a default feature, as in rsemu: `--no-default-features` is the
+# `no_std` build. A dependent names exactly the components it wants; every
+# component feature has the same name as in rsemu, and a name that belongs to
+# another rsemu crate is forwarded to it (docs/split/design.md §3).
+default = ["std"]
+
+# The flattened device tree *format* (src/core/dt/fdt.rs, re-exported as `dev::fdt`): the encoder of chapter 5
+# of the Devicetree Specification v0.4 -- the header, the memory reservation
+# block, the begin/property/end token stream and the interned strings block.
+# About four hundred lines, `no_std + alloc`, no `unsafe`, no dependencies.
+#
+# The *format* and the *generator* are different things and only the first is
+# shared. Chapter 5 describes a container that names no architecture, so one
+# encoder serves every board; deciding which nodes go in it is the board's
+# business, and `dev::riscv::dt` and `dev::arm::dt` are two different documents
+# -- one-cell interrupts out of a PLIC and a `/soc` wrapper against three-cell
+# interrupts out of a GIC and a `psci` node -- that happen to share a container.
+# Both `dev-riscv` and `dev-arm` depend on this; neither depends on the other.
+# The module itself is part of `core` (with the seams a device publishes its
+# node through, `core::dt::{riscv,arm}`), so this feature only gates the
+# `dev::fdt` path.
+dev-fdt = []
+
+# What a drive's platter *is* (src/dev/medium.rs): the `Medium` trait -- capacity,
+# bytes by offset, flush, read-only, and a snapshot policy -- plus the media slot
+# a run installs one into, which is the other half of `--drive hd0=disk.qcow2`.
+# About four hundred lines and no dependencies.
+#
+# Its own feature because it belongs to no one device. An ATA drive, an NVMe
+# namespace and a `virtio.blk` all store their bytes behind it, and it used to
+# live under `dev/ata`, so a `riscv-virt` build linked the whole ATA command set
+# to name a trait, three functions and a three-valued enum. `no_std + alloc`; the
+# `std` half -- a host file through `fstool` -- is `dev-blk`, on the other side of
+# this seam, which is the arrangement that keeps the devices `no_std`.
+dev-medium = []
+
+# The name `dev-pc`, which `rsemu-dev-pc` owns: a flag here, because the code
+# here checks it; `rsemu-dev-pc` turns it on in this crate where it depends on it.
+dev-pc = ["dev-medium"]
+
+# The name `display-png`, which `rsemu-host` owns: a flag here, because the code
+# here checks it; `rsemu-host` turns it on in this crate where it depends on it.
+display-png = ["std"]
+
+# Guest RAM read, written and cleared a machine word at a time
+# (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
+# access instead of a loop over byte cells, a fill or a burst copy goes by
+# words, and under `ThreadingMode::Parallel` an aligned store is never seen in
+# pieces. It is the one use of the RAM fast path's `unsafe` allowance — two
+# reborrows of the byte cells as wider atomics, in one private module — so it
+# is a labelled feature rather than a silent one: on in the binary's defaults,
+# off in the library's baseline, where the store is the safe byte loop and
+# costs roughly twice as much per aligned access. `core/` still always
+# compiles; this gates an implementation inside it, not the module.
+ram-wide = []
+
+# Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
+# every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
+std = []
+
+# The test fixtures one family's tests borrow from another's
+# (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
+# CPU core's exception-count tests hold, the x86 core's protected-mode harness
+# (`cpu::x86::testkit`), on which the PC family runs a real local APIC, and
+# the Armv7-M lift-against-interpreter lockstep harness
+# (`cpu::arm::v7m::liftdiff`), behind which the STM32 family puts its
+# firewall. Each is `#[doc(hidden)]` and is not API. In this one crate the
+# tests reach them under `cfg(test)` anyway; once the families are crates,
+# a family enables this on its dependency's `[dev-dependencies]` entry. No
+# dependency, no `std`, nothing in a shipped build.
+test-support = []
+
+# Tracing and profiling output (src/core/trace.rs, src/host/trace.rs): what a
+# run *did*, as a two-column table of named counters — scheduler rounds and how
+# long each was, per-processor block entries, chaining, translations and
+# retired-versus-interpreted instructions, and per-clock-domain tick totals.
+# `rsemu run <machine> --trace all=run.trace` is the whole surface
+# (ROADMAP.md phase 9, "tracing/profiling output"; docs/testing/tracing.md).
+#
+# It exists because the tree kept needing exactly this and improvising it: the
+# figures `docs/platforms/pc64.md` and `docs/testing/long-run.md` quote — "982
+# 618 of 1 220 450 block entries in a guest second are chained", "99.3% retire
+# inside a translated block" — were read out of a debugger by hand, from
+# counters that already existed and had no way out of the process. This is that
+# way out.
+#
+# **A feature and not always-on, because the gate is compile time.** With it
+# off, every function in `core::trace` has an empty body and the hooks vanish,
+# so the block-entry and store paths carry zero instructions for it; with it on
+# and nothing enabled, a hook is one relaxed load and a not-taken branch. That
+# is the trade CLAUDE.md's "near-free when off" asks for, made explicit rather
+# than hoped for. No `std`: the counter core and the text rendering are
+# `no_std + alloc`, so a wasm embedder gets a trace too; only the part that
+# writes a *file* needs `std`, and that is `host::trace`, already inside
+# `host/`. Adds no dependency — the format is written by hand, in two columns,
+# for the same reason the CLI parses its own arguments.
+trace = []
+
+# Declares that this wasm build has threads, so `core::sync` selects its
+# threaded backend (`native_std`) instead of `single`. Inert off wasm: on every
+# other target the threaded backend is selected already, so enabling this
+# changes nothing there and the feature sweep is unaffected.
+#
+# **It has to be declared, because stable rustc cannot detect it.**
+# `wasm32-wasip1` and `wasm32-wasip1-threads` are `cfg`-identical — verified,
+# not assumed:
+#
+#   $ rustc --print cfg --target wasm32-wasip1         | sort > a
+#   $ rustc --print cfg --target wasm32-wasip1-threads | sort > b
+#   $ diff a b        # no output
+#
+# `target_feature = "atomics"` is unstable, so stable never emits that cfg (it
+# warns and omits it even for `-C target-feature=+atomics`), and
+# `target_has_atomic = "ptr"` is set on every wasm32 target because it describes
+# how atomics lower, not whether the host has a second thread. A build script
+# reading `TARGET` would separate the two WASI triples and would *not* separate
+# the threaded browser build from the non-threaded one — same triple,
+# `wasm32-unknown-unknown` — so it would solve half the problem and leave this
+# feature needed anyway. One mechanism, both configurations.
+#
+# Getting it wrong is degradation, not breakage, and that is deliberate:
+# `native_std::Pool::new` probes by spawning, and a target that refuses hands
+# back a pool with zero workers that runs jobs inline — exactly what `single`
+# does. `core::sync`'s `a_threaded_wasm_host_must_not_be_running_single` catches
+# the other direction, a threaded host built without this feature, in CI.
+#
+#   cargo test --target wasm32-wasip1-threads --no-default-features \
+#       --features std,wasm-threads
+wasm-threads = ["std"]
+
+[lints.rust]
+# Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
+unsafe_code       = "deny"
+missing_docs      = "warn"
+unreachable_pub   = "warn"
+
+[lints.clippy]
+# Guest arithmetic wraps by definition, so the intent is spelled out at every
+# site rather than inherited from the build profile.
+arithmetic_side_effects = "allow"
+
+# See rsemu's Cargo.toml: full DWARF makes the test binaries enormous.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

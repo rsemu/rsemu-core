@@ -19,7 +19,7 @@
 //! # Example
 //!
 //! ```
-//! use rsemu::host::audio::{AudioBuffer, SampleFormat, StreamInfo, wav};
+//! use rsemu_core::host::audio::{AudioBuffer, SampleFormat, StreamInfo, wav};
 //!
 //! let info = StreamInfo::new(44_100, 1, 1, SampleFormat::S16);
 //! let mut queue = AudioBuffer::new(SampleFormat::S16, 1);

@@ -3,7 +3,7 @@
 
 use crate::core::error::BusError;
 use crate::core::value::{Endian, Width};
-use core::fmt;
+use ::core::fmt;
 
 /// The result of a guest access.
 ///
@@ -12,7 +12,7 @@ use core::fmt;
 /// *before* any side effect or partial transfer; the dispatcher downgrades a
 /// late one to [`BusError::BadAccess`] rather than re-running a half-completed
 /// access.
-pub type MemResult<T = ()> = core::result::Result<T, BusError>;
+pub type MemResult<T = ()> = ::core::result::Result<T, BusError>;
 
 /// The terms on which a mapping answers: which directions of access it
 /// permits.

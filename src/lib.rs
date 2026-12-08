@@ -39,7 +39,44 @@
 //! device needs, so the machine layer hands those over afterwards through its
 //! own `Instance::bind`.
 
-pub mod build;
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+extern crate alloc;
+
+// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
+// moved out of the rsemu monolith and still names `crate::core::…`,
+// `crate::dev::…` and so on; these resolve those paths to the crates that
+// hold them now. Transitional: the paths can be rewritten to the direct form
+// at leisure.
+#[allow(unused_imports)]
+use crate as core;
+
+pub mod machine;
+
+/// The host seams devices implement or call: character devices, the host
+/// clock, the signal disposition, and the display, audio and input traits
+/// with their hook types. The frontends that drive them are `rsemu-host`.
+pub mod host {
+    pub mod audio;
+    pub mod chardev;
+    #[cfg(feature = "std")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+    pub mod clock;
+    pub mod display;
+    pub mod input;
+    #[cfg(feature = "std")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+    pub mod signal;
+}
+
+/// Devices whose code is the framework's: the removable-medium seam.
+pub mod dev {
+    #[cfg(feature = "dev-medium")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "dev-medium")))]
+    pub mod medium;
+}
+
 pub mod clock;
 pub mod debug;
 pub mod device;

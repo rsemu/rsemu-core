@@ -1232,7 +1232,8 @@ impl AccessCache {
     /// cache last saw. The check every access is linearised at.
     #[inline(always)]
     fn validate(&mut self, space: &AddressSpace) {
-        if self.generation != space.generation() || self.space != core::ptr::from_ref(space).addr()
+        if self.generation != space.generation()
+            || self.space != ::core::ptr::from_ref(space).addr()
         {
             self.refill(space);
         }
@@ -1248,7 +1249,7 @@ impl AccessCache {
                 self.held = map.spans.iter().map(|s| s.store.clone()).collect();
                 self.map = Some(map);
                 self.generation = generation;
-                self.space = core::ptr::from_ref(space).addr();
+                self.space = ::core::ptr::from_ref(space).addr();
             }
             // Mid-retopology: nothing consistent to keep. The access goes to
             // the space, which answers `Retry`, and the next one asks again.

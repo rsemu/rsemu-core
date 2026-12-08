@@ -13,7 +13,7 @@
 //! API, whereas a machine assembled at runtime needs a mutable table.
 //!
 //! ```
-//! # use rsemu::core::registry::Registry;
+//! # use rsemu_core::registry::Registry;
 //! let reg = Registry::new();
 //! assert!(reg.get("pci.nvme").is_none()); // no device features in this build
 //! ```

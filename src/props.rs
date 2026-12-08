@@ -42,7 +42,7 @@
 //! # Example
 //!
 //! ```
-//! use rsemu::core::props::{Props, Reader, Value};
+//! use rsemu_core::props::{Props, Reader, Value};
 //!
 //! let props = Props::new()
 //!     .with("size", Value::Size(2 * 1024))
@@ -55,7 +55,7 @@
 //! r.finish()?; // nothing left over, so no typo
 //!
 //! assert_eq!((size, ro, fill), (2048, true, 0));
-//! # Ok::<(), rsemu::Error>(())
+//! # Ok::<(), rsemu_core::Error>(())
 //! ```
 //!
 //! # Types borrowed from modules that do not exist yet
@@ -65,13 +65,13 @@
 //! will be narrowed when that type lands; the accessor names already say
 //! "addr" so the change is local to this file.
 
+use ::core::fmt;
+use ::core::ops::RangeInclusive;
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt;
-use core::ops::RangeInclusive;
 
 use crate::core::error::{Error, Result};
 use crate::core::hosts::{HostKind, HostObjects};
@@ -983,7 +983,7 @@ fn parse_unsigned(text: &str, what: &str) -> Result<u64> {
 /// rejected rather than wrapped.
 ///
 /// ```
-/// use rsemu::core::props::parse_uint;
+/// use rsemu_core::props::parse_uint;
 /// assert_eq!(parse_uint("0xdead_beef").unwrap(), 0xdead_beef);
 /// assert_eq!(parse_uint("0b1010").unwrap(), 10);
 /// assert_eq!(parse_uint("0o755").unwrap(), 0o755);
@@ -1064,7 +1064,7 @@ pub fn parse_bool(text: &str) -> Result<bool> {
 /// A product that does not fit in a `u64` is an error, never a wrap.
 ///
 /// ```
-/// use rsemu::core::props::parse_size;
+/// use rsemu_core::props::parse_size;
 /// assert_eq!(parse_size("2K").unwrap(), 2048);
 /// assert_eq!(parse_size("1KiB").unwrap(), 1024);
 /// assert_eq!(parse_size("512M").unwrap(), 512 * 1024 * 1024);
@@ -1131,7 +1131,7 @@ fn size_multiplier(orig: &str, suffix: &str) -> Result<u64> {
 /// becomes a 10-millisecond one.
 ///
 /// ```
-/// use rsemu::core::props::parse_duration;
+/// use rsemu_core::props::parse_duration;
 /// assert_eq!(parse_duration("10ms").unwrap().as_nanos(), 10_000_000);
 /// assert_eq!(parse_duration("1h30m").unwrap().as_secs(), 5400);
 /// assert!(parse_duration("10").is_err()); // no unit
@@ -1517,7 +1517,7 @@ impl Props {
     /// name.
     pub fn host<T, F>(&self, kind: HostKind, name: &str, make: F) -> Result<Arc<T>>
     where
-        T: core::any::Any + Send + Sync,
+        T: ::core::any::Any + Send + Sync,
         F: FnOnce() -> T,
     {
         match &self.hosts {
@@ -1568,7 +1568,7 @@ impl Props {
     /// As [`Props::host`].
     pub fn machine_host<T, F>(&self, kind: HostKind, name: &str, make: F) -> Result<Arc<T>>
     where
-        T: core::any::Any + Send + Sync,
+        T: ::core::any::Any + Send + Sync,
         F: FnOnce() -> T,
     {
         match self.machine_objects() {
@@ -1606,8 +1606,8 @@ impl IntoIterator for Props {
 
 impl<'a> IntoIterator for &'a Props {
     type Item = (&'a str, &'a Value);
-    type IntoIter = core::iter::Map<
-        core::slice::Iter<'a, (String, Value)>,
+    type IntoIter = ::core::iter::Map<
+        ::core::slice::Iter<'a, (String, Value)>,
         fn(&'a (String, Value)) -> (&'a str, &'a Value),
     >;
     fn into_iter(self) -> Self::IntoIter {
@@ -1630,14 +1630,14 @@ impl<'a> IntoIterator for &'a Props {
 /// errors worth raising at construction time rather than at 3 a.m.
 ///
 /// ```
-/// use rsemu::core::props::{Props, Reader, Value};
+/// use rsemu_core::props::{Props, Reader, Value};
 ///
 /// let props = Props::new().with("siez", Value::Size(1024));
 /// let mut r = Reader::new(&props);
 /// let _ = r.or("size", 4096u64)?;
 /// let err = r.finish().unwrap_err().to_string();
 /// assert!(err.contains("did you mean `size`?"), "{err}");
-/// # Ok::<(), rsemu::Error>(())
+/// # Ok::<(), rsemu_core::Error>(())
 /// ```
 #[derive(Debug)]
 pub struct Reader<'a> {
@@ -1989,7 +1989,7 @@ pub fn check_enum<'a>(prop: &str, value: &'a str, allowed: &[&str]) -> Result<&'
 /// was never going to work is worse than saying nothing.
 ///
 /// ```
-/// # use rsemu::core::props::suggest;
+/// # use rsemu_core::props::suggest;
 /// assert_eq!(suggest("siez", &["size", "base"]), Some("size"));
 /// assert_eq!(suggest("completely-different", &["size", "base"]), None);
 /// ```

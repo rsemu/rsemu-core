@@ -180,8 +180,8 @@ pub struct Publications {
     entries: Mutex<Vec<Entry>>,
 }
 
-impl core::fmt::Debug for Publications {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ::core::fmt::Debug for Publications {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         // A `DtSource` has no `Debug` — it is a device's register block — so
         // the count is what a reader can be told.
         match self.entries.try_lock() {

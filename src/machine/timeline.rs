@@ -168,10 +168,10 @@
 //!
 //! ```no_run
 //! # use std::sync::Arc;
-//! # use rsemu::core::clock::GlobalTime;
-//! # use rsemu::core::record::Recorder;
-//! # use rsemu::machine::{Machine, Timeline};
-//! # fn demo(machine: &mut Machine) -> rsemu::Result<()> {
+//! # use rsemu_core::clock::GlobalTime;
+//! # use rsemu_core::record::Recorder;
+//! # use rsemu_core::machine::{Machine, Timeline};
+//! # fn demo(machine: &mut Machine) -> rsemu_core::Result<()> {
 //! let recorder = Arc::new(Recorder::recording());
 //! machine.set_recorder(Arc::clone(&recorder))?;
 //!

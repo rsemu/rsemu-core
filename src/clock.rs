@@ -64,9 +64,9 @@
 //! history and so the whole tree stays exactly consistent. The global timeline
 //! is *derived* and can always be recomputed from the counters.
 
+use ::core::fmt;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt;
 
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 
@@ -272,13 +272,13 @@ impl Rational {
 }
 
 impl PartialOrd for Rational {
-    fn partial_cmp(&self, other: &Rational) -> Option<core::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Rational) -> Option<::core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Rational {
-    fn cmp(&self, other: &Rational) -> core::cmp::Ordering {
+    fn cmp(&self, other: &Rational) -> ::core::cmp::Ordering {
         // u64 × u64 always fits in a u128, so the comparison is exact.
         let a = (self.num as u128) * (other.den as u128);
         let b = (other.num as u128) * (self.den as u128);
@@ -529,7 +529,7 @@ impl From<ClockError> for crate::core::Error {
 }
 
 /// Shorthand for a fallible clock operation.
-pub type ClockResult<T> = core::result::Result<T, ClockError>;
+pub type ClockResult<T> = ::core::result::Result<T, ClockError>;
 
 // ---------------------------------------------------------------------------
 // domains
@@ -2435,7 +2435,7 @@ impl ClockControl {
             if pending.gates.is_empty() {
                 self.dirty.store(false, Ordering::Release);
             }
-            core::mem::take(&mut pending.rates)
+            ::core::mem::take(&mut pending.rates)
         };
         batch.sort_by_key(|r| r.domain);
         batch
@@ -2450,7 +2450,7 @@ impl ClockControl {
             if pending.rates.is_empty() {
                 self.dirty.store(false, Ordering::Release);
             }
-            core::mem::take(&mut pending.gates)
+            ::core::mem::take(&mut pending.gates)
         };
         gates.sort_by_key(|(d, _)| *d);
         gates

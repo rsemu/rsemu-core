@@ -55,8 +55,8 @@
 //! relaxed `fetch_add` on a path that has just computed random bytes, which
 //! costs nothing anyone can measure.
 
+use ::core::any::Any;
 use alloc::sync::Arc;
-use core::any::Any;
 
 use crate::core::device::{Export, ExportId};
 use crate::core::sync::{AtomicU64, Ordering};

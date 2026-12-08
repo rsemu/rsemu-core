@@ -112,9 +112,9 @@
 //! publishes it again from that state on a load. A passage is derived from
 //! the topology. Neither appears in a snapshot.
 
+use ::core::sync::atomic::{AtomicBool, Ordering};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::cache::QuickMap;
 use super::flat::FlatLeaf;

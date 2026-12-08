@@ -476,9 +476,9 @@ impl ValidateOptions {
 /// usually found one problem and nine consequences.
 ///
 /// ```
-/// use rsemu::machine::resolver::{ResolveOptions, resolve};
-/// use rsemu::machine::sources::{NoIncludes, SourceMap};
-/// use rsemu::machine::validate::{ClassTable, ValidateOptions, validate};
+/// use rsemu_core::machine::resolver::{ResolveOptions, resolve};
+/// use rsemu_core::machine::sources::{NoIncludes, SourceMap};
+/// use rsemu_core::machine::validate::{ClassTable, ValidateOptions, validate};
 ///
 /// let mut map = SourceMap::new();
 /// let root = map.add(
@@ -494,7 +494,7 @@ impl ValidateOptions {
 /// let err = validate(&machine, &ClassTable::new(), &ValidateOptions::new())
 ///     .expect_err("out of range");
 /// assert!(map.render(&err).contains("past the end"));
-/// # Ok::<(), rsemu::Error>(())
+/// # Ok::<(), rsemu_core::Error>(())
 /// ```
 pub fn validate(
     machine: &Resolved,
@@ -727,7 +727,10 @@ pub fn realize_order(machine: &Resolved, classes: &impl Classes) -> Result<Vec<u
     let mut order: Vec<usize> = (0..machine.wires.len()).collect();
     order.sort_by_key(|i| {
         let from = index(machine.wires[*i].from.object);
-        (core::cmp::Reverse(rank.get(from).copied().unwrap_or(0)), *i)
+        (
+            ::core::cmp::Reverse(rank.get(from).copied().unwrap_or(0)),
+            *i,
+        )
     });
     Ok(order)
 }

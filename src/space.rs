@@ -267,8 +267,8 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use rsemu::core::device::Deferred;
-//! use rsemu::core::space::{AddressSpace, MappingId};
+//! use rsemu_core::device::Deferred;
+//! use rsemu_core::space::{AddressSpace, MappingId};
 //!
 //! // Inside a BAR write handler: queue the remap, do not perform it.
 //! fn bar_written(space: &Arc<AddressSpace>, bar: MappingId, base: u64, q: &mut Deferred) {
@@ -584,10 +584,10 @@ pub use store::{DEFAULT_PAGE_BITS, HOST_PAGE, RamStore, RomStore};
 use crate::core::error::{BusError, Error};
 use crate::core::sync::{LockRank, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::core::value::{Endian, Width};
+use ::core::sync::atomic::{AtomicU64, Ordering};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 use flat::RebaseIndex;
 
 /// What an access to an address with nothing mapped at it does.
@@ -2461,7 +2461,7 @@ impl Drop for AddressSpace {
         // Without the lock — a space is dropped wherever its last handle
         // goes, which may be under a lock of any rank — and so nothing at
         // all for the space nothing forwards into, which is nearly every one.
-        let watchers = core::mem::take(self.watchers.get_mut());
+        let watchers = ::core::mem::take(self.watchers.get_mut());
         for w in watchers.iter().filter_map(Weak::upgrade) {
             w.invalidate();
         }

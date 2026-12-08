@@ -607,7 +607,7 @@ fn the_seal_tells_a_door_from_a_rendezvous() {
 fn a_door_that_can_feed_itself_is_wired_and_one_that_cannot_is_refused() {
     /// The ten lines a door's module owes the seam, as a `HostKind` carries
     /// them.
-    fn feed(object: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn InputSink>> {
+    fn feed(object: &Arc<dyn ::core::any::Any + Send + Sync>) -> Option<Arc<dyn InputSink>> {
         let thing = Arc::clone(object).downcast::<Recording>().ok()?;
         Some(thing as Arc<dyn InputSink>)
     }

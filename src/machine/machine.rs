@@ -1569,7 +1569,7 @@ fn save_clocks(forest: &ClockForest, sink: &mut impl Sink) -> Result<()> {
             Ok(lead) => Some(Ok((index as u64, lead))),
             Err(e) => Some(Err(e)),
         })
-        .collect::<core::result::Result<_, _>>()?;
+        .collect::<::core::result::Result<_, _>>()?;
     // Conversion anchors, only when a tree has one: where each tree's current
     // unit rate took effect (`ClockForest::conversion_anchor`). The timeline
     // instant of every tick is counted from it, and a restore that anchored
@@ -1583,7 +1583,7 @@ fn save_clocks(forest: &ClockForest, sink: &mut impl Sink) -> Result<()> {
     let anchors: Vec<(u64, u128)> = forest
         .oscillators()
         .map(|osc| forest.conversion_anchor(osc))
-        .collect::<core::result::Result<_, _>>()?;
+        .collect::<::core::result::Result<_, _>>()?;
     let anchored = anchors.iter().any(|&a| a != (0, 0));
     // Unit multipliers, only when a tree's is not the one its present ratings
     // alone would give it (`ClockForest::unit_multiplier`): the unit every
@@ -1606,7 +1606,7 @@ fn save_clocks(forest: &ClockForest, sink: &mut impl Sink) -> Result<()> {
             Ok(Some(phase)) => Some(Ok((index as u64, phase))),
             Err(e) => Some(Err(e)),
         })
-        .collect::<core::result::Result<_, _>>()?;
+        .collect::<::core::result::Result<_, _>>()?;
     let phased = !phases.is_empty();
     // Ratings, only for a domain something has re-rated
     // (`ClockForest::rerating`).
@@ -1618,7 +1618,7 @@ fn save_clocks(forest: &ClockForest, sink: &mut impl Sink) -> Result<()> {
             Ok(Some((mul, div))) => Some(Ok((index as u64, mul, div))),
             Err(e) => Some(Err(e)),
         })
-        .collect::<core::result::Result<_, _>>()?;
+        .collect::<::core::result::Result<_, _>>()?;
     let rerated = !ratings.is_empty();
     let (historic, phased) = (historic || phased || rerated, phased || rerated);
     let anchored = anchored || historic;

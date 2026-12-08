@@ -97,9 +97,9 @@
 //! GDB manual, "Target Descriptions" appendix, for the XML shape; and each
 //! core's own `save` for the offsets.
 
+use ::core::fmt::Write as _;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::core::device::DeviceClass;
 

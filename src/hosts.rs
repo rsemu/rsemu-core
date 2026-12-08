@@ -69,14 +69,14 @@
 //! A `BTreeMap` keyed by `(kind, name)`, so [`HostObjects::names`] is in name
 //! order rather than hash order (`CLAUDE.md`, determinism).
 
+use ::core::any::Any;
+use ::core::fmt;
 use alloc::collections::BTreeMap;
 use alloc::collections::btree_map::Entry;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::any::Any;
-use core::fmt;
 
 use crate::core::error::{Error, Result};
 use crate::core::record::{Channel, InputSink, Recorder};
@@ -177,19 +177,19 @@ impl PartialEq for HostKind {
 impl Eq for HostKind {}
 
 impl PartialOrd for HostKind {
-    fn partial_cmp(&self, other: &HostKind) -> Option<core::cmp::Ordering> {
+    fn partial_cmp(&self, other: &HostKind) -> Option<::core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for HostKind {
-    fn cmp(&self, other: &HostKind) -> core::cmp::Ordering {
+    fn cmp(&self, other: &HostKind) -> ::core::cmp::Ordering {
         self.name.cmp(other.name)
     }
 }
 
-impl core::hash::Hash for HostKind {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+impl ::core::hash::Hash for HostKind {
+    fn hash<H: ::core::hash::Hasher>(&self, state: &mut H) {
         self.name.hash(state);
     }
 }

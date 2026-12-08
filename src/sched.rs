@@ -139,13 +139,13 @@
 //! own domain ([`Scheduler`]'s `advance_runnable` has the argument, and
 //! [`ClockForest::lead`] the number).
 
+use ::core::cmp::{Ordering, Reverse};
+use ::core::fmt;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeSet, BinaryHeap};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::cmp::{Ordering, Reverse};
-use core::fmt;
 
 use crate::core::clock::{
     ClockControl, ClockError, ClockForest, DomainId, GlobalTime, OscillatorId, RateRequest,
@@ -278,7 +278,7 @@ impl From<SchedError> for crate::core::Error {
 }
 
 /// Shorthand for a fallible scheduler operation.
-pub type SchedResult<T> = core::result::Result<T, SchedError>;
+pub type SchedResult<T> = ::core::result::Result<T, SchedError>;
 
 // ---------------------------------------------------------------------------
 // events
@@ -578,7 +578,7 @@ impl EventQueue {
             for step in 1..=steps {
                 let slot = ((old_granule + step) & (WHEEL_SLOTS as u128 - 1)) as usize;
                 self.level_len[0] -= self.near[slot].len();
-                let drained = core::mem::take(&mut self.near[slot]);
+                let drained = ::core::mem::take(&mut self.near[slot]);
                 for e in drained {
                     self.due.push(Reverse(e));
                 }
@@ -598,7 +598,7 @@ impl EventQueue {
                 let slot = ((old_index + step) & (WHEEL_SLOTS as u128 - 1)) as usize;
                 let idx = level * WHEEL_SLOTS + slot;
                 self.level_len[level] -= self.near[idx].len();
-                let drained = core::mem::take(&mut self.near[idx]);
+                let drained = ::core::mem::take(&mut self.near[idx]);
                 for e in drained {
                     self.push_entry(e);
                 }
@@ -1382,7 +1382,7 @@ impl Peers {
             // Not every cycle: each look at a peer's progress takes the line
             // it writes away from it, and the writer pays for that.
             for _ in 0..SLEEP_LOOK_EVERY {
-                core::hint::spin_loop();
+                ::core::hint::spin_loop();
             }
         }
         me.inner.phase.store(PHASE_AWAKE, AtomicOrdering::Release);
@@ -2169,7 +2169,7 @@ impl TickCursor {
     /// Install or drop the read view for one `run` call.
     /// Returns the view it replaced.
     fn set_view(&self, view: Option<Arc<ReadView>>) -> Option<Arc<ReadView>> {
-        let old = core::mem::replace(&mut *self.inner.view.lock(), view);
+        let old = ::core::mem::replace(&mut *self.inner.view.lock(), view);
         // Written only while the runnable is not executing, as the view is.
         let views = self.inner.views.load(AtomicOrdering::Relaxed);
         self.inner
@@ -2846,7 +2846,7 @@ const TOUCH_MARKS: usize = 16;
 impl TouchBoard {
     fn new() -> TouchBoard {
         TouchBoard {
-            marks: core::array::from_fn(|_| Arc::new(AtomicU64::new(0))),
+            marks: ::core::array::from_fn(|_| Arc::new(AtomicU64::new(0))),
             used: AtomicUsize::new(0),
         }
     }
@@ -4091,7 +4091,7 @@ impl LazySlot {
             return Err(SchedError::LazyDeviceBusy(id));
         }
         *spins += 1;
-        core::hint::spin_loop();
+        ::core::hint::spin_loop();
         Ok(())
     }
 
@@ -5753,7 +5753,7 @@ impl Drop for Scheduler {
         // (`CursorInner::slots`, `every`, `stop_view`). Emptying the registry
         // opens it. Taken out under the lock and dropped outside it, because
         // dropping a cursor can drop a slot.
-        let cursors = core::mem::take(&mut *self.readers.cursors.lock());
+        let cursors = ::core::mem::take(&mut *self.readers.cursors.lock());
         drop(cursors);
     }
 }
@@ -8100,7 +8100,7 @@ impl Scheduler {
                 self.forest.domain(domain).map(|d| d.units_per_tick()),
             );
             let (Ok(osc), Ok(mul)) = looked_up else {
-                self.ratios.extend(core::iter::repeat_n(None, lazy));
+                self.ratios.extend(::core::iter::repeat_n(None, lazy));
                 continue;
             };
             let run_freq = self.forest.domain_frequency(domain).ok();
@@ -8276,7 +8276,7 @@ impl Scheduler {
         let unsee = cursor.wants_stops();
         let now = cursor.get();
         let mut next = u64::MAX;
-        let mut marks = core::mem::take(&mut self.turn.armed);
+        let mut marks = ::core::mem::take(&mut self.turn.armed);
         for (j, (slot, ratio)) in self.lazy.iter().zip(self.ratios_of(index)).enumerate() {
             // A slot that is not armed is still asked, as `watch` asks it.
             let unarmed = |next: &mut u64| {
@@ -8391,7 +8391,7 @@ impl Scheduler {
                 srcs: Vec::new(),
             }),
         };
-        let mut lines = core::mem::take(
+        let mut lines = ::core::mem::take(
             &mut Arc::get_mut(&mut view)
                 .expect("a view nobody else holds")
                 .lines,
@@ -8527,7 +8527,7 @@ impl Scheduler {
                 stop: AtomicU64::new(u64::MAX),
             }),
         };
-        let mut lines = core::mem::take(
+        let mut lines = ::core::mem::take(
             &mut Arc::get_mut(&mut view)
                 .expect("a view nobody else holds")
                 .lines,

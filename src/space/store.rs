@@ -326,10 +326,10 @@
 use super::attrs::MemResult;
 use crate::core::error::{BusError, Error, Result};
 use crate::core::value::{Endian, Width};
+use ::core::fmt;
+use ::core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use alloc::format;
 use alloc::vec::Vec;
-use core::fmt;
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Default dirty-tracking granularity: 4 KiB, the page size everything else
 /// assumes.
@@ -400,8 +400,8 @@ const fn align_gap(addr: usize) -> usize {
 #[cfg(feature = "ram-wide")]
 #[allow(unsafe_code)]
 mod wide {
-    use core::mem::{align_of, size_of};
-    use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
+    use ::core::mem::{align_of, size_of};
+    use ::core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
 
     // The layouts the casts below rely on. An atomic integer is documented to
     // have the size and bit validity of the integer it wraps; these make the
@@ -498,7 +498,7 @@ mod wide {
 /// chunk and for a run shorter than a word.
 #[cfg(not(feature = "ram-wide"))]
 mod wide {
-    use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
+    use ::core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
 
     #[inline(always)]
     pub(super) fn u16(_cells: &[AtomicU8; 2]) -> Option<&AtomicU16> {
@@ -536,7 +536,7 @@ fn set_dirty_bit(word: &AtomicU64, bit: u64) {
 }
 
 /// Bytes in a machine word, the unit the bulk paths move.
-const WORD: usize = core::mem::size_of::<usize>();
+const WORD: usize = ::core::mem::size_of::<usize>();
 
 /// Whether every cell already holds `value`, with no early exit: a straight
 /// loop, for the short ragged ends of a fill.
@@ -652,7 +652,7 @@ fn fill_words(words: &[AtomicUsize], value: u8) {
     let page = HOST_PAGE as usize;
     let lead = (words.as_ptr() as usize).wrapping_neg() % page / WORD;
     let (first, rest) = words.split_at(lead.min(words.len()));
-    for chunk in core::iter::once(first).chain(rest.chunks(page / WORD)) {
+    for chunk in ::core::iter::once(first).chain(rest.chunks(page / WORD)) {
         if !words_hold(chunk, word) {
             for w in chunk {
                 w.store(word, Ordering::Relaxed);
@@ -1684,7 +1684,7 @@ impl RamStore {
         // construction. A zero-length request at the very end of the store
         // would index one past, so it is refused rather than special-cased.
         let cell = self.cells.get(base)?;
-        Some(core::ptr::from_ref(cell))
+        Some(::core::ptr::from_ref(cell))
     }
 
     /// How many pages are dirty.

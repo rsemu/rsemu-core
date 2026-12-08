@@ -24,9 +24,9 @@
 //! A [`MemAttrs::debug`] access crosses for free: a debugger's read takes no
 //! time on the target.
 
+use ::core::fmt;
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::fmt;
 
 use super::attrs::{AccessConstraints, MemAttrs, MemOps, MemResult};
 use super::region::{Region, RegionKind, RegionRef};

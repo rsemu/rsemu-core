@@ -90,11 +90,11 @@ use super::region::{AliasId, CombinePolicy, Mapping, RegionKind, RegionRef, RomW
 use super::store::{RamStore, RomStore};
 use crate::core::error::{BusError, Error};
 use crate::core::value::{Endian, Width};
+use ::core::sync::atomic::{AtomicU64, Ordering};
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 /// How deep the region tree may nest before flattening gives up.
 ///
@@ -2125,7 +2125,7 @@ fn resolve_overlaps(cands: Vec<Cand>, combine: CombinePolicy, out: &mut Vec<Piec
             let i = arrivals[arrived];
             arrived += 1;
             let rank = |j: usize| {
-                use core::cmp::Reverse;
+                use ::core::cmp::Reverse;
                 (
                     Reverse(cands[j].priority),
                     Reverse(cands[j].seq),

@@ -1,7 +1,7 @@
 use super::*;
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 use crate::core::wire::{Wire, WireIdAllocator};
-use core::sync::atomic::{AtomicU32, Ordering};
+use ::core::sync::atomic::{AtomicU32, Ordering};
 
 /// A pin that remembers its level and counts every transition, so a pulse
 /// is distinguishable from a line that merely ended up back where it was.

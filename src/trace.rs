@@ -822,8 +822,8 @@ pub struct CountingExceptions {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl core::fmt::Debug for CountingExceptions {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ::core::fmt::Debug for CountingExceptions {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.debug_struct("CountingExceptions").finish_non_exhaustive()
     }
 }
@@ -1131,8 +1131,8 @@ impl EventKind {
     }
 }
 
-impl core::fmt::Display for EventKind {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ::core::fmt::Display for EventKind {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         match self.name() {
             Some(name) => f.write_str(name),
             None => write!(f, "event kind #{}", self.0),
@@ -1200,10 +1200,10 @@ pub struct Event {
     pub region: Option<String>,
 }
 
-impl core::fmt::Display for Event {
+impl ::core::fmt::Display for Event {
     /// One line, in the order a reader asks the questions: who, where, what,
     /// how often.
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         write!(
             f,
             "cpu{} {} at {:#010x} reading {:#010x}",

@@ -9,10 +9,10 @@
 use super::*;
 use crate::core::device::Deferred;
 use crate::core::sync;
+use ::core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------------------
 // Test devices
@@ -472,7 +472,7 @@ fn a_rebase_slides_a_window_without_bumping_the_generation() {
     // The MMC3 case: a 8 KiB window onto a 128 KiB PRG ROM, rebanked.
     let mut rom = Vec::new();
     for bank in 0..16u8 {
-        rom.extend(core::iter::repeat_n(bank, 0x2000));
+        rom.extend(::core::iter::repeat_n(bank, 0x2000));
     }
     let rom = Arc::new(RomStore::new(rom));
     let prg: RegionRef = Region::rom("prg", rom, RomWrite::Ignore).into();
@@ -1432,7 +1432,7 @@ fn the_nes_memory_map() {
     let apu_ops = Arc::new(Scratch::new(0x20));
     let mut prg = Vec::new();
     for bank in 0..8u8 {
-        prg.extend(core::iter::repeat_n(bank, 0x2000));
+        prg.extend(::core::iter::repeat_n(bank, 0x2000));
     }
     let prg: RegionRef = Region::rom("prg", Arc::new(RomStore::new(prg)), RomWrite::Ignore).into();
     let bank_lo: RegionRef = Region::alias("prg-lo", prg.clone(), 0, 0x2000)
@@ -1704,7 +1704,7 @@ impl Bar {
         // The queue is taken out rather than drained under the lock: the
         // actions reach back into the space, and holding a lock across an
         // outward call is the mistake this whole exercise is about.
-        let mut pending = core::mem::take(&mut *self.queue.lock());
+        let mut pending = ::core::mem::take(&mut *self.queue.lock());
         pending.drain()
     }
 }
@@ -1805,7 +1805,7 @@ fn a_rebase_through_a_shared_space_still_leaves_the_generation_alone() {
     // the topology even now that both are callable from `&self`.
     let mut rom = Vec::new();
     for bank in 0..4u8 {
-        rom.extend(core::iter::repeat_n(bank, 0x2000));
+        rom.extend(::core::iter::repeat_n(bank, 0x2000));
     }
     let prg: RegionRef = Region::rom("prg", Arc::new(RomStore::new(rom)), RomWrite::Ignore).into();
     let window: RegionRef = Region::alias("prg-bank", prg, 0, 0x2000).unwrap().into();
@@ -3168,7 +3168,7 @@ fn the_bucket_index_finds_what_a_plain_search_finds() {
 fn quick_zoo() -> (Arc<AddressSpace>, Vec<u64>, RegionRef, Vec<Arc<RamStore>>) {
     // Every RAM in the zoo, in construction order, so that a test can ask
     // each one what it thinks was written.
-    let stores = core::cell::RefCell::new(Vec::new());
+    let stores = ::core::cell::RefCell::new(Vec::new());
     let filled = |len: u64, salt: u8| -> Arc<RamStore> {
         let store = Arc::new(RamStore::new(len));
         for off in 0..len {
@@ -3803,7 +3803,7 @@ fn an_access_cache_keeps_stores_alive_and_devices_not() {
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 #[test]
 fn an_access_cache_survives_a_concurrent_retopology() {
-    use core::sync::atomic::AtomicBool;
+    use ::core::sync::atomic::AtomicBool;
 
     let space = Arc::new(AddressSpace::new("mem", 32));
     let at = MemAttrs::DEFAULT;

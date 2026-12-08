@@ -118,8 +118,8 @@
 //! rather than a new failure, and [`Arming`] is returned rather than swallowed
 //! so a caller can say so.
 
-use core::fmt;
-use core::sync::atomic::{AtomicI32, Ordering};
+use ::core::fmt;
+use ::core::sync::atomic::{AtomicI32, Ordering};
 
 /// A host signal, by number.
 ///
@@ -234,7 +234,7 @@ pub fn clear() {
 /// The only thing the preemption handler writes, and the evidence that an
 /// accelerated vCPU really was pulled out of hardware rather than having
 /// exited on its own.
-static PREEMPTIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PREEMPTIONS: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::AtomicU64::new(0);
 
 /// Give [`Signal::PREEMPT`] a handler that does nothing at all.
 ///
@@ -302,7 +302,7 @@ mod imp {
 
     #![allow(unsafe_code)]
 
-    use core::sync::atomic::Ordering;
+    use ::core::sync::atomic::Ordering;
 
     use super::{Arming, CAUGHT, PREEMPTIONS, SHUTDOWN, Signal};
 
@@ -357,7 +357,7 @@ mod imp {
     // rather than a Rust function so that nothing about it depends on a
     // prologue: the kernel jumps here with the signal frame on the stack and
     // the only correct thing to do is issue call 15, which never returns.
-    core::arch::global_asm!(
+    ::core::arch::global_asm!(
         ".globl rsemu_sigreturn",
         ".hidden rsemu_sigreturn",
         ".type rsemu_sigreturn, @function",
@@ -399,7 +399,7 @@ mod imp {
         // that `act` is live and initialised is the caller's obligation,
         // stated above.
         unsafe {
-            core::arch::asm!(
+            ::core::arch::asm!(
                 "syscall",
                 inlateout("rax") SYS_RT_SIGACTION => ret,
                 in("rdi") i64::from(signal),

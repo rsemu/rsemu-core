@@ -106,7 +106,7 @@
 //! # Example
 //!
 //! ```
-//! use rsemu::host::audio::{AudioBuffer, SampleFormat};
+//! use rsemu_core::host::audio::{AudioBuffer, SampleFormat};
 //!
 //! let mut queue = AudioBuffer::new(SampleFormat::S16, 1);
 //! queue.push_frame(&[i16::MAX]);
@@ -121,13 +121,6 @@
 pub mod filter;
 pub mod resample;
 pub mod wav;
-
-// The adapters under their old `host::audio::<name>` paths: the umbrella's
-// compatibility surface over the families, not part of the seam.
-mod compat;
-// Empty in a build with no sound chip, which is what the allow is for.
-#[allow(unused_imports, unreachable_pub)]
-pub use crate::host::audio::compat::*;
 
 #[cfg(test)]
 mod tests;
@@ -152,9 +145,9 @@ pub const fn gcd(mut a: u64, mut b: u64) -> u64 {
     if a == 0 { 1 } else { a }
 }
 
+use ::core::fmt;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::fmt;
 
 use crate::core::clock::GlobalTime;
 use crate::core::error::Result;

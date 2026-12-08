@@ -290,7 +290,7 @@ fn a_store_dirties_exactly_the_pages_it_touches() {
 #[cfg(all(feature = "std", feature = "ram-wide", not(target_family = "wasm")))]
 #[test]
 fn an_aligned_store_is_never_seen_in_pieces() {
-    use core::sync::atomic::AtomicBool;
+    use ::core::sync::atomic::AtomicBool;
 
     const ROUNDS: u64 = 200_000;
     // Eight bytes are one access only where the host has one.
@@ -332,7 +332,7 @@ fn an_aligned_store_is_never_seen_in_pieces() {
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 #[test]
 fn a_wide_load_racing_byte_stores_sees_only_stored_bytes() {
-    use core::sync::atomic::AtomicBool;
+    use ::core::sync::atomic::AtomicBool;
 
     const ROUNDS: u64 = 100_000;
     let ram = RamStore::new(0x1000);

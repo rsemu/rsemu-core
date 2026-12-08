@@ -78,28 +78,28 @@ fn agree(cache: &mut AccessCache, space: &AddressSpace, base: u64, span: u64) {
 /// bytes written, and honours a debug access.
 #[derive(Debug, Default)]
 struct Counted {
-    reads: core::sync::atomic::AtomicU32,
-    writes: core::sync::atomic::AtomicU32,
-    last: core::sync::atomic::AtomicU64,
+    reads: ::core::sync::atomic::AtomicU32,
+    writes: ::core::sync::atomic::AtomicU32,
+    last: ::core::sync::atomic::AtomicU64,
 }
 
 impl Counted {
     fn reads(&self) -> u32 {
-        self.reads.load(core::sync::atomic::Ordering::Relaxed)
+        self.reads.load(::core::sync::atomic::Ordering::Relaxed)
     }
 
     fn writes(&self) -> u32 {
-        self.writes.load(core::sync::atomic::Ordering::Relaxed)
+        self.writes.load(::core::sync::atomic::Ordering::Relaxed)
     }
 
     fn last(&self) -> u64 {
-        self.last.load(core::sync::atomic::Ordering::Relaxed)
+        self.last.load(::core::sync::atomic::Ordering::Relaxed)
     }
 }
 
 impl MemOps for Counted {
     fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
-        use core::sync::atomic::Ordering::Relaxed;
+        use ::core::sync::atomic::Ordering::Relaxed;
         if !attrs.debug {
             self.reads.fetch_add(1, Relaxed);
         }
@@ -110,7 +110,7 @@ impl MemOps for Counted {
     }
 
     fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
-        use core::sync::atomic::Ordering::Relaxed;
+        use ::core::sync::atomic::Ordering::Relaxed;
         if !attrs.debug {
             self.writes.fetch_add(1, Relaxed);
             let mut v = offset << 32;
@@ -398,7 +398,7 @@ fn a_seat_is_not_taken_on_memory_the_map_serves() {
 fn a_seat_on_a_banked_window_follows_every_rebase() {
     use crate::core::space::RegionRef;
     let bytes: alloc::vec::Vec<u8> = (0..4u8)
-        .flat_map(|bank| core::iter::repeat_n(bank, 0x100))
+        .flat_map(|bank| ::core::iter::repeat_n(bank, 0x100))
         .collect();
     let rom: RegionRef =
         Region::rom("prg", Arc::new(RomStore::new(bytes)), RomWrite::Ignore).into();

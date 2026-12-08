@@ -236,7 +236,7 @@
 //! # Example
 //!
 //! ```
-//! use rsemu::core::state::{MachineShape, Migrations, Sink, Source, StateReader, StateWriter};
+//! use rsemu_core::state::{MachineShape, Migrations, Sink, Source, StateReader, StateWriter};
 //!
 //! let mut shape = MachineShape::new();
 //! shape.add_device("/cpu0", "cpu.demo").unwrap();
@@ -256,12 +256,12 @@
 //! cr.end().unwrap();
 //! ```
 
+use ::core::fmt;
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt;
 
 use crate::core::error::{Error, Result};
 
@@ -451,7 +451,7 @@ macro_rules! source_int_methods {
         $(
             #[doc = concat!("Read a little-endian `", stringify!($t), "`.")]
             fn $name(&mut self) -> Result<$t> {
-                const N: usize = core::mem::size_of::<$t>();
+                const N: usize = ::core::mem::size_of::<$t>();
                 let bytes = self.take(N)?;
                 // `take` promises exactly N bytes; the conversion is checked
                 // anyway so a buggy `Source` impl is an error, not a panic.
@@ -523,7 +523,7 @@ pub trait Source<'a> {
     /// by path.
     fn read_str(&mut self) -> Result<&'a str> {
         let bytes = self.read_bytes()?;
-        core::str::from_utf8(bytes)
+        ::core::str::from_utf8(bytes)
             .map_err(|e| state_error(format!("invalid UTF-8 in snapshot string: {e}")))
     }
 
@@ -1471,7 +1471,7 @@ impl<'a> StateReader<'a> {
         if magic != MAGIC {
             return Err(state_error(format!(
                 "not a snapshot: expected magic {:?}, found {:?}",
-                core::str::from_utf8(&MAGIC).unwrap_or("RSEMUSNP"),
+                ::core::str::from_utf8(&MAGIC).unwrap_or("RSEMUSNP"),
                 DisplayBytes(magic)
             )));
         }

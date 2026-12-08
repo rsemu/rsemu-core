@@ -48,9 +48,9 @@
 //! exactly what it always meant, and the "give ports distinct names per
 //! machine" caveat is gone, because distinct machines have distinct tables.
 
+use ::core::fmt;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::fmt;
 
 /// A bidirectional stream of bytes between a device model and the host.
 ///
@@ -269,7 +269,7 @@ pub mod ports {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use core::any::Any;
+    use ::core::any::Any;
 
     use crate::core::error::Result;
     use crate::core::hosts::{HostKind, HostObjects};
@@ -295,7 +295,7 @@ pub mod ports {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Config`] if another kind of host object is already open
+    /// [`crate::core::Error::Config`] if another kind of host object is already open
     /// under that name, which is a collision between two host modules rather
     /// than anything a machine file can cause.
     pub fn open(hosts: &HostObjects, name: &str) -> Result<Arc<CharPort>> {

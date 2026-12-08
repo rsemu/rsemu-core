@@ -15,10 +15,10 @@ use super::attrs::{AccessConstraints, Masters, MemOps, Perms};
 use super::store::{RamStore, RomStore};
 use crate::core::error::Error;
 use crate::core::value::Endian;
+use ::core::sync::atomic::{AtomicU64, Ordering};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 /// A shared handle to a region.
 ///

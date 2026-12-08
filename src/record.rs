@@ -385,10 +385,10 @@
 //!
 //! ```
 //! use std::sync::Arc;
-//! use rsemu::core::clock::GlobalTime;
-//! use rsemu::core::hosts::HostKind;
-//! use rsemu::core::record::{Channel, FnSink, Recorder};
-//! use rsemu::core::sync::{LockRank, Mutex};
+//! use rsemu_core::clock::GlobalTime;
+//! use rsemu_core::hosts::HostKind;
+//! use rsemu_core::record::{Channel, FnSink, Recorder};
+//! use rsemu_core::sync::{LockRank, Mutex};
 //!
 //! let seen: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::with_rank(LockRank::LEAF, Vec::new()));
 //! let sink = {
@@ -411,13 +411,13 @@
 //! assert_eq!(log.events()[0].at, GlobalTime::from_nanos(1_000_000));
 //! ```
 
+use ::core::fmt;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt;
 
 use crate::core::clock::GlobalTime;
 use crate::core::error::{Error, Result};
@@ -1048,7 +1048,7 @@ impl Recorder {
             state.sealed = true;
             match self.mode {
                 Mode::Record => {
-                    let drained = core::mem::take(&mut state.pending);
+                    let drained = ::core::mem::take(&mut state.pending);
                     let mut batch = Vec::with_capacity(drained.len());
                     for (channel, payload) in drained {
                         // An unregistered channel cannot reach here: `post`
