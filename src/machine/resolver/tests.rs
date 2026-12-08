@@ -695,6 +695,52 @@ fn an_inner_declaration_shadows_an_outer_one_of_the_same_name() {
     assert_eq!(m.objects[m.wires[0].to.object.0 as usize].name, "c0.plic");
 }
 
+/// A mapping's `bridge` names an object the way any other reference does:
+/// inside a template, the instance's own first (#217).
+#[test]
+fn a_bridge_name_in_a_template_resolves_in_the_template_scope() {
+    let mut loader = MemoryLoader::new();
+    let m = with_includes(
+        "template chip() {\n  space mem { width = 32 }\n  \
+         object apb \"amba.apb-bridge\" { }\n  object r \"ram\" { size = 1K }\n  \
+         object s \"ram\" { size = 1K }\n  object t \"ram\" { size = 1K }\n  \
+         object u \"ram\" { size = 1K }\n  \
+         map mem 0x0 size 1K = r { bridge = \"apb\" }\n  \
+         map mem 0x1000 size 1K = s { bridge = apb }\n  \
+         map mem 0x2000 size 1K = t { bridge = \"top\" }\n  \
+         map mem 0x3000 size 1K = u { bridge = \"nowhere\" }\n}\n\
+         machine \"m\" {\n  object apb \"amba.apb-bridge\" { }\n  \
+         object top \"amba.apb-bridge\" { }\n  instance a = chip()\n  \
+         instance b = chip()\n  space bus { width = 32 }\n  object v \"ram\" { size = 1K }\n  \
+         map bus 0x0 size 1K = v { bridge = \"a.apb\" }\n}\n",
+        &mut loader,
+        &ResolveOptions::new(),
+    );
+    let bridges: Vec<Option<&str>> = m
+        .maps
+        .iter()
+        .map(|map| map.props.get("bridge").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        bridges,
+        [
+            // Instance `a`: its own bridge, by string and by bare name; an
+            // enclosing one; and a name nothing declares, left as written.
+            Some("a.apb"),
+            Some("a.apb"),
+            Some("top"),
+            Some("nowhere"),
+            // Instance `b` finds its own, not `a`'s or the machine's.
+            Some("b.apb"),
+            Some("b.apb"),
+            Some("top"),
+            Some("nowhere"),
+            // A qualified name at the machine level still works.
+            Some("a.apb"),
+        ]
+    );
+}
+
 #[test]
 fn golden_template_recursion_names_the_cycle() {
     assert_eq!(

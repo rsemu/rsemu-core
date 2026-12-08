@@ -2218,7 +2218,8 @@ impl Resolver<'_> {
             ));
         }
         let target = self.map_target(&stmt.target, scope, 0)?;
-        let (props, prop_spans) = self.props(&stmt.props, scope)?;
+        let (mut props, prop_spans) = self.props(&stmt.props, scope)?;
+        self.scope_bridge(&mut props, scope);
         Ok(Mapping {
             space,
             base,
@@ -2230,6 +2231,28 @@ impl Resolver<'_> {
             size_span: stmt.size.span(),
             span: stmt.span,
         })
+    }
+
+    /// Qualify a mapping's `bridge` name in the scope the `map` was written
+    /// in.
+    ///
+    /// `bridge = "apb"` inside a template names that instance's own `apb`,
+    /// as a bare `clock = pclk` names its own `pclk`: the string is looked
+    /// up innermost namespace first and replaced by the object's full name.
+    /// A bare `bridge = apb` is a link the value stage has already qualified,
+    /// and is turned into the string the realizer reads. A name that matches
+    /// no object is left as written, for the realizer to refuse with the
+    /// list of what there is.
+    fn scope_bridge(&self, props: &mut Props, scope: &str) {
+        let full = match props.get("bridge") {
+            Some(Value::Str(name)) => match self.lookup(scope, name) {
+                Some((full, Decl::Object(_))) => full,
+                _ => return,
+            },
+            Some(Value::Link(link)) => link.as_str().to_owned(),
+            _ => return,
+        };
+        props.insert("bridge", Value::Str(full));
     }
 
     fn map_target(&self, expr: &Expr, scope: &str, depth: u32) -> Result<MapTarget, Diagnostic> {
