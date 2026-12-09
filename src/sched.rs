@@ -5859,6 +5859,14 @@ pub struct Scheduler {
     /// on while it executed ([`Scheduler::mid_round_stops`]). A statistic of
     /// this scheduler's life, not machine state: in no snapshot.
     mid_round_stops: u64,
+    /// How many deterministic rounds have executed, and per lazily-advanced
+    /// device how many of them were planned to end on its event
+    /// ([`Scheduler::round_stats`]). Statistics, as `mid_round_stops` is.
+    rounds: u64,
+    lazy_ends: Vec<u64>,
+    /// The device whose event [`Scheduler::natural_target`] last planned a
+    /// round's end on, for `lazy_ends`.
+    planned_lazy: Option<usize>,
 }
 
 /// Break the reference cycle every lazily-advanced device is part of.
@@ -5979,6 +5987,9 @@ impl Scheduler {
             in_flight: Arc::new(InFlight::default()),
             turns: Arc::new(Turns::default()),
             mid_round_stops: 0,
+            rounds: 0,
+            lazy_ends: Vec::new(),
+            planned_lazy: None,
         }
     }
 
@@ -6378,6 +6389,21 @@ impl Scheduler {
     #[must_use]
     pub const fn mid_round_stops(&self) -> u64 {
         self.mid_round_stops
+    }
+
+    /// How many deterministic rounds this scheduler has executed, and how
+    /// many of them each lazily-advanced device's own event was planned to
+    /// end, indexed by [`LazyId`]'s index.
+    ///
+    /// Where a machine spends its host time when rounds are short is in the
+    /// rounds themselves, and the second figure names the device that keeps
+    /// them short (#219). A round a runnable then ended earlier still counts
+    /// against the device it was planned on; [`Scheduler::mid_round_stops`]
+    /// counts those. Over this scheduler's life and not machine state, as
+    /// `mid_round_stops` is.
+    #[must_use]
+    pub fn round_stats(&self) -> (u64, &[u64]) {
+        (self.rounds, &self.lazy_ends)
     }
 
     /// The configuration in force.
@@ -6867,8 +6893,14 @@ impl Scheduler {
     /// machine has actually been run to, not against [`Scheduler::now`]: an
     /// event between the two is one no runnable has reached yet.
     pub fn lazy_deadline(&self) -> Option<GlobalTime> {
-        let mut best: Option<GlobalTime> = None;
-        for slot in &self.lazy {
+        self.lazy_deadline_of().map(|(at, _)| at)
+    }
+
+    /// [`Scheduler::lazy_deadline`], with the index of the device whose
+    /// event it is (the first, on a tie).
+    fn lazy_deadline_of(&self) -> Option<(GlobalTime, usize)> {
+        let mut best: Option<(GlobalTime, usize)> = None;
+        for (index, slot) in self.lazy.iter().enumerate() {
             // A quiet device nothing has reached since the last close is
             // where that close read it ([`Scheduler::sync_lazy_devices`]).
             let event = if slot.quiet && !slot.dirty.load(AtomicOrdering::Relaxed) {
@@ -6886,8 +6918,8 @@ impl Scheduler {
             if at <= self.reached || at == GlobalTime::MAX {
                 continue;
             }
-            if best.is_none_or(|b| at < b) {
-                best = Some(at);
+            if best.is_none_or(|(b, _)| at < b) {
+                best = Some((at, index));
             }
         }
         best
@@ -7043,11 +7075,13 @@ impl Scheduler {
             target = deadline;
             why = Ended::EVENT;
         }
-        if let Some(at) = self.lazy_deadline()
+        self.planned_lazy = None;
+        if let Some((at, index)) = self.lazy_deadline_of()
             && at < target
         {
             target = at;
             why = Ended::LAZY;
+            self.planned_lazy = Some(index);
         }
         // Clock requests waiting for the instant they were made at: that
         // instant is a boundary, as a queued event's is.
@@ -7298,6 +7332,13 @@ impl Scheduler {
         }
         if let Some((point, _)) = clock_mark {
             self.clock_point = Some(point);
+        }
+        self.rounds += 1;
+        if let Some(index) = self.planned_lazy {
+            if self.lazy_ends.len() <= index {
+                self.lazy_ends.resize(index + 1, 0);
+            }
+            self.lazy_ends[index] += 1;
         }
         if count > 0 {
             // A runnable that has just signalled another goes first in the
