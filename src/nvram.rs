@@ -29,6 +29,27 @@
 //! get, and a recorded run that did so would not replay. Reading is always
 //! harmless.
 //!
+//! # State beside the RAM: the trailer
+//!
+//! Some batteries keep more than RAM. An MBC3 Game Boy cartridge's battery
+//! also runs its real-time clock, and a save that dropped the clock would bring
+//! a game back to a different time of day every visit. Such a device hands
+//! [`BatteryRam::with_trailer`] a [`BatteryTrailer`] as well as its store: the
+//! saved bytes are then the RAM, unchanged, followed by the trailer's bytes in
+//! a layout the device documents. Two properties are kept on purpose:
+//!
+//! * **The RAM comes first and is untouched**, so the leading bytes are still
+//!   the raw `.srm` / `.sav` image other tools exchange.
+//! * **A RAM-only save still loads.** [`BatteryRam::write`] takes either the
+//!   whole length, or exactly the RAM's length and then leaves the trailer as
+//!   it stands — a save made before the trailer existed, or by a tool that
+//!   never wrote one, is a save of the RAM and nothing else.
+//!
+//! A trailer never holds the host's time. A wall-clock reading belongs to the
+//! front end, which can keep it beside the file (the file's own modification
+//! time already is one); the Game Boy cartridge's notes on its clock say why
+//! the machine does not catch up for time spent switched off.
+//!
 //! # Not separately serialized
 //!
 //! The cells are the device's own state, and its snapshot chunk already
@@ -46,12 +67,40 @@
 //! contents every few seconds instead, which costs nothing it can measure.
 
 use ::core::any::Any;
+use ::core::fmt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::core::device::{Export, ExportId};
 use crate::core::error::{Error, Result};
 use crate::core::space::RamStore;
+
+/// Battery-kept state that is not RAM, saved after it. The
+/// [module documentation](self#state-beside-the-ram-the-trailer) has the
+/// contract.
+pub trait BatteryTrailer: Send + Sync + fmt::Debug {
+    /// How many bytes the trailer is. Fixed for the device's life, and never
+    /// zero.
+    fn size(&self) -> u64;
+
+    /// The trailer as it stands, exactly [`size`](BatteryTrailer::size) bytes.
+    fn read(&self) -> Vec<u8>;
+
+    /// Replace the state from `bytes`, which is exactly
+    /// [`size`](BatteryTrailer::size) long.
+    ///
+    /// **All zeroes must be accepted**, as the state of a battery that was
+    /// just fitted: a front end erases a save by writing
+    /// [`BatteryRam::len`] zero bytes, and it cannot know where the RAM ends
+    /// and a trailer begins.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] if the bytes are not a trailer this device wrote — a
+    /// wrong magic, an unknown version, a field out of range — changing
+    /// nothing.
+    fn write(&self, bytes: &[u8]) -> Result<()>;
+}
 
 /// A device's battery-backed RAM, as a front end reaches it.
 ///
@@ -60,6 +109,7 @@ use crate::core::space::RamStore;
 #[derive(Debug)]
 pub struct BatteryRam {
     store: Arc<RamStore>,
+    trailer: Option<Arc<dyn BatteryTrailer>>,
 }
 
 impl BatteryRam {
@@ -70,24 +120,49 @@ impl BatteryRam {
     /// none.
     #[must_use]
     pub fn new(store: Arc<RamStore>) -> Option<Arc<BatteryRam>> {
-        (!store.is_empty()).then(|| Arc::new(BatteryRam { store }))
+        (!store.is_empty()).then(|| {
+            Arc::new(BatteryRam {
+                store,
+                trailer: None,
+            })
+        })
     }
 
-    /// How many bytes the battery keeps. Never zero.
+    /// The battery-backed view of `store`, with `trailer` saved after it.
+    ///
+    /// `store` may be empty here — an MBC3 with a clock and no RAM keeps only
+    /// the clock — because the trailer is never empty, so neither is the save.
+    #[must_use]
+    pub fn with_trailer(store: Arc<RamStore>, trailer: Arc<dyn BatteryTrailer>) -> Arc<BatteryRam> {
+        Arc::new(BatteryRam {
+            store,
+            trailer: Some(trailer),
+        })
+    }
+
+    /// How many bytes the battery keeps, trailer included. Never zero.
     #[must_use]
     pub fn len(&self) -> u64 {
+        self.store.len() + self.trailer.as_ref().map_or(0, |t| t.size())
+    }
+
+    /// How many of those bytes are RAM: the length of the raw image, and the
+    /// other length [`write`](BatteryRam::write) accepts.
+    #[must_use]
+    pub fn ram_len(&self) -> u64 {
         self.store.len()
     }
 
-    /// Always `false` — [`new`](BatteryRam::new) refuses an empty store. Here
+    /// Always `false` — neither constructor builds an empty one. Here
     /// because a `len` without it is a lint, not because it can be true.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.store.is_empty()
+        self.len() == 0
     }
 
-    /// Every byte, in the order the device addresses them: the layout of the
-    /// raw `.srm` / `.sav` file other tools use for the same cartridge.
+    /// Every byte: the RAM in the order the device addresses it — the layout
+    /// of the raw `.srm` / `.sav` file other tools use for the same cartridge
+    /// — then the trailer, if the device has one.
     ///
     /// # Errors
     ///
@@ -99,28 +174,56 @@ impl BatteryRam {
         self.store
             .read_at(0, &mut out)
             .map_err(|e| Error::State(alloc::format!("battery RAM: {e}")))?;
+        if let Some(trailer) = &self.trailer {
+            out.extend_from_slice(&trailer.read());
+        }
         Ok(out)
     }
 
     /// Replace every byte. See the [module documentation](self) for when that
     /// is sound.
     ///
+    /// `bytes` is either [`len`](BatteryRam::len) long, replacing the RAM and
+    /// the trailer, or — on a device with a trailer —
+    /// [`ram_len`](BatteryRam::ram_len) long, replacing the RAM and leaving the
+    /// trailer as it stands.
+    ///
     /// # Errors
     ///
-    /// [`Error::State`] if `bytes` is not exactly [`len`](BatteryRam::len)
-    /// long, changing nothing: a save for a different size of RAM is a save
-    /// for a different cartridge, and truncating or padding it would hand a
-    /// game cells it never wrote.
+    /// [`Error::State`], changing nothing, if `bytes` is neither length — a
+    /// save for a different size of RAM is a save for a different cartridge,
+    /// and truncating or padding it would hand a game cells it never wrote —
+    /// or if the trailer refuses its part.
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() as u64 != self.store.len() {
-            return Err(Error::State(alloc::format!(
-                "a battery save of {} byte(s) does not fit {} byte(s) of battery RAM",
-                bytes.len(),
-                self.store.len()
-            )));
+        let ram = self.store.len();
+        let whole = bytes.len() as u64 == self.len();
+        // Not when there is no RAM: an empty file is not a save of nothing.
+        let ram_only = self.trailer.is_some() && ram > 0 && bytes.len() as u64 == ram;
+        if !whole && !ram_only {
+            return Err(Error::State(match &self.trailer {
+                Some(t) => alloc::format!(
+                    "a battery save of {} byte(s) fits neither {} byte(s) of battery RAM \
+                     nor that plus its {}-byte trailer",
+                    bytes.len(),
+                    ram,
+                    t.size()
+                ),
+                None => alloc::format!(
+                    "a battery save of {} byte(s) does not fit {} byte(s) of battery RAM",
+                    bytes.len(),
+                    ram
+                ),
+            }));
+        }
+        // `ram` is at most `bytes.len()` here, so it fits a usize.
+        let (cells, tail) = bytes.split_at(ram as usize);
+        // The trailer first: it is the half that can refuse, and a refusal
+        // must leave the RAM as it was too.
+        if whole && let Some(trailer) = &self.trailer {
+            trailer.write(tail)?;
         }
         self.store
-            .write_at(0, bytes)
+            .write_at(0, cells)
             .map_err(|e| Error::State(alloc::format!("battery RAM: {e}")))
     }
 
@@ -169,6 +272,57 @@ mod tests {
         assert!(ram.write(&[1; 7]).is_err());
         assert!(ram.write(&[1; 9]).is_err());
         assert_eq!(ram.read().unwrap(), alloc::vec![0; 8]);
+    }
+
+    /// Four bytes that must start with `T`, or be all zeroes.
+    #[derive(Debug, Default)]
+    struct Tail(crate::core::sync::Mutex<[u8; 4]>);
+
+    impl BatteryTrailer for Tail {
+        fn size(&self) -> u64 {
+            4
+        }
+        fn read(&self) -> Vec<u8> {
+            self.0.lock().to_vec()
+        }
+        fn write(&self, bytes: &[u8]) -> Result<()> {
+            if bytes[0] != b'T' && bytes.iter().any(|b| *b != 0) {
+                return Err(Error::State("not a tail".into()));
+            }
+            self.0.lock().copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_trailer_follows_the_ram_and_a_ram_only_save_leaves_it_alone() {
+        let store = Arc::new(RamStore::new(2));
+        let ram = BatteryRam::with_trailer(Arc::clone(&store), Arc::new(Tail::default()));
+        assert_eq!((ram.len(), ram.ram_len()), (6, 2));
+        ram.write(&[1, 2, b'T', 7, 8, 9]).unwrap();
+        assert_eq!(ram.read().unwrap(), alloc::vec![1, 2, b'T', 7, 8, 9]);
+
+        // Exactly the RAM: the cells change, the trailer stays.
+        ram.write(&[5, 6]).unwrap();
+        assert_eq!(ram.read().unwrap(), alloc::vec![5, 6, b'T', 7, 8, 9]);
+
+        // A trailer that refuses leaves the RAM as it was too.
+        assert!(ram.write(&[0, 0, b'X', 0, 0, 0]).is_err());
+        assert_eq!(ram.read().unwrap(), alloc::vec![5, 6, b'T', 7, 8, 9]);
+        // And any other length is refused.
+        assert!(ram.write(&[0; 5]).is_err());
+        assert!(ram.write(&[0; 7]).is_err());
+    }
+
+    #[test]
+    fn a_trailer_alone_is_a_save() {
+        let ram = BatteryRam::with_trailer(Arc::new(RamStore::new(0)), Arc::new(Tail::default()));
+        assert!(!ram.is_empty());
+        assert_eq!(ram.len(), 4);
+        ram.write(b"Tabc").unwrap();
+        assert_eq!(ram.read().unwrap(), b"Tabc".to_vec());
+        // With no RAM there is no RAM-only save: an empty file is not one.
+        assert!(ram.write(&[]).is_err());
     }
 
     #[test]
