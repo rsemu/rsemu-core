@@ -4480,6 +4480,9 @@ fn a_lone_runnable_arms_no_device_on_a_crystal_two_others_drive() {
     }
 }
 
+/// What [`AskingCpu`] was told: `target`, then `accessor_tick`.
+type LinkAnswers = Arc<Mutex<Vec<(Option<u64>, Option<u64>)>>>;
+
 /// A runnable that asks a device's link, in the middle of its call, what
 /// [`LazyLink::target`] and [`LazyLink::accessor_tick`] answer.
 #[derive(Debug)]
@@ -4487,7 +4490,7 @@ struct AskingCpu {
     link: Arc<LazyLink>,
     requester: u32,
     cursor: Arc<Mutex<Option<TickCursor>>>,
-    saw: Arc<Mutex<Vec<(Option<u64>, Option<u64>)>>>,
+    saw: LinkAnswers,
 }
 
 impl Runnable for AskingCpu {
