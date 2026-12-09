@@ -316,12 +316,17 @@ impl Runnable for RunAdapter {
 /// rather than a deadlock.
 pub(crate) struct LazyAdapter {
     inner: Arc<dyn Device>,
+    /// Whether the device may be passed by at a round's close when it says
+    /// it may: false under
+    /// [`RealizeOptions::catch_up_every_round`](crate::machine::RealizeOptions::catch_up_every_round).
+    quiet: bool,
 }
 
 impl LazyAdapter {
-    /// Wrap `inner` so the scheduler can catch it up.
-    pub(crate) fn new(inner: Arc<dyn Device>) -> LazyAdapter {
-        LazyAdapter { inner }
+    /// Wrap `inner` so the scheduler can catch it up, letting it be passed
+    /// by at a round's close if it declares itself quiet and `quiet` allows.
+    pub(crate) fn new(inner: Arc<dyn Device>, quiet: bool) -> LazyAdapter {
+        LazyAdapter { inner, quiet }
     }
 }
 
@@ -349,7 +354,7 @@ impl LazyDevice for LazyAdapter {
     }
 
     fn quiet_between_events(&self) -> bool {
-        self.inner.quiet_between_events()
+        self.quiet && self.inner.quiet_between_events()
     }
 
     fn peek(&self) -> Option<Arc<dyn Device>> {
@@ -929,6 +934,14 @@ impl Machine {
                 });
             }
         }
+        // A round's close may leave a device that declared itself quiet
+        // where it stands (`Device::quiet_between_events`), and a host's
+        // look between two calls — a debugger's read, a monitor's dump — is
+        // a debug access, which advances nothing. So the call hands the
+        // machine back with every device on the present, as it always did;
+        // the promise a quiet device made is what makes the catch-up here
+        // change nothing the next call would not have.
+        self.sched.sync_every_lazy_device()?;
         Ok(())
     }
 

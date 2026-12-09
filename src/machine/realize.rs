@@ -864,6 +864,16 @@ pub struct RealizeOptions {
     /// tree the moment a device grew an input, for a run that had no interest
     /// in replaying.
     pub recorder: Option<Arc<Recorder>>,
+    /// Catch every lazily advanced device up at every scheduler round's
+    /// close, whatever it declares
+    /// ([`Device::quiet_between_events`](crate::core::device::Device::quiet_between_events)).
+    ///
+    /// The reference a test holds a device's word against: a quiet device
+    /// promises that being left behind by a round's close changes nothing,
+    /// so the same board built with and without this must be the same
+    /// machine at every instant either is looked at. `false`, the default,
+    /// lets every device that declared itself quiet be passed by.
+    pub catch_up_every_round: bool,
 }
 
 impl RealizeOptions {
@@ -1533,7 +1543,10 @@ impl<'a> Realizer<'a> {
                 })?;
                 let id = sched.add_lazy_device(
                     domain,
-                    Box::new(LazyAdapter::new(Arc::clone(&built.device))),
+                    Box::new(LazyAdapter::new(
+                        Arc::clone(&built.device),
+                        !self.options.catch_up_every_round,
+                    )),
                 );
                 let handle = sched
                     .lazy_handle(id)
