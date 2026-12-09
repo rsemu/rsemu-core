@@ -2378,6 +2378,14 @@ impl fmt::Debug for EndTurn {
     }
 }
 
+// A `dyn Fn` is not unwind-safe by default, which would take `UnwindSafe` and
+// `RefUnwindSafe` off `ClockControl` for a field most controllers leave empty.
+// The callback only asks the owner to end a turn; it holds none of this
+// controller's state, so a panic inside it cannot leave the controller half
+// updated (`requested` runs after the pending entry and the flag are stored).
+impl ::core::panic::UnwindSafe for EndTurn {}
+impl ::core::panic::RefUnwindSafe for EndTurn {}
+
 /// What [`ClockControl`] is holding for the next boundary.
 #[derive(Debug, Default)]
 struct Pending {
