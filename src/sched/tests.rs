@@ -4439,6 +4439,123 @@ fn two_runnables_each_convert_a_foreign_crystal_from_where_they_stand() {
 }
 
 #[test]
+fn a_lone_runnable_arms_no_device_on_a_crystal_two_others_drive() {
+    // `lone` has crystal `a` to itself, and so is the one runnable entitled
+    // to convert a slot on a tree no runnable drives. The device here is on
+    // `b`, which two runnables drive: in the deterministic round nobody is
+    // given a live view of it, and the sampler on `b` finds it on the
+    // published position. A dispatched round armed it along `lone`'s
+    // cursor, so with the jobs run inline and `lone` first, the sampler
+    // carried the device to where `lone` had finished: past itself, and past
+    // the runnable beside it on `b`.
+    for mode in [ThreadingMode::Deterministic, ThreadingMode::Parallel] {
+        let mut forest = ClockForest::new();
+        let a = forest
+            .add_oscillator("a", Rational::integer(1_000_000_000))
+            .unwrap();
+        let b = forest
+            .add_oscillator("b", Rational::integer(1_000_000_000))
+            .unwrap();
+        let one = forest.add_domain("one", a, 1, 1).unwrap();
+        let two = forest.add_domain("two", b, 1, 1).unwrap();
+        let mut sched = Scheduler::new(
+            forest,
+            SchedulerConfig {
+                mode,
+                ..SchedulerConfig::default()
+            },
+        );
+        let dev = sched.add_lazy_device(two, Box::new(Ppu::default()));
+        let other = sched.add_lazy_device(one, Box::new(Ppu::default()));
+        // Publishes its cursor on every tick, and never reaches its sample.
+        sampling_cpu(&mut sched, one, other, u64::MAX);
+        let saw = sampling_cpu(&mut sched, two, dev, 4_000);
+        sched.add_runnable(two, Box::new(Cpu::default()));
+        sched.run_quantum().unwrap();
+        assert_eq!(
+            saw.load(AtomicOrdering::Relaxed),
+            0,
+            "{mode:?}: a device on a crystal two runnables drive is caught up along nobody"
+        );
+    }
+}
+
+/// A runnable that asks a device's link, in the middle of its call, what
+/// [`LazyLink::target`] and [`LazyLink::accessor_tick`] answer.
+#[derive(Debug)]
+struct AskingCpu {
+    link: Arc<LazyLink>,
+    requester: u32,
+    cursor: Arc<Mutex<Option<TickCursor>>>,
+    saw: Arc<Mutex<Vec<(Option<u64>, Option<u64>)>>>,
+}
+
+impl Runnable for AskingCpu {
+    fn run(&mut self, budget: Budget) -> Consumed {
+        let cursor = self.cursor.lock().clone();
+        let anchor = cursor.as_ref().map_or(0, TickCursor::anchor);
+        for t in 1..=budget.ticks {
+            if let Some(cursor) = &cursor {
+                cursor.set(anchor + t);
+            }
+            if t == 100 || t == 113 {
+                let seen = (self.link.target(), self.link.accessor_tick(self.requester));
+                self.saw.lock().push(seen);
+            }
+        }
+        Consumed::new(budget.ticks)
+    }
+}
+
+#[test]
+fn a_dispatched_round_without_workers_answers_a_link_as_one_with_them() {
+    // A dispatched round's jobs run inline when the pool has no workers,
+    // one after another, so nothing is contended. The link still keeps no
+    // target there: a device asks `target` which kind of round it is in,
+    // and the round is a dispatched one however many threads run it.
+    for mode in [ThreadingMode::Deterministic, ThreadingMode::Parallel] {
+        let mut forest = ClockForest::new();
+        let master = forest
+            .add_oscillator("master", Rational::new(236_250_000, 11).unwrap())
+            .unwrap();
+        let cpu = forest.add_domain("cpu", master, 1, 12).unwrap();
+        let ppu = forest.add_domain("ppu", master, 1, 4).unwrap();
+        let mut sched = Scheduler::new(
+            forest,
+            SchedulerConfig {
+                mode,
+                ..SchedulerConfig::default()
+            },
+        );
+        let dev = sched.add_lazy_device(ppu, Box::new(Ppu::default()));
+        let link = Arc::new(LazyLink::new());
+        link.attach(sched.lazy_handle(dev).unwrap());
+        let cursor = Arc::new(Mutex::new(None));
+        let saw = Arc::new(Mutex::new(Vec::new()));
+        let id = sched.add_runnable(
+            cpu,
+            Box::new(AskingCpu {
+                link: Arc::clone(&link),
+                requester: 0,
+                cursor: Arc::clone(&cursor),
+                saw: Arc::clone(&saw),
+            }),
+        );
+        *cursor.lock() = Some(sched.runnable_cursor(id).unwrap());
+        sched.run_quantum().unwrap();
+        let saw = saw.lock().clone();
+        match mode {
+            // The one runnable's live view, along its cursor: three dots a
+            // cycle.
+            ThreadingMode::Deterministic => {
+                assert_eq!(saw, [(Some(300), None), (Some(339), None)]);
+            }
+            _ => assert_eq!(saw, [(None, None), (None, None)], "{mode:?}"),
+        }
+    }
+}
+
+#[test]
 fn an_intra_tree_ratio_is_still_exact_with_another_crystal_present() {
     // The regression that matters most. Adding the cross-tree arm must not
     // have moved the NES's PPU onto it: three dots per cycle, forever, and

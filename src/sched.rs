@@ -3766,6 +3766,19 @@ struct LazyState {
     /// that asks ([`LazyState::live_here`]). Empty whenever `live` is set,
     /// and outside a dispatched round.
     lives: Vec<Live>,
+    /// A dispatched round is under way ([`Scheduler::arm_parallel_cursors`]),
+    /// which arms every view before any runnable executes: `live`, when set,
+    /// is the view of the runnable whose crystal the device is on, not
+    /// necessarily of the one that asks, and with none set the device may
+    /// still be reached by runnables executing at once. So the device's link
+    /// keeps no target and is never told it is caught up
+    /// ([`LazyLink::take_aim`], [`LazySlot::freshen`]), with workers or
+    /// without. With none the round's jobs run inline, one after another,
+    /// and a target copied from the owner's view answered every other
+    /// runnable's accesses from a cursor that was not moving; and a device
+    /// that asks [`LazyLink::target`] which kind of round it is in must get
+    /// one answer for a dispatched round, however many threads run it.
+    dispatched: bool,
     /// The tick of the slot's domain the scheduler last published.
     ///
     /// Catch-up reached from inside a memory access cannot read the clock
@@ -4169,7 +4182,8 @@ impl LazySlot {
         let Some(gate) = &state.gate else {
             return;
         };
-        if state.present > tick || self.contended.load(AtomicOrdering::Relaxed) {
+        if state.present > tick || state.dispatched || self.contended.load(AtomicOrdering::Relaxed)
+        {
             return;
         }
         // Several views, and whose a catch-up follows depends on who asks:
@@ -4355,7 +4369,10 @@ impl LazySlot {
         Ok(())
     }
 
-    /// Arm the live view of the runnable that is about to execute.
+    /// Arm the live view of the runnable that is about to execute — in a
+    /// dispatched round, of the runnable whose crystal the device is on,
+    /// which that round has already said it is in
+    /// ([`LazySlot::enter_dispatched`]).
     fn arm(&self, live: Live) {
         let mut state = self.state.lock();
         self.copy_live(Some(&live));
@@ -4389,6 +4406,7 @@ impl LazySlot {
         let mut state = self.state.lock();
         self.copy_live(Some(&live));
         state.live = Some(live);
+        state.dispatched = false;
         state.stale();
         if unsee && let Some(gate) = &state.gate {
             gate.seen_valid.store(false, AtomicOrdering::Relaxed);
@@ -4465,6 +4483,15 @@ impl LazySlot {
         state.live = None;
         // Cleared in place: a board that arms them arms them every round.
         state.lives.clear();
+        state.dispatched = false;
+        state.stale();
+    }
+
+    /// A dispatched round begins, and nothing is armed for this device yet
+    /// ([`LazyState::dispatched`]).
+    fn enter_dispatched(&self) {
+        let mut state = self.state.lock();
+        state.dispatched = true;
         state.stale();
     }
 
@@ -4476,6 +4503,7 @@ impl LazySlot {
         state.live = None;
         state.lives.clear();
         state.lives.extend(lives);
+        state.dispatched = true;
         state.stale();
     }
 
@@ -4830,8 +4858,12 @@ impl LazyLink {
     /// **without bringing it there** and, after the first call since the
     /// slot's own numbers changed, without the slot's lock.
     ///
-    /// `None` when nothing can say: no handle is attached, the round is one
-    /// that runs two runnables at once, or the device is out of its slot
+    /// `None` when nothing can say: no handle is attached, the round is a
+    /// dispatched one ([`ThreadingMode::Parallel`] or
+    /// [`ThreadingMode::Accel`], with workers or without: the runnables are
+    /// entitled to execute at once, and a device asking which kind of round
+    /// it is in gets the same answer either way), or the device is out of
+    /// its slot
     /// because its own catch-up is running further up the stack — the case
     /// in which [`LazyLink::sync`] is refused and the access is answered
     /// from where the device stands.
@@ -4867,9 +4899,9 @@ impl LazyLink {
         let aim = {
             let state = handle.slot.state.lock();
             state.device.as_ref()?;
-            // Nor where a dispatched round's views stand in for the one
-            // view: the target depends on the thread that asks.
-            if !state.lives.is_empty() {
+            // Nor where a dispatched round armed the views: the target
+            // depends on the thread that asks ([`LazyState::dispatched`]).
+            if state.dispatched {
                 return None;
             }
             // Under the slot's lock, so that whatever changes the numbers
@@ -6671,6 +6703,7 @@ impl Scheduler {
                 device: Some(device),
                 live: None,
                 lives: Vec::new(),
+                dispatched: false,
                 present,
             }),
             contended: AtomicBool::new(contended),
@@ -8502,6 +8535,9 @@ impl Scheduler {
         if self.lazy_snapshot.is_none() {
             self.lazy_snapshot = Some(self.lazy.iter().cloned().collect());
         }
+        for slot in &self.lazy {
+            slot.enter_dispatched();
+        }
         // A tree driven by more than one runnable has no single live position.
         let mut runnables_on: Vec<(OscillatorId, usize)> = Vec::new();
         for slot in &self.runnables {
@@ -8544,13 +8580,27 @@ impl Scheduler {
                 cursor.watch(None);
                 continue;
             }
-            // Its own tree always; every other slot too when nobody else could
-            // have armed it. Walking the whole slot list either way and
-            // skipping what is not this runnable's keeps one loop and one
-            // indexing rule rather than two.
+            // Its own tree always; every slot on a tree no runnable drives too
+            // when nobody else could have armed it. Walking the whole slot
+            // list either way and skipping what is not this runnable's keeps
+            // one loop and one indexing rule rather than two.
+            //
+            // Never a slot on a tree another runnable drives, alone or not:
+            // that runnable executes the round from its own position at the
+            // same time, and a view along this one's cursor would carry the
+            // device past it — or, with the round's jobs run inline, answer
+            // that runnable's accesses from a cursor that is not moving. The
+            // deterministic round never arms such a slot for anybody but the
+            // runnable executing, one at a time.
             let all = sole == Some(index);
             for (j, slot) in self.lazy.iter().enumerate() {
-                if !all && !slots.iter().any(|s| Arc::ptr_eq(s, slot)) {
+                if !slots.iter().any(|s| Arc::ptr_eq(s, slot))
+                    && (!all
+                        || self
+                            .forest
+                            .root_of(slot.domain)
+                            .is_ok_and(|slot_osc| runnables_on.iter().any(|(o, _)| *o == slot_osc)))
+                {
                     continue;
                 }
                 // The same placement the deterministic round makes
