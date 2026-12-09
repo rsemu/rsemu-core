@@ -2292,9 +2292,21 @@ impl TickCursor {
 #[derive(Debug, Clone)]
 struct Live {
     cursor: TickCursor,
-    /// The runnable's tick counter when the run call began.
+    /// A runnable tick at which this slot's domain stood exactly on one of
+    /// its own edges: the run call's first, or the last before it at which
+    /// the slot's phase was zero ([`Scheduler::live_edge`]).
+    ///
+    /// Not simply the call's first tick. A round may begin between two of
+    /// the slot's edges, and a view counted from the floor there drops that
+    /// fraction for the whole round: the runnable read up to a slot tick
+    /// short, and a device that aligns to its own clock edges — the APB
+    /// bridge's wait, a timer's lazy catch-up — answered by where *rounds*
+    /// started, which every other device on the board moves (rsemu#219).
+    /// Anchoring on an edge keeps the view exact without a remainder in the
+    /// conversion, which runs on every bus access.
     base_cursor: u64,
-    /// This slot's domain position at that same instant.
+    /// This slot's domain position at that same instant: a whole tick, with
+    /// nothing dropped.
     base_tick: u64,
     /// How the runnable's ticks convert into this slot's.
     ratio: Ratio,
@@ -2381,12 +2393,104 @@ impl Ratio {
 }
 
 impl Live {
+    /// Where a view of a runnable standing at its tick `cursor_at` counts
+    /// from, when the slot reads `tick` whole ticks and `rem_units` of its
+    /// tree's units past them, with `per` units a slot tick:
+    /// `(runnable tick, slot tick)` at the last of the slot's edges at or
+    /// before the runnable's position.
+    ///
+    /// One always lies within `den` runnable ticks back: in reduced units the
+    /// slot's phase after `e` runnable ticks is `rem + e·num` mod `den`, and
+    /// `num` is invertible modulo `den` because the ratio is reduced, so
+    /// `e ≡ −rem·num⁻¹` has a solution in `(−den, 0]`. From an edge `k` ticks
+    /// back, at slot tick `t₀ = tick − (k·num − rem)/den` (an exact
+    /// quotient), `t₀ + ⌊(e + k)·num / den⌋ = tick + ⌊(e·num + rem) / den⌋`
+    /// for every `e ≥ 0`: the forest's own count, with nothing dropped and
+    /// nothing added on the bus access path.
+    ///
+    /// The phase in reduced units: with `per = g × den`,
+    /// `⌊(r + e·g·num) / (g·den)⌋ = ⌊(⌊r / g⌋ + e·num) / den⌋` for whole `e`,
+    /// so dropping the part of `rem_units` below `g` loses nothing.
+    ///
+    /// `None` when the view counts from where it stands — the slot is on an
+    /// edge, or there is no phase to keep — and when an edge cannot be placed
+    /// (one before the runnable's first tick, which an aligned boot never
+    /// has; the view then rounds down as it did before this existed).
+    fn edge(
+        cursor_at: u64,
+        tick: u64,
+        rem_units: u64,
+        per: u64,
+        ratio: Ratio,
+    ) -> Option<(u64, u64)> {
+        let (num, den) = (ratio.num, ratio.den);
+        // `per` is `g × den` by construction ([`Scheduler::ratio_for`]); a
+        // table out of step with the forest keeps the floor rather than guess.
+        if den <= 1 || rem_units == 0 || per == 0 || num == 0 || !per.is_multiple_of(den) {
+            return None;
+        }
+        let g = per / den;
+        let rem = rem_units / g;
+        if rem == 0 || rem >= den {
+            return None;
+        }
+        // `k = rem · num⁻¹ mod den`: how many runnable ticks back the edge
+        // is. With `num ≡ 1` — a slot an integer factor slower, an APB clock
+        // under its AHB, or a Master System's VDP at 3/2 of its Z80 — that
+        // is `rem` itself, and this runs at every turn on such a board.
+        let k = match num % den {
+            1 => rem,
+            n => {
+                let inv = inverse_mod(n, den)?;
+                match rem.checked_mul(inv) {
+                    Some(p) => p % den,
+                    None => {
+                        u64::try_from(u128::from(rem) * u128::from(inv) % u128::from(den)).ok()?
+                    }
+                }
+            }
+        };
+        // `k·num − rem`, a multiple of `den`, in slot ticks.
+        let whole = match k.checked_mul(num) {
+            Some(p) => (p - rem) / den,
+            None => {
+                u64::try_from((u128::from(k) * u128::from(num) - u128::from(rem)) / u128::from(den))
+                    .ok()?
+            }
+        };
+        Some((cursor_at.checked_sub(k)?, tick.checked_sub(whole)?))
+    }
+
     /// Where this slot's domain stands, given what the runnable has published.
     #[inline]
     fn present(&self) -> u64 {
         let elapsed = self.cursor.get().saturating_sub(self.base_cursor);
         self.base_tick.saturating_add(self.ratio.forward(elapsed))
     }
+
+    /// The runnable tick at which this slot's domain first reads `tick`:
+    /// [`Live::present`] inverted and rounded up. A tick at or behind the
+    /// view's base is reached at the base.
+    fn reach(&self, tick: u64) -> u64 {
+        let ahead = tick.saturating_sub(self.base_tick);
+        self.base_cursor.saturating_add(self.ratio.backward(ahead))
+    }
+}
+
+/// `a⁻¹ mod m` for coprime `a` and `m > 1`, by the extended Euclidean
+/// algorithm; `None` when they are not coprime.
+fn inverse_mod(a: u64, m: u64) -> Option<u64> {
+    let (mut r0, mut r1) = (i128::from(m), i128::from(a));
+    let (mut t0, mut t1) = (0i128, 1i128);
+    while r1 != 0 {
+        let q = r0 / r1;
+        (r0, r1) = (r1, r0 - q * r1);
+        (t0, t1) = (t1, t0 - q * t1);
+    }
+    if r0 != 1 {
+        return None;
+    }
+    u64::try_from(t0.rem_euclid(i128::from(m))).ok()
 }
 
 /// One runnable's position, expressed in one lazily-advanced slot's ticks, for
@@ -2402,7 +2506,9 @@ impl Live {
 ///   the line is then exactly the forest's own count at the runnable's
 ///   position ([`ClockForest::tick_line`]), so the next round's anchor — the
 ///   same function, one round on — can never land below a value this one
-///   produced.
+///   produced. ([`Live`] gets the same exactness by anchoring on one of the
+///   slot's edges instead, which keeps the remainder off the bus access
+///   path.)
 /// * `cap` bounds a line across two crystals, where there is no exact
 ///   relationship to preserve: nothing a reader sees this round exceeds where
 ///   the slot's crystal will stand when the round closes, and that is where
@@ -4223,8 +4329,7 @@ impl LazySlot {
             return Some(now + 1);
         }
         let event = tick_of(device.as_ref())?;
-        let ahead = event.saturating_sub(live.base_tick);
-        Some(live.base_cursor.saturating_add(live.ratio.backward(ahead)))
+        Some(live.reach(event))
     }
 
     /// Drop it again, so a sync between quanta uses the published position.
@@ -5281,10 +5386,7 @@ impl LazyHandle {
         let live = {
             let state = self.slot.state.lock();
             state.live.as_ref().and_then(|live| {
-                (live.cursor.is_same(&cursor) && live.ratio.num != 0).then(|| {
-                    live.base_cursor
-                        .saturating_add(live.ratio.backward(until.saturating_sub(live.base_tick)))
-                })
+                (live.cursor.is_same(&cursor) && live.ratio.num != 0).then(|| live.reach(until))
             })
         };
         let target = match live {
@@ -8180,9 +8282,11 @@ impl Scheduler {
         for (index, slots) in trees.iter().enumerate() {
             let domain = self.runnables[index].domain;
             let cursor = self.runnables[index].cursor.clone();
-            let (Ok(osc), Ok(base_cursor)) =
-                (self.forest.root_of(domain), self.forest.ticks(domain))
-            else {
+            let (Ok(osc), Ok(base_cursor), Ok(here)) = (
+                self.forest.root_of(domain),
+                self.forest.ticks(domain),
+                self.forest.position(domain),
+            ) else {
                 cursor.watch(None);
                 continue;
             };
@@ -8199,15 +8303,24 @@ impl Scheduler {
                 if !all && !slots.iter().any(|s| Arc::ptr_eq(s, slot)) {
                     continue;
                 }
-                let (Some(ratio), Ok(base_tick)) = (
-                    self.ratios_of(index).get(j).copied().flatten(),
-                    self.forest.ticks(slot.domain),
-                ) else {
+                // The same placement the deterministic round makes
+                // ([`Scheduler::arm_live_cursors`]): on the runnable's own
+                // crystal, at its exact position, phase included.
+                let Some(ratio) = self.ratios_of(index).get(j).copied().flatten() else {
                     continue;
+                };
+                let same = self.forest.root_of(slot.domain) == Ok(osc);
+                let Ok(base_tick) = self.forest.ticks(slot.domain) else {
+                    continue;
+                };
+                let (from, base_tick) = if ratio.den != 1 && same {
+                    self.live_edge(slot.domain, here, base_cursor, base_tick, ratio)
+                } else {
+                    (base_cursor, base_tick)
                 };
                 slot.arm(Live {
                     cursor: cursor.clone(),
-                    base_cursor,
+                    base_cursor: from,
                     base_tick,
                     ratio,
                 });
@@ -8217,6 +8330,34 @@ impl Scheduler {
             } else {
                 cursor.watch(Some(Arc::clone(slots)));
             }
+        }
+    }
+
+    /// Where a live view of `slot`, slower than the runnable on the
+    /// runnable's own crystal, counts from: `(runnable tick, slot tick)` at
+    /// the last of the slot's edges at or before the runnable's position —
+    /// `base_cursor` in its ticks, `here` in the crystal's units — where the
+    /// slot's count is `base_tick` ([`Live::edge`]).
+    ///
+    /// Out of line: every slot is armed at every turn, and a Game Boy ends a
+    /// turn every few cycles with every one of its slots at least as fast as
+    /// its core. Kept beside the plain placement rather than inside it, that
+    /// placement compiles exactly as it did before phases were kept.
+    #[inline(never)]
+    fn live_edge(
+        &self,
+        slot: DomainId,
+        here: u64,
+        base_cursor: u64,
+        base_tick: u64,
+        ratio: Ratio,
+    ) -> (u64, u64) {
+        match self.forest.tick_line(slot, here) {
+            Ok((whole, rem_units, per)) if whole == base_tick && rem_units != 0 => {
+                Live::edge(base_cursor, whole, rem_units, per, ratio)
+                    .unwrap_or((base_cursor, base_tick))
+            }
+            _ => (base_cursor, base_tick),
         }
     }
 
@@ -8478,9 +8619,16 @@ impl Scheduler {
                 unarmed(&mut next);
                 continue;
             };
+            // A slot slower than the runnable on its crystal may stand between
+            // two of its edges, and the view then counts from the last one.
+            let (from, base_tick) = if ratio.den != 1 && slot_osc == osc {
+                self.live_edge(slot.domain, here, base_cursor, base_tick, ratio)
+            } else {
+                (base_cursor, base_tick)
+            };
             let live = Live {
                 cursor: cursor.clone(),
-                base_cursor,
+                base_cursor: from,
                 base_tick,
                 ratio,
             };

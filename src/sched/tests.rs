@@ -5827,3 +5827,66 @@ fn two_coupled_processors_awake_run_a_slice_at_a_time() {
         assert_eq!(sched.forest().ticks(domain).unwrap(), 1_789);
     }
 }
+
+/// A live view is the forest's exact count from wherever the round began,
+/// between two of the slot's edges included (rsemu#219): anchored on the last
+/// edge before the runnable's position, it reads
+/// `⌊(units at the start + e × mul) / per⌋` after `e` runnable ticks, for
+/// every pair of rates and every starting phase, and [`Live::reach`] is its
+/// exact inverse.
+#[test]
+fn a_live_view_keeps_the_phase_a_round_began_at() {
+    for mul in 1..=7u64 {
+        for per in 1..=9u64 {
+            let (num, den) = reduce(u128::from(mul), u128::from(per));
+            let ratio = Ratio {
+                num: num as u64,
+                den: den as u64,
+            };
+            for here in 0..(3 * mul * per) {
+                // The runnable at tick 40 + here, the slot 500 ticks and
+                // `here % per` units past its own count there.
+                let at = 40 + here;
+                let whole = 500 + here / per;
+                let cursor = TickCursor::new();
+                let (base_cursor, base_tick) =
+                    Live::edge(at, whole, here % per, per, ratio).unwrap_or((at, whole));
+                let live = Live {
+                    cursor: cursor.clone(),
+                    base_cursor,
+                    base_tick,
+                    ratio,
+                };
+                let exact = |e: u64| whole + (here % per + e * mul) / per;
+                for e in 0..(3 * per + 2) {
+                    cursor.set(at + e);
+                    assert_eq!(
+                        live.present(),
+                        exact(e),
+                        "{mul}/{per} from phase {here}, {e} ticks on"
+                    );
+                }
+                for t in whole..whole + 2 * mul + 2 {
+                    let first = (0..).find(|e| exact(*e) >= t).unwrap();
+                    assert_eq!(
+                        live.reach(t).max(at),
+                        at + first,
+                        "{mul}/{per} from phase {here}: reaching {t}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inverse_mod_inverts() {
+    for m in 2..40u64 {
+        for a in 1..m {
+            match inverse_mod(a, m) {
+                Some(inv) => assert_eq!(a * inv % m, 1, "{a}⁻¹ mod {m}"),
+                None => assert_ne!(reduce(u128::from(a), u128::from(m)).1, u128::from(m)),
+            }
+        }
+    }
+}
