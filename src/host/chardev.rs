@@ -50,7 +50,32 @@
 
 use ::core::fmt;
 use alloc::collections::VecDeque;
+use alloc::sync::Weak;
 use alloc::vec::Vec;
+
+/// Told by a [`CharDevice`] that host input is about to be queued for the
+/// guest — [`CharDevice::listen`].
+///
+/// # Why a device wants to know
+///
+/// A port has no notion of *when* the host sent a byte, so a device that puts
+/// bytes on a timed line stamps each with the earliest instant it can know of
+/// it: the last time it looked at the port and found it empty. A device the
+/// scheduler catches up at every round's close looks once a round, and its
+/// stamp is never older than that. One it leaves standing between its events
+/// (`Device::quiet_between_events`) may not have looked for many rounds, and
+/// a byte stamped from there arrives in the past. Told *before* the byte is
+/// queued, the device catches itself up to the present and finds the port as
+/// it was — empty, so the stamp is now — exactly as a round's close would
+/// have left it.
+///
+/// Called with no lock of the port's held, from whatever queues the input:
+/// the record/replay seam's delivery between two scheduler rounds
+/// (`Machine::pump_inputs`), or a host thread feeding a port directly.
+pub trait InputListener: Send + Sync {
+    /// Host input for the guest is about to be queued.
+    fn input_coming(&self);
+}
 
 /// A bidirectional stream of bytes between a device model and the host.
 ///
@@ -97,6 +122,19 @@ pub trait CharDevice: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Ask to be told, before every queueing of host input, through
+    /// `listener` ([`InputListener`]); returns whether this backend will.
+    ///
+    /// Held weakly, so a port outliving the device does not keep it alive,
+    /// and a listener gone is forgotten. `false` — the default — for a
+    /// backend whose input appears without anyone calling into it (a link
+    /// to another device, a terminal read in place): a device that needs the
+    /// notice keeps looking at the port at every round's close instead.
+    fn listen(&self, listener: Weak<dyn InputListener>) -> bool {
+        let _ = listener;
+        false
+    }
+
     /// One byte from the host, if there is one.
     fn read_byte(&self) -> Option<u8> {
         let mut byte = [0u8; 1];
@@ -128,6 +166,9 @@ pub const PORT_CAPACITY: usize = 64 * 1024;
 /// [`Terminal::pump`]: super::terminal::Terminal::pump
 pub struct CharPort {
     state: crate::core::sync::Mutex<PortState>,
+    /// Who [`CharPort::feed`] tells first ([`CharDevice::listen`]). Its own
+    /// leaf, never held across a call to one of them.
+    listeners: crate::core::sync::Mutex<Vec<Weak<dyn InputListener>>>,
 }
 
 /// The two queues. Separate struct so one lock covers both, which keeps
@@ -170,6 +211,22 @@ impl CharPort {
             // A leaf: nothing is ever locked while this one is held, so it
             // nests under a device's own state lock and under the bus.
             state: crate::core::sync::Mutex::new(PortState::default()),
+            listeners: crate::core::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Tell every listener input is coming, with no lock of the port's held:
+    /// a listener catches its device up, which reads this port.
+    fn announce(&self) {
+        let listeners: Vec<_> = {
+            let mut listeners = self.listeners.lock();
+            listeners.retain(|l| l.strong_count() > 0);
+            listeners.clone()
+        };
+        for listener in listeners {
+            if let Some(listener) = listener.upgrade() {
+                listener.input_coming();
+            }
         }
     }
 
@@ -180,7 +237,13 @@ impl CharPort {
     /// Short when the queue is within [`PORT_CAPACITY`] of full, which for
     /// input means a user typing faster than the guest polls — dropping the
     /// overflow is what a real keyboard with one latch does anyway.
+    ///
+    /// Every [listener](CharDevice::listen) is told first.
     pub fn feed(&self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        self.announce();
         let mut state = self.state.lock();
         let room = PORT_CAPACITY.saturating_sub(state.to_guest.len());
         let take = room.min(bytes.len());
@@ -226,6 +289,11 @@ impl CharPort {
 }
 
 impl CharDevice for CharPort {
+    fn listen(&self, listener: Weak<dyn InputListener>) -> bool {
+        self.listeners.lock().push(listener);
+        true
+    }
+
     fn input_pending(&self) -> Option<bool> {
         Some(self.pending_input() > 0)
     }

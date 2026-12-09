@@ -87,3 +87,38 @@ fn two_builds_with_one_port_name_are_two_ports() {
     a.feed(b"only mine");
     assert_eq!(b.pending_input(), 0);
 }
+
+#[test]
+fn a_listener_hears_before_the_bytes_are_queued_and_is_forgotten_once_gone() {
+    use crate::core::sync::{AtomicUsize, Ordering};
+
+    struct Seen {
+        port: Arc<CharPort>,
+        heard: AtomicUsize,
+    }
+    impl InputListener for Seen {
+        fn input_coming(&self) {
+            // Before the bytes: the port is still empty, and its lock is free.
+            assert_eq!(self.port.pending_input(), 0);
+            self.heard.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let port = Arc::new(CharPort::new());
+    let seen = Arc::new(Seen {
+        port: Arc::clone(&port),
+        heard: AtomicUsize::new(0),
+    });
+    let weak: alloc::sync::Weak<dyn InputListener> =
+        Arc::downgrade(&(Arc::clone(&seen) as Arc<dyn InputListener>));
+    assert!(port.listen(weak));
+    assert_eq!(port.feed(b""), 0, "nothing queued, nothing told");
+    assert_eq!(seen.heard.load(Ordering::Relaxed), 0);
+    assert_eq!(port.feed(b"x"), 1);
+    assert_eq!(seen.heard.load(Ordering::Relaxed), 1);
+    assert_eq!(port.read_byte(), Some(b'x'));
+
+    drop(seen);
+    assert_eq!(port.feed(b"y"), 1, "a listener gone is skipped");
+    assert_eq!(port.listeners.lock().len(), 0);
+}
