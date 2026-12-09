@@ -1232,7 +1232,8 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// Saying yes is three promises, which
     /// [`Scheduler::sync_lazy_devices`](crate::core::sched::Scheduler::sync_lazy_devices)
     /// spells out: `advance_to` short of the next event changes nothing
-    /// outside the device; two catch-ups compose into one; and the next event
+    /// outside the device that anything can see without catching it up
+    /// first; two catch-ups compose into one; and the next event
     /// moves only through the device's own handle or link, or
     /// [`LazyHandle::event_moved`]. The third is asserted in debug builds.
     ///

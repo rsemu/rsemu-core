@@ -6976,7 +6976,7 @@ impl Scheduler {
     ///
     /// It is caught up instead by whatever reaches it next — an access, its
     /// event bounding a round, [`Scheduler::sync_every_lazy_device`] before a
-    /// snapshot or a reset — over the whole interval in one walk where it
+    /// snapshot, a reset or a flush — over the whole interval in one walk where it
     /// would have taken one a round. What a device promises by declaring is
     /// what makes that the same thing:
     ///
@@ -6984,7 +6984,11 @@ impl Scheduler {
     ///    tick short of its next event drives no wire and no pin it was not
     ///    already driving, touches no memory and no other device, asks for no
     ///    clock, and changes nothing another component reads without
-    ///    catching it up first.
+    ///    catching it up first. A part that nothing but this device can reach,
+    ///    and that every reader reaches only through a catch-up of it, counts
+    ///    as part of the device here: an SPI master may carry a frame into a
+    ///    flash chip during `advance_to` when every part on its link says so
+    ///    (`SpiSlave::seen_only_through_master`).
     /// 2. **Advancing composes.** Two catch-ups to `a` and then `b` leave it
     ///    exactly as one to `b` does, when no event of its own lies between:
     ///    no remainder rounded per call, nothing sampled from outside at the
