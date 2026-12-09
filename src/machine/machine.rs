@@ -700,9 +700,18 @@ impl Machine {
     ///
     /// # Errors
     ///
-    /// The first [`Device::flush`] that refused.
+    /// The first [`Device::flush`] that refused, or the scheduler's refusal to
+    /// catch the lazily advanced devices up, which comes first and still
+    /// leaves every device asked.
     pub fn flush(&self) -> Result<()> {
-        let mut first = None;
+        // A round's close may leave a device that declared itself quiet where
+        // it stands (`Device::quiet_between_events`), and not every way out of
+        // a run brings it to the present: `run_quantum` does not, nor does a
+        // run that stops on an error. What such a device holds for the host —
+        // a page a program operation finishes writing, a byte a transmitter
+        // has yet to shift out — is only there once it has been caught up, so
+        // the flush starts from where a device caught up every round would be.
+        let mut first = self.sched.sync_every_lazy_device().err().map(Error::from);
         for entry in &self.devices {
             if let Err(e) = entry.device.flush()
                 && first.is_none()
