@@ -866,7 +866,7 @@ pub struct RealizeOptions {
     pub recorder: Option<Arc<Recorder>>,
     /// Catch every lazily advanced device up at every scheduler round's
     /// close, whatever it declares
-    /// ([`Device::quiet_between_events`](crate::core::device::Device::quiet_between_events)).
+    /// ([`Device::quiet_between_events`]).
     ///
     /// The reference a test holds a device's word against: a quiet device
     /// promises that being left behind by a round's close changes nothing,

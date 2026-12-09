@@ -5234,7 +5234,7 @@ impl LazyHandle {
     /// *The executing runnable* is the one whose `run` call the calling host
     /// thread is inside: the one the deterministic round records, or in a
     /// dispatched round, where several execute at once, the one the round
-    /// recorded on this thread ([`Readers::on_this_thread`]) — an edge is
+    /// recorded on this thread (`Readers::on_this_thread`) — an edge is
     /// driven by an instruction, and the instruction runs on its runnable's
     /// thread.
     ///
