@@ -3866,6 +3866,11 @@ struct LazyGate {
     /// cursor of the runnable that is executing. Meaningless while `aimed`
     /// is clear, and written with it.
     live: AtomicBool,
+    /// What the device last told [`LazyLink::set_quiet`], inverted: set
+    /// while it has work moving between its events. Kept here so that a
+    /// device telling the same thing on every catch-up costs one load, and
+    /// so that a word given before the handle is attached is not lost.
+    loud: AtomicBool,
 }
 
 /// The shortest stretch, in the executing runnable's ticks, a device is worth
@@ -3926,6 +3931,12 @@ struct LazySlot {
     /// The device said it may be left behind by a round's close
     /// ([`LazyDevice::quiet_between_events`]). Asked once, at registration.
     quiet: bool,
+    /// The device said that for now it may not be
+    /// ([`LazyHandle::set_quiet`]): it has work moving between its events.
+    /// A round's close passes by a device that is `quiet` and not `loud`.
+    /// Written by the device as its work starts and ends, which every load
+    /// and reset of it does too, so it is in no snapshot.
+    loud: AtomicBool,
     /// The device's next event as the scheduler last read it, `u64::MAX` for
     /// none: what a round's close and [`Scheduler::lazy_deadline`] go by for
     /// a quiet device nothing has reached since. Derived state, in no
@@ -4026,7 +4037,7 @@ impl LazySlot {
     /// has reached it since its event was last read, and that event is not
     /// due by `reached` ([`Scheduler::sync_lazy_devices`]).
     fn may_pass(&self, forest: &ClockForest, reached: GlobalTime) -> bool {
-        if !self.quiet || self.dirty.load(AtomicOrdering::Relaxed) {
+        if !self.quiet_now() || self.dirty.load(AtomicOrdering::Relaxed) {
             return false;
         }
         let event = self.event.load(AtomicOrdering::Relaxed);
@@ -4034,6 +4045,24 @@ impl LazySlot {
             || forest
                 .global_time_of_tick(self.domain, event)
                 .is_ok_and(|at| at > reached)
+    }
+
+    /// Whether the device is quiet between events at this moment: it
+    /// declared so at registration and has not said otherwise since
+    /// ([`LazyHandle::set_quiet`]).
+    #[inline]
+    fn quiet_now(&self) -> bool {
+        self.quiet && !self.loud.load(AtomicOrdering::Relaxed)
+    }
+
+    /// [`LazyHandle::set_quiet`].
+    fn set_quiet(&self, quiet: bool) {
+        self.loud.store(!quiet, AtomicOrdering::Relaxed);
+        if !quiet {
+            // The event a close last read is no longer all there is to the
+            // device: the next close catches it up and reads it again.
+            self.dirty.store(true, AtomicOrdering::Relaxed);
+        }
     }
 
     /// A round's close has read the device's next event, with nothing left
@@ -4720,6 +4749,9 @@ impl LazyLink {
         self.gate.fresh.store(false, AtomicOrdering::Relaxed);
         self.gate.aimed.store(false, AtomicOrdering::Relaxed);
         self.gate.seen_valid.store(false, AtomicOrdering::Relaxed);
+        handle
+            .slot
+            .set_quiet(!self.gate.loud.load(AtomicOrdering::Relaxed));
         handle.slot.state.lock().gate = Some(Arc::clone(&self.gate));
         *self.handle.lock() = Some(handle);
     }
@@ -4729,6 +4761,26 @@ impl LazyLink {
     #[must_use]
     pub fn handle(&self) -> Option<LazyHandle> {
         self.handle.lock().clone()
+    }
+
+    /// [`LazyHandle::set_quiet`], for a device that says it every time it
+    /// works out its next event: a word that repeats the last one costs a
+    /// load, and one given before the handle is attached is handed to the
+    /// slot by [`LazyLink::attach`].
+    ///
+    /// Takes the link's lock when the word changes, so call it with no lock
+    /// of rank [`LockRank::LEAF`](crate::core::sync::LockRank::LEAF) or
+    /// above held (the link's rank, if it was made
+    /// [`LazyLink::with_rank`]). Calls that can race must be ordered by the
+    /// device, as one under its own state lock is.
+    pub fn set_quiet(&self, quiet: bool) {
+        if self.gate.loud.load(AtomicOrdering::Relaxed) != quiet {
+            return;
+        }
+        self.gate.loud.store(!quiet, AtomicOrdering::Relaxed);
+        if let Some(handle) = self.handle.lock().as_ref() {
+            handle.set_quiet(quiet);
+        }
     }
 
     /// Whether a [`LazyHandle::sync`] now would advance nothing, for a
@@ -5113,6 +5165,27 @@ impl LazyHandle {
     /// device's own sink, after its critical section; it takes no lock.
     pub fn event_moved(&self) {
         self.slot.touch();
+    }
+
+    /// Say whether the device is, **for now**, quiet between its events in
+    /// the sense of [`LazyDevice::quiet_between_events`] — for a device that
+    /// keeps that promise only while idle.
+    ///
+    /// A DMA engine moves memory between its events as its credit pays for
+    /// it, and a core reading the memory does not catch it up: while a
+    /// transfer runs it must be caught up at every round's close, as a device
+    /// that never declared. Idle, nothing of it moves, and a close may pass
+    /// it by. Such a device declares `quiet_between_events` and calls this
+    /// with `false` when work starts and `true` when it ends — from wherever
+    /// it works out its next event, since that is where it learns either.
+    ///
+    /// Turning quiet off notes the device as reached, so the next close
+    /// catches it up and reads its event again; turning it on needs nothing,
+    /// since a device that was caught up every round while loud is where a
+    /// close left it. Says nothing for a device that did not declare: that
+    /// one is caught up at every close regardless. Takes no lock.
+    pub fn set_quiet(&self, quiet: bool) {
+        self.slot.set_quiet(quiet);
     }
 
     /// Whether an event this device takes on in the middle of a round can
@@ -6608,6 +6681,7 @@ impl Scheduler {
             board: self.board.clone(),
             ends_runs: self.config.mode != ThreadingMode::Accel,
             quiet,
+            loud: AtomicBool::new(false),
             event: AtomicU64::new(u64::MAX),
             dirty: AtomicBool::new(true),
             crowded: AtomicBool::new(false),
@@ -6864,7 +6938,8 @@ impl Scheduler {
     ///   a runnable's cursor, no [`LazyHandle::event_moved`], no reset or
     ///   restored snapshot;
     /// * its next event, as last read, is not due by [`Scheduler::reached`];
-    /// * it did not decline (the default declines).
+    /// * it did not decline (the default declines), and has not said that for
+    ///   now it is not quiet ([`LazyHandle::set_quiet`]).
     ///
     /// It is caught up instead by whatever reaches it next — an access, its
     /// event bounding a round, [`Scheduler::sync_every_lazy_device`] before a
@@ -7034,7 +7109,7 @@ impl Scheduler {
         for (index, slot) in self.lazy.iter().enumerate() {
             // A quiet device nothing has reached since the last close is
             // where that close read it ([`Scheduler::sync_lazy_devices`]).
-            let event = if slot.quiet && !slot.dirty.load(AtomicOrdering::Relaxed) {
+            let event = if slot.quiet_now() && !slot.dirty.load(AtomicOrdering::Relaxed) {
                 Some(slot.event.load(AtomicOrdering::Relaxed)).filter(|&e| e != u64::MAX)
             } else {
                 slot.next_event_tick()

@@ -2673,6 +2673,65 @@ fn a_quiet_device_still_has_its_event_bound_a_round_and_delivered() {
     assert!(sched.forest().ticks(ppu).unwrap() <= event);
 }
 
+#[test]
+fn a_device_quiet_only_while_idle_is_caught_up_every_round_while_it_says_so() {
+    let (mut sched, cpu, ppu) = nes_scheduler();
+    sched.add_runnable(cpu, Box::new(Cpu::default()));
+    let (id, q) = watched(&mut sched, ppu, true);
+    round(&mut sched);
+    let handle = sched.lazy_handle(id).unwrap();
+    // Work starts: nothing else reaches it, yet every close catches it up.
+    handle.set_quiet(false);
+    for _ in 0..3 {
+        round(&mut sched);
+        assert_eq!(
+            q.tick.load(AtomicOrdering::Relaxed),
+            sched.forest().ticks(ppu).unwrap()
+        );
+    }
+    // Work ends: passed by again from the close after.
+    handle.set_quiet(true);
+    round(&mut sched);
+    let at = q.tick.load(AtomicOrdering::Relaxed);
+    round(&mut sched);
+    round(&mut sched);
+    assert_eq!(q.tick.load(AtomicOrdering::Relaxed), at);
+    assert!(at < sched.forest().ticks(ppu).unwrap());
+    // A device that never declared is not made quiet by saying so.
+    let (other, loud) = watched(&mut sched, ppu, false);
+    sched.lazy_handle(other).unwrap().set_quiet(true);
+    round(&mut sched);
+    round(&mut sched);
+    assert_eq!(
+        loud.tick.load(AtomicOrdering::Relaxed),
+        sched.forest().ticks(ppu).unwrap()
+    );
+}
+
+#[test]
+fn a_links_word_on_quiet_given_before_attach_reaches_the_slot() {
+    let (mut sched, cpu, ppu) = nes_scheduler();
+    sched.add_runnable(cpu, Box::new(Cpu::default()));
+    let (id, q) = watched(&mut sched, ppu, true);
+    let link = LazyLink::new();
+    link.set_quiet(false);
+    link.attach(sched.lazy_handle(id).unwrap());
+    round(&mut sched);
+    round(&mut sched);
+    assert_eq!(
+        q.tick.load(AtomicOrdering::Relaxed),
+        sched.forest().ticks(ppu).unwrap()
+    );
+    // Repeated words cost nothing and change nothing; the change does.
+    link.set_quiet(false);
+    link.set_quiet(true);
+    link.set_quiet(true);
+    round(&mut sched);
+    let at = q.tick.load(AtomicOrdering::Relaxed);
+    round(&mut sched);
+    assert_eq!(q.tick.load(AtomicOrdering::Relaxed), at);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "declares itself quiet between events")]
