@@ -1236,6 +1236,13 @@ struct CursorInner {
     /// The runnable is a processor that paces its sleep against its peers
     /// ([`TickCursor::pace_against_peers`]).
     paces: AtomicBool,
+    /// The host thread this runnable is executing on, as
+    /// [`thread_token`](crate::core::sync::thread_token) names it, for the
+    /// length of one `run` call of a dispatched round; zero otherwise. What
+    /// lets a device reached from inside that call say whose instruction
+    /// reached it ([`Readers::on_this_thread`]) when several runnables are
+    /// executing at once and the deterministic round's one record cannot.
+    host: AtomicU64,
 }
 
 /// How many runnables a dispatched round has inside their `run` calls at
@@ -1247,11 +1254,19 @@ struct InFlight {
 }
 
 impl InFlight {
-    /// `run`, counted in and out.
-    fn run(&self, runnable: &mut dyn Runnable, budget: Budget) -> Consumed {
+    /// `run`, counted in and out, with `cursor` recording the host thread
+    /// it executes on for its length ([`TickCursor::on_thread`]).
+    fn run_on_thread(
+        &self,
+        cursor: &TickCursor,
+        runnable: &mut dyn Runnable,
+        budget: Budget,
+    ) -> Consumed {
         let now = self.now.fetch_add(1, AtomicOrdering::AcqRel) + 1;
         self.most.fetch_max(now, AtomicOrdering::AcqRel);
+        cursor.on_thread();
         let used = runnable.run(budget);
+        cursor.off_thread();
         self.now.fetch_sub(1, AtomicOrdering::AcqRel);
         used
     }
@@ -1452,6 +1467,7 @@ impl TickCursor {
                 progress: AtomicU64::new(0),
                 phase: AtomicU8::new(PHASE_OUT),
                 paces: AtomicBool::new(false),
+                host: AtomicU64::new(0),
             }),
         }
     }
@@ -1494,6 +1510,27 @@ impl TickCursor {
     fn leave(&self, at: u64) {
         self.inner.progress.store(at, AtomicOrdering::Release);
         self.inner.phase.store(PHASE_OUT, AtomicOrdering::Release);
+    }
+
+    /// Say that this runnable's `run` call is executing on the calling host
+    /// thread until [`TickCursor::off_thread`]: a dispatched round calls it
+    /// on the thread that runs the call, immediately before it.
+    fn on_thread(&self) {
+        self.inner
+            .host
+            .store(crate::core::sync::thread_token(), AtomicOrdering::Release);
+    }
+
+    /// The `run` call [`TickCursor::on_thread`] began has returned.
+    fn off_thread(&self) {
+        self.inner.host.store(0, AtomicOrdering::Release);
+    }
+
+    /// Whether this runnable's `run` call is executing on the host thread
+    /// that `token` names ([`TickCursor::on_thread`]).
+    #[inline]
+    fn runs_on(&self, token: u64) -> bool {
+        self.inner.host.load(AtomicOrdering::Acquire) == token
     }
 
     /// Enter a dispatched round standing at `at`, with `peers` beside it.
@@ -3049,6 +3086,24 @@ impl Readers {
         self.cursors.lock().get(index).cloned()
     }
 
+    /// The cursor of the runnable whose `run` call the calling host thread
+    /// is inside, if any: the one [`Readers::executing`] names under the
+    /// deterministic round, else the one a dispatched round recorded on
+    /// this thread ([`TickCursor::on_thread`]). Cloned out, as in
+    /// [`Readers::cursor_of`].
+    ///
+    /// `None` between `run` calls and on a thread that is running none —
+    /// a host thread delivering an input while a dispatched round runs.
+    fn on_this_thread(&self) -> Option<TickCursor> {
+        let index = self.executing.load(AtomicOrdering::Relaxed);
+        let cursors = self.cursors.lock();
+        if index != NOBODY_EXECUTING {
+            return cursors.get(index).cloned();
+        }
+        let token = crate::core::sync::thread_token();
+        cursors.iter().find(|c| c.runs_on(token)).cloned()
+    }
+
     /// The cursor of the runnable bound to `requester`, if any.
     ///
     /// Cloned out, so that nothing is held while the caller takes the cursor's
@@ -3704,6 +3759,13 @@ struct LazyState {
     device: Option<Box<dyn LazyDevice>>,
     /// The executing runnable's live position, while one is executing.
     live: Option<Live>,
+    /// One live view per runnable that may speak for this device in a
+    /// dispatched round, where several are executing at once and `live`
+    /// can name only one of them ([`Scheduler::arm_parallel_cursors`]).
+    /// A catch-up follows the view of the runnable executing on the thread
+    /// that asks ([`LazyState::live_here`]). Empty whenever `live` is set,
+    /// and outside a dispatched round.
+    lives: Vec<Live>,
     /// The tick of the slot's domain the scheduler last published.
     ///
     /// Catch-up reached from inside a memory access cannot read the clock
@@ -3735,6 +3797,42 @@ impl LazyState {
     fn vacate(&self) {
         if let Some(gate) = &self.gate {
             gate.aimed.store(false, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Of a dispatched round's views ([`LazyState::lives`]), the one of the
+    /// runnable executing on the calling host thread, if it has one.
+    #[inline]
+    fn live_here(&self) -> Option<&Live> {
+        if self.lives.is_empty() {
+            return None;
+        }
+        let token = crate::core::sync::thread_token();
+        self.lives.iter().find(|live| live.cursor.runs_on(token))
+    }
+
+    /// The live view armed with `cursor`, whichever of the two places holds
+    /// it.
+    fn live_of(&self, cursor: &TickCursor) -> Option<&Live> {
+        match &self.live {
+            Some(live) if live.cursor.is_same(cursor) => Some(live),
+            Some(_) => None,
+            None => self.lives.iter().find(|live| live.cursor.is_same(cursor)),
+        }
+    }
+
+    /// Where a catch-up now brings the device: the published position, or
+    /// the position of the runnable it is caught up along when that is
+    /// further — `live`'s, or in a dispatched round the view of the runnable
+    /// executing on this thread.
+    #[inline]
+    fn target(&self) -> u64 {
+        match &self.live {
+            Some(live) => self.present.max(live.present()),
+            None => match self.live_here() {
+                Some(live) => self.present.max(live.present()),
+                None => self.present,
+            },
         }
     }
 }
@@ -3868,16 +3966,13 @@ struct LazySlot {
 impl LazySlot {
     /// Whether an event this device arms during `cursor`'s `run` call is
     /// placed from where that runnable stands: the device is caught up along
-    /// that cursor, or it asked for read views.
+    /// that cursor (its only view, or its own among a dispatched round's),
+    /// or it asked for read views.
     fn places_writes_for(&self, cursor: &TickCursor) -> bool {
         if self.read_at_readers.load(AtomicOrdering::Relaxed) {
             return true;
         }
-        self.state
-            .lock()
-            .live
-            .as_ref()
-            .is_some_and(|live| live.cursor.is_same(cursor))
+        self.state.lock().live_of(cursor).is_some()
     }
 }
 
@@ -4048,6 +4143,11 @@ impl LazySlot {
         if state.present > tick || self.contended.load(AtomicOrdering::Relaxed) {
             return;
         }
+        // Several views, and whose a catch-up follows depends on who asks:
+        // nothing a plain load could be told stays true for the next one.
+        if state.live.is_none() && !state.lives.is_empty() {
+            return;
+        }
         if let Some(live) = &state.live {
             // One of the device's ticks lasts `den / num` of the runnable's:
             // a device that fast is refused before the division below.
@@ -4127,10 +4227,7 @@ impl LazySlot {
             // The executing runnable's live position, where there is one, is
             // ahead of what the forest has been told: the quantum has not ended
             // yet. It is the honest target -- see [`TickCursor`].
-            let target = match &state.live {
-                Some(live) => state.present.max(live.present()),
-                None => state.present,
-            };
+            let target = state.target();
             let Some(device) = state.device.as_ref() else {
                 drop(state);
                 self.wait_for_the_other_thread(id, &mut spins)?;
@@ -4337,6 +4434,19 @@ impl LazySlot {
         let mut state = self.state.lock();
         self.copy_live(None);
         state.live = None;
+        // Cleared in place: a board that arms them arms them every round.
+        state.lives.clear();
+        state.stale();
+    }
+
+    /// Arm a dispatched round's views, one per runnable that may speak for
+    /// the device ([`LazyState::lives`]), in place of any single one.
+    fn arm_lives(&self, lives: impl Iterator<Item = Live>) {
+        let mut state = self.state.lock();
+        self.copy_live(None);
+        state.live = None;
+        state.lives.clear();
+        state.lives.extend(lives);
         state.stale();
     }
 
@@ -4705,6 +4815,11 @@ impl LazyLink {
         let aim = {
             let state = handle.slot.state.lock();
             state.device.as_ref()?;
+            // Nor where a dispatched round's views stand in for the one
+            // view: the target depends on the thread that asks.
+            if !state.lives.is_empty() {
+                return None;
+            }
             // Under the slot's lock, so that whatever changes the numbers
             // next clears it after this has set it.
             self.gate
@@ -4842,11 +4957,7 @@ impl LazyLink {
         let present = {
             let state = handle.slot.state.lock();
             state.device.as_ref()?;
-            if state
-                .live
-                .as_ref()
-                .is_some_and(|live| live.cursor.is_same(&cursor))
-            {
+            if state.live_of(&cursor).is_some() {
                 return None;
             }
             state.present
@@ -5120,32 +5231,52 @@ impl LazyHandle {
     ///
     /// # Where the answer comes from
     ///
+    /// *The executing runnable* is the one whose `run` call the calling host
+    /// thread is inside: the one the deterministic round records, or in a
+    /// dispatched round, where several execute at once, the one the round
+    /// recorded on this thread ([`Readers::on_this_thread`]) — an edge is
+    /// driven by an instruction, and the instruction runs on its runnable's
+    /// thread.
+    ///
     /// * The device is caught up along the executing runnable's live view:
     ///   that view's position, which is where `sync` has just put it.
-    /// * Otherwise, under [`ThreadingMode::Deterministic`], the executing
-    ///   runnable's read view, which the device must have asked for
-    ///   ([`LazyHandle::read_at_readers`]) — the line
+    /// * Otherwise the executing runnable's read view, which the device must
+    ///   have asked for ([`LazyHandle::read_at_readers`]) — the line
     ///   [`LazyHandle::reader_tick`] reads, so the exact count on the
     ///   runnable's own crystal, lead included, and nothing on a crystal
     ///   another runnable drives.
-    /// * Otherwise — between `run` calls, in a dispatched round, or with no
-    ///   line — the published position, which is what every edge was
-    ///   stamped with before this existed.
+    /// * Otherwise — between `run` calls, on a host thread inside none, or
+    ///   with no line — the published position, which is what every edge
+    ///   was stamped with before this existed. Between `run` calls that is
+    ///   exact: the machine stands where its last round closed, and that is
+    ///   what was published.
     ///
     /// Never below the published position. The answer depends on the
     /// executing runnable's own position and nothing else, so it is the same
-    /// however the run was cut.
+    /// however the run was cut, and the same in both threading modes. That
+    /// holds for the stamp; a device that **advances** to it on a crystal
+    /// two runnables share carries itself past the other one, which in a
+    /// dispatched round may be executing the start of the round at that
+    /// instant. Folding it in, as above, is what keeps that from happening.
     pub fn input_tick(&self) -> u64 {
+        // Asked first and cloned out: the readers' lock and the slot's are
+        // both leaves.
+        let writer = self.slot.readers.on_this_thread();
         let present = {
             let state = self.slot.state.lock();
-            if let Some(live) = &state.live {
+            // A view armed with somebody else's cursor — a dispatched round,
+            // with the edge driven from a runnable on another crystal — says
+            // nothing about this one.
+            let live = match &writer {
+                Some(cursor) => state.live_of(cursor),
+                None => state.live.as_ref(),
+            };
+            if let Some(live) = live {
                 return state.present.max(live.present());
             }
             state.present
         };
-        self.slot
-            .readers
-            .executing()
+        writer
             .and_then(|cursor| cursor.tick_in(self.id, cursor.get()))
             .map_or(present, |seen| seen.max(present))
     }
@@ -5348,11 +5479,10 @@ impl LazyHandle {
         let cursor = self.slot.readers.cursor_of(requester)?;
         let present = {
             let state = self.slot.state.lock();
-            if state
-                .live
-                .as_ref()
-                .is_some_and(|live| live.cursor.is_same(&cursor))
-            {
+            // Its own view among a dispatched round's views counts too: the
+            // access is the requester's, made on its own thread, so the
+            // catch-up before it followed that view.
+            if state.live_of(&cursor).is_some() {
                 return None;
             }
             state.present
@@ -5385,9 +5515,9 @@ impl LazyHandle {
         };
         let live = {
             let state = self.slot.state.lock();
-            state.live.as_ref().and_then(|live| {
-                (live.cursor.is_same(&cursor) && live.ratio.num != 0).then(|| live.reach(until))
-            })
+            state
+                .live_of(&cursor)
+                .and_then(|live| (live.ratio.num != 0).then(|| live.reach(until)))
         };
         let target = match live {
             Some(target) => target,
@@ -6467,6 +6597,7 @@ impl Scheduler {
                 gate: None,
                 device: Some(device),
                 live: None,
+                lives: Vec::new(),
                 present,
             }),
             contended: AtomicBool::new(contended),
@@ -8018,7 +8149,7 @@ impl Scheduler {
                 Some(pool) => handles.push((
                     index,
                     pool.submit(move || {
-                        let used = in_flight.run(&mut *runnable, budget);
+                        let used = in_flight.run_on_thread(&cursor, &mut *runnable, budget);
                         cursor.leave(anchor.saturating_add(used.ticks));
                         (runnable, used)
                     }),
@@ -8027,7 +8158,7 @@ impl Scheduler {
                 // parallel machine on a backend with no threads is still a
                 // machine that runs (§11.3).
                 None => {
-                    let used = in_flight.run(&mut *runnable, budget);
+                    let used = in_flight.run_on_thread(&cursor, &mut *runnable, budget);
                     cursor.leave(anchor.saturating_add(used.ticks));
                     self.runnables[index].inner = Some(runnable);
                     used_by[index] = Some(used);
@@ -8046,7 +8177,9 @@ impl Scheduler {
                 .inner
                 .take()
                 .expect("checked just above");
-            let used = self.in_flight.run(&mut *runnable, budget);
+            let used =
+                self.in_flight
+                    .run_on_thread(&self.runnables[index].cursor, &mut *runnable, budget);
             let at = anchors[index].unwrap_or(0).saturating_add(used.ticks);
             self.runnables[index].cursor.leave(at);
             self.runnables[index].inner = Some(runnable);
@@ -8275,11 +8408,12 @@ impl Scheduler {
     /// * A device on its own runnable's tree gets [`Ratio::Exact`], as always.
     /// * A device with **no** runnable on its tree — an RTC crystal, a timer
     ///   can — can be converted from any tree at all through
-    ///   [`Ratio::Nominal`], so it is armed only when exactly one runnable in
-    ///   the machine is entitled to speak: otherwise two cursors would race for
-    ///   one slot and the winner would be a scheduling accident. That covers
-    ///   the uniprocessor board, which is the configuration where a parallel
-    ///   round has any business matching a deterministic one tick for tick.
+    ///   [`Ratio::Nominal`]. When exactly one runnable in the machine is
+    ///   entitled to speak, that one arms it, as above; that covers the
+    ///   uniprocessor board. When several are, one slot cannot hold all of
+    ///   them, and each gets a view of its own beside the others
+    ///   ([`Scheduler::arm_parallel_lives`]), which a catch-up chooses
+    ///   between by the host thread that asks.
     ///
     /// Whatever is left unarmed is caught up to the position the scheduler last
     /// published — what every device had before [`TickCursor`] existed, and
@@ -8371,6 +8505,87 @@ impl Scheduler {
             } else {
                 cursor.watch(Some(Arc::clone(slots)));
             }
+        }
+        if candidates > 1 {
+            self.arm_parallel_lives(&runnables_on);
+        }
+    }
+
+    /// Give every device on a crystal no runnable drives one live view per
+    /// runnable entitled to speak for it — every runnable that has its own
+    /// crystal to itself, the same set the deterministic round arms such a
+    /// device for turn by turn ([`Scheduler::arm_live_cursors`]) — when
+    /// there are several and so no sole speaker.
+    ///
+    /// # Why this is not the race it used to be
+    ///
+    /// A slot holds one live view, and with several runnables executing at
+    /// once whichever was armed last would have caught the device up to
+    /// *its* position on every access, the others' included. So such a
+    /// device stayed at the round's start, and an access to it was answered
+    /// from there: a counter read up to a round stale, and an event a write
+    /// gave it placed from there too, so early that no stop could be
+    /// offered at it (`Scheduler::stop_view`) and the event waited for the
+    /// round's close — up to a quantum late (`tests/arm_midround_timer.rs`,
+    /// `raspi0`).
+    ///
+    /// The views here are kept side by side and the catch-up chooses: an
+    /// access is made by an instruction, the instruction runs on its
+    /// runnable's host thread, and the round records which runnable that
+    /// is ([`TickCursor::on_thread`], [`LazyState::live_here`]). So every
+    /// access catches the device up to where *its own* runnable stands,
+    /// converted exactly as the deterministic round converts it.
+    ///
+    /// # What it does not change
+    ///
+    /// * **A shared crystal** gets nothing, as before: its devices are on a
+    ///   tree, not undriven, and no runnable on one is a speaker. A device
+    ///   there is never carried past either of the runnables executing it.
+    /// * **Two runnables reaching one device** in one round see it as the
+    ///   deterministic round's turns do: the one that reaches it second may
+    ///   find it ahead of itself, never further than the round's end, and
+    ///   the device never runs backwards. The deterministic round decides
+    ///   who is first by turn order; this one, by which access lands first.
+    ///   A dispatched round reproduces nothing anyway ([`ThreadingMode`]),
+    ///   and a single access is no less exact for it.
+    /// * **A host thread** inside no `run` call — an input delivered while
+    ///   the round runs — finds no view of its own and catches up to the
+    ///   published position, as every access did.
+    /// * The device's link is told nothing it could keep ([`LazyLink`]): its
+    ///   target depends on who asks, so every access asks the slot.
+    fn arm_parallel_lives(&mut self, runnables_on: &[(OscillatorId, usize)]) {
+        let speakers: Vec<usize> = self
+            .runnables
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| {
+                self.forest
+                    .root_of(slot.domain)
+                    .is_ok_and(|osc| runnables_on.iter().any(|(o, n)| *o == osc && *n == 1))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for (j, slot) in self.lazy.iter().enumerate() {
+            let Ok(slot_osc) = self.forest.root_of(slot.domain) else {
+                continue;
+            };
+            if runnables_on.iter().any(|(o, _)| *o == slot_osc) {
+                continue;
+            }
+            let Ok(base_tick) = self.forest.ticks(slot.domain) else {
+                continue;
+            };
+            let lives = speakers.iter().filter_map(|&index| {
+                let ratio = self.ratios_of(index).get(j).copied().flatten()?;
+                let base_cursor = self.forest.ticks(self.runnables[index].domain).ok()?;
+                Some(Live {
+                    cursor: self.runnables[index].cursor.clone(),
+                    base_cursor,
+                    base_tick,
+                    ratio,
+                })
+            });
+            slot.arm_lives(lives);
         }
     }
 
@@ -8919,7 +9134,9 @@ impl Scheduler {
                 // about to execute and disarms it when that one returns, so
                 // a slot holds this cursor exactly when this turn armed it.
                 // The record of that is asked where there is one, and the
-                // slot itself — under its lock — where there is not.
+                // slot itself — under its lock — where there is not: a
+                // dispatched round, whose slots may hold this runnable's
+                // view among several (`Scheduler::arm_parallel_lives`).
                 if self.turn.known {
                     slot.read_at_readers.load(AtomicOrdering::Relaxed) || self.turn.armed(j)
                 } else {

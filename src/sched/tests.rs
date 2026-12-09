@@ -1746,7 +1746,15 @@ impl Runnable for EdgeWriter {
             cursor.set(self.executed);
             self.handle.sync(AccessKind::Guest).expect("not busy");
             let at = self.handle.input_tick();
-            let device = self.handle.current_tick().expect("not busy");
+            // In a dispatched round the other writer may be advancing the
+            // sink at this instant, and its tick is then in flight.
+            let device = loop {
+                match self.handle.current_tick() {
+                    Ok(tick) => break tick,
+                    Err(SchedError::LazyDeviceBusy(_)) => ::core::hint::spin_loop(),
+                    Err(e) => panic!("{e}"),
+                }
+            };
             self.edges
                 .lock()
                 .push((self.who, self.executed, at, device));
@@ -1805,34 +1813,118 @@ fn edge_writers(mode: ThreadingMode, writers: u32, reads: bool) -> (Scheduler, E
 /// rsemu #201: two runnables on one crystal, so neither catches the sink up
 /// past the round's start — and each one's edges are still stamped at its
 /// own position, exactly, while the sink stays where the round began.
+///
+/// In a dispatched round too, where the two writers execute at once on two
+/// host threads: each edge is stamped from the read view of the runnable
+/// executing on the thread that drove it, and the sink is carried past
+/// neither of them.
 #[test]
 fn an_edge_on_a_shared_crystal_is_stamped_where_its_writer_stands() {
-    let (mut sched, edges, fifth) = edge_writers(ThreadingMode::Deterministic, 2, true);
-    for _ in 0..3 {
-        let before = edges.lock().len();
-        let start = sched.forest().ticks(fifth).unwrap();
-        sched.run_quantum().unwrap();
-        sched.sync_lazy_devices().unwrap();
-        let edges = edges.lock();
-        assert!(edges.len() > before + 100, "the writers barely ran");
-        for &(who, own, at, device) in &edges[before..] {
-            assert_eq!(at, own * 12 / 5, "writer {who} at cycle {own}");
-            assert_eq!(
-                device, start,
-                "an edge moved the sink past the round's start"
+    for mode in [ThreadingMode::Deterministic, ThreadingMode::Parallel] {
+        let (mut sched, edges, fifth) = edge_writers(mode, 2, true);
+        for _ in 0..3 {
+            let before = edges.lock().len();
+            let start = sched.forest().ticks(fifth).unwrap();
+            sched.run_quantum().unwrap();
+            sched.sync_lazy_devices().unwrap();
+            let edges = edges.lock();
+            assert!(
+                edges.len() > before + 100,
+                "{mode:?}: the writers barely ran"
             );
+            for who in [1, 2] {
+                assert!(
+                    edges[before..].iter().any(|e| e.0 == who),
+                    "{mode:?}: writer {who} drove no edge"
+                );
+            }
+            for &(who, own, at, device) in &edges[before..] {
+                assert_eq!(at, own * 12 / 5, "{mode:?}: writer {who} at cycle {own}");
+                assert_eq!(
+                    device, start,
+                    "{mode:?}: an edge moved the sink past the round's start"
+                );
+            }
         }
     }
 }
 
+/// Two writers, each with a crystal of its own, and a sink on a third
+/// crystal that neither drives: the deterministic round catches the sink up
+/// along whichever writer is taking its turn, and a dispatched round, with
+/// both executing at once, along the writer executing on the thread that
+/// reaches it ([`Scheduler::arm_parallel_lives`]). Either way an edge is
+/// stamped exactly where its own writer stands.
+#[test]
+fn an_edge_on_an_undriven_crystal_is_stamped_where_its_writer_stands() {
+    for mode in [ThreadingMode::Deterministic, ThreadingMode::Parallel] {
+        let mut forest = ClockForest::new();
+        let fast = forest
+            .add_oscillator("fast", Rational::new(12_000_000, 1).unwrap())
+            .unwrap();
+        let slow = forest
+            .add_oscillator("slow", Rational::new(8_000_000, 1).unwrap())
+            .unwrap();
+        let can = forest
+            .add_oscillator("can", Rational::new(4_000_000, 1).unwrap())
+            .unwrap();
+        let cpus = [
+            forest.add_domain("cpu0", fast, 1, 1).unwrap(),
+            forest.add_domain("cpu1", slow, 1, 1).unwrap(),
+        ];
+        let sink = forest.add_domain("sink", can, 1, 1).unwrap();
+        let mut sched = Scheduler::new(
+            forest,
+            SchedulerConfig {
+                mode,
+                workers: 2,
+                ..SchedulerConfig::default()
+            },
+        );
+        let dev = sched.add_lazy_device(sink, Box::new(Ppu::default()));
+        let handle = sched.lazy_handle(dev).unwrap();
+        let edges: Edges = Arc::new(Mutex::new(Vec::new()));
+        for (n, domain) in cpus.into_iter().enumerate() {
+            let cursor = Arc::new(Mutex::new(None));
+            let id = sched.add_runnable(
+                domain,
+                Box::new(EdgeWriter {
+                    cursor: Arc::clone(&cursor),
+                    handle: handle.clone(),
+                    who: n as u32 + 1,
+                    step: 7,
+                    executed: 0,
+                    edges: Arc::clone(&edges),
+                }),
+            );
+            *cursor.lock() = Some(sched.runnable_cursor(id).unwrap());
+        }
+        for _ in 0..3 {
+            let before = edges.lock().len();
+            sched.run_quantum().unwrap();
+            sched.sync_lazy_devices().unwrap();
+            let edges = edges.lock();
+            for (who, per) in [(1, 3), (2, 2)] {
+                let mine: Vec<_> = edges[before..].iter().filter(|e| e.0 == who).collect();
+                assert!(mine.len() > 100, "{mode:?}: writer {who} barely ran");
+                for &&(_, own, at, _) in &mine {
+                    assert_eq!(at, own / per, "{mode:?}: writer {who} at cycle {own}");
+                }
+            }
+        }
+        // Between rounds nobody is executing: the published position.
+        assert_eq!(handle.input_tick(), handle.present_tick());
+    }
+}
+
 /// What every edge was stamped with before #201, and still is where the
-/// scheduler cannot say whose it is: a sink that asked for no read view,
-/// a dispatched round, and an edge between rounds.
+/// scheduler cannot say whose it is: a sink on a shared crystal that asked
+/// for no read view, under either round, and an edge between rounds.
 #[test]
 fn an_edge_nobody_can_place_is_stamped_at_the_published_position() {
     for (mode, reads) in [
         (ThreadingMode::Deterministic, false),
-        (ThreadingMode::Parallel, true),
+        (ThreadingMode::Parallel, false),
     ] {
         let (mut sched, edges, fifth) = edge_writers(mode, 2, reads);
         for _ in 0..2 {
@@ -4244,12 +4336,15 @@ fn a_lone_runnable_converts_across_crystals_in_a_parallel_round_too() {
 }
 
 #[test]
-fn two_runnables_leave_a_foreign_crystal_on_its_published_position() {
-    // And the case that cannot be answered: two runnables on two trees,
-    // both entitled to convert a slot on a third. A slot holds one live
-    // view, so arming it would make the device's position a function of
-    // which cursor got there first. It stays on the published position,
-    // which is bounded by the round and is what it always had.
+fn two_runnables_each_convert_a_foreign_crystal_from_where_they_stand() {
+    // Two runnables on two trees, both entitled to convert a slot on a
+    // third, executing at once. One live view in the slot would make the
+    // device's position a function of which cursor was armed, so this slot
+    // used to stay on the published position (0 here). It now holds a view
+    // per runnable and a catch-up follows the one of the runnable executing
+    // on the thread that asks (`Scheduler::arm_parallel_lives`): the sampler
+    // reads its own position, as the lone runnable above does, and the other
+    // runnable — which never touches the device — moves nothing.
     let mut forest = ClockForest::new();
     let a = forest
         .add_oscillator("a", Rational::integer(1_000_000_000))
@@ -4276,9 +4371,12 @@ fn two_runnables_leave_a_foreign_crystal_on_its_published_position() {
     sched.run_quantum().unwrap();
     assert_eq!(
         saw.load(AtomicOrdering::Relaxed),
-        0,
-        "an ambiguous slot is not armed by whichever runnable came first"
+        40,
+        "the sampler was not caught up to its own position"
     );
+    // Nothing of it outlives the round.
+    let handle = sched.lazy_handle(dev).unwrap();
+    assert_eq!(handle.input_tick(), handle.present_tick());
 }
 
 #[test]
