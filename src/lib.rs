@@ -23,6 +23,7 @@
 //! | [`debug`] | register maps a debugger reads a core through, and their target descriptions |
 //! | [`dt`] | device trees: the FDT format, and the seams a device describes itself to a board's tree generator through |
 //! | [`entropy`] | the per-device meter of how much randomness a source has produced |
+//! | [`nvram`] | battery-backed RAM, as a front end reaches it to keep it between runs |
 //! | `props` | dynamic property values and typed extraction (§4.4) |
 //! | [`rand`] | the seeded stream a device draws "random" bytes from, and how a board's one seed becomes a stream per instance |
 //! | [`record`] | the record/replay seam: non-deterministic input, timestamped (§4.5) |
@@ -86,6 +87,7 @@ pub mod error;
 pub mod exec;
 pub mod hosts;
 pub mod idle;
+pub mod nvram;
 pub mod props;
 pub mod rand;
 pub mod record;
@@ -104,6 +106,7 @@ pub use entropy::{EntropyMeter, EntropyReading};
 pub use error::{BusError, Error, Result};
 pub use exec::{Access, Exit, ExitMask, ExitReason, ExitingCore, Run};
 pub use hosts::{Captured, HostKind, HostObjects, InputPolicy};
+pub use nvram::BatteryRam;
 pub use record::{Channel, InputEvent, InputLog, InputSink, Recorder};
 pub use registry::Registry;
 pub use spin::Detector as SpinDetector;

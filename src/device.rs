@@ -427,6 +427,18 @@ impl ExportId {
     /// [`Region::bridged`]: crate::core::space::Region::bridged
     pub const BUS_BRIDGE: ExportId = ExportId(27);
 
+    /// A device's battery-backed RAM, which a front end keeps between runs —
+    /// a cartridge's save. Transported as [`Export::Opaque`] carrying
+    /// [`BatteryRam`](crate::core::nvram::BatteryRam).
+    ///
+    /// Like [`ENTROPY_METER`](ExportId::ENTROPY_METER), read by a front end
+    /// rather than by another device, through
+    /// [`Machine::battery_rams`](crate::machine::Machine::battery_rams).
+    /// Published only by a device whose board really has a battery: RAM that
+    /// a power cycle clears is not a save, and keeping it would hand a game
+    /// cells the hardware would have lost.
+    pub const BATTERY_RAM: ExportId = ExportId(28);
+
     /// The name this id is known by, for an error message.
     ///
     /// `None` for an id nothing in this crate defines, which an embedder's own
@@ -458,6 +470,7 @@ impl ExportId {
             ExportId::PIXEL_SOURCE => Some("pixel source"),
             ExportId::NATIVE_CODE => Some("native code hook"),
             ExportId::BUS_BRIDGE => Some("bus bridge"),
+            ExportId::BATTERY_RAM => Some("battery-backed RAM"),
             _ => None,
         }
     }

@@ -94,6 +94,7 @@ use crate::core::clock::{ClockForest, DomainId, GlobalTime, OscillatorId, RateRe
 use crate::core::device::{Deferred, Device, DeviceClass, ExportId, ResetKind};
 use crate::core::entropy::EntropyMeter;
 use crate::core::error::{Error, Result};
+use crate::core::nvram::BatteryRam;
 use crate::core::record::{Mode, Recorder};
 use crate::core::sched::{
     Budget, Consumed, Event, EventId, EventTarget, HostClock, LazyDevice, LazyId, QuantumReport,
@@ -527,6 +528,25 @@ impl Machine {
             .filter_map(|entry| {
                 let export = entry.device().export(ExportId::ENTROPY_METER)?;
                 Some((entry.path(), EntropyMeter::from_export(&export)?))
+            })
+            .collect()
+    }
+
+    /// Every device that publishes battery-backed RAM, with its instance path,
+    /// in declaration order.
+    ///
+    /// What a front end walks to keep a cartridge's save between runs
+    /// ([`core::nvram`](crate::core::nvram)): read each one when the run ends
+    /// or the contents change, and write the kept bytes back after the build
+    /// and before the first instruction. A machine with no battery answers
+    /// with an empty list.
+    #[must_use]
+    pub fn battery_rams(&self) -> Vec<(&str, Arc<BatteryRam>)> {
+        self.devices
+            .iter()
+            .filter_map(|entry| {
+                let export = entry.device().export(ExportId::BATTERY_RAM)?;
+                Some((entry.path(), BatteryRam::from_export(&export)?))
             })
             .collect()
     }
