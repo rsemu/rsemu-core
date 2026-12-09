@@ -1,5 +1,10 @@
 # rsemu-core
 
+[![CI](https://github.com/rsemu/rsemu-core/actions/workflows/ci.yml/badge.svg)](https://github.com/rsemu/rsemu-core/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/rsemu-core.svg)](https://crates.io/crates/rsemu-core)
+[![docs.rs](https://img.shields.io/docsrs/rsemu-core)](https://docs.rs/rsemu-core)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 The rsemu emulator framework: address spaces, clocks, scheduler, wires, devices, snapshots, the machine-description language and the composable catalog.
 
 Part of [rsemu](https://github.com/rsemu/rsemu), a multiplatform emulator in
