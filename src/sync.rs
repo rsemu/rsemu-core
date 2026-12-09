@@ -1419,6 +1419,21 @@ pub(crate) mod single {
             true
         }
     }
+
+    /// A number naming the calling thread among those that run a pool's
+    /// jobs: always `1` here.
+    ///
+    /// Exact for what it is for. This backend runs every job inline on the
+    /// thread that submits it, one after another, so at most one job of a
+    /// pool is ever running and one name tells it apart from every other
+    /// job. A hosted `no_std` build may still have other threads (the
+    /// libtest harness's), and they answer `1` as well: nothing here can
+    /// tell them apart, and nothing that asks needs it to, as long as one
+    /// machine is driven from one thread at a time.
+    #[inline]
+    pub fn thread_token() -> u64 {
+        1
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2391,6 +2406,30 @@ pub mod native_std {
                 .finish()
         }
     }
+
+    std::thread_local! {
+        /// Never read: its address is the calling thread's name
+        /// ([`thread_token`]).
+        static TOKEN: u8 = const { 0 };
+    }
+
+    /// A number naming the calling thread among the threads alive now:
+    /// never zero, and different for every two of them.
+    ///
+    /// The address of a thread-local, so it costs one TLS access and no
+    /// shared counter. A thread that has exited may have its number reused
+    /// by a later one, which is why whoever records one clears it again
+    /// before the thread could go away: the scheduler records the thread a
+    /// runnable executes on for the length of one `run` call. `1` while the
+    /// thread's own storage is being torn down, as the `single` backend
+    /// answers: no job runs then.
+    #[inline]
+    pub fn thread_token() -> u64 {
+        TOKEN
+            .try_with(|t| ::core::ptr::from_ref(t) as usize as u64)
+            .unwrap_or(1)
+            .max(1)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2444,14 +2483,14 @@ pub mod native_std {
     any(not(target_family = "wasm"), feature = "wasm-threads")
 ))]
 pub use native_std::{
-    Handle, Mutex, MutexGuard, Once, Pool, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Handle, Mutex, MutexGuard, Once, Pool, RwLock, RwLockReadGuard, RwLockWriteGuard, thread_token,
 };
 #[cfg(not(all(
     feature = "std",
     any(not(target_family = "wasm"), feature = "wasm-threads")
 )))]
 pub use single::{
-    Handle, Mutex, MutexGuard, Once, Pool, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Handle, Mutex, MutexGuard, Once, Pool, RwLock, RwLockReadGuard, RwLockWriteGuard, thread_token,
 };
 
 // ---------------------------------------------------------------------------
