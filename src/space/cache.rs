@@ -608,6 +608,132 @@ impl Passing {
     }
 }
 
+/// Where a space's plain RAM answers at more than one address, as of one
+/// topology generation ([`AddressSpace::aliasing`](super::AddressSpace::aliasing)).
+///
+/// A translated core keys what it lifted by the address it fetched it from,
+/// and invalidates by the address a store went to. That is exact while every
+/// byte of RAM has one address, and wrong the moment it has two: code run
+/// through an STM32's boot alias at zero, rewritten through its address at
+/// `0x2000_0000`, would keep running the old bytes. This is the list that
+/// closes the gap — every stretch of the map that is a name for RAM some
+/// other stretch also names — so that a store to one name can be noted at
+/// the others ([`Aliasing::each_other`]).
+///
+/// Derived state, never serialized, and good for exactly as long as the
+/// space's generation is [`Aliasing::generation`]: a retopology, a rebase of
+/// nothing (rebasable windows are not in the map) and a passage's
+/// publication all move it. Built from the map an [`AccessCache`] serves, so
+/// it covers what a master's own direct paths can reach — the memory map's
+/// RAM, and RAM behind a filter where the filter publishes it clear. A
+/// store a device forwards somewhere else is the device's write, made at the
+/// device's address, and invisible here as it is to every cache.
+#[derive(Debug, Clone, Default)]
+pub struct Aliasing {
+    /// Each stretch that names bytes another one also names: its first
+    /// address, length, a number shared by every stretch of the same store,
+    /// and the store offset of its first byte. Sorted by address.
+    names: Vec<AliasName>,
+    generation: u64,
+}
+
+/// One stretch of an [`Aliasing`].
+#[derive(Debug, Clone, Copy)]
+struct AliasName {
+    start: u64,
+    len: u64,
+    store: usize,
+    offset: u64,
+}
+
+impl AliasName {
+    /// The store offsets this stretch covers, as `[lo, hi)`.
+    fn offsets(&self) -> (u64, u64) {
+        (self.offset, self.offset.saturating_add(self.len))
+    }
+}
+
+impl Aliasing {
+    /// The stretches of `map` that share RAM with another, under
+    /// `generation`.
+    pub(super) fn of(map: &QuickMap, generation: u64) -> Aliasing {
+        // Store identity by address, compared only inside this one build:
+        // the map holds every store it names for as long as this runs.
+        let rams: Vec<(usize, &Span)> = map
+            .spans
+            .iter()
+            .filter_map(|s| match &s.store {
+                Store::Ram(r) => Some((Arc::as_ptr(r) as usize, s)),
+                Store::Rom(_) => None,
+            })
+            .collect();
+        let mut ids: Vec<usize> = Vec::new();
+        let mut names = Vec::new();
+        for (i, &(ptr, s)) in rams.iter().enumerate() {
+            let (lo, hi) = (s.offset, s.offset.saturating_add(s.len));
+            let shared = rams.iter().enumerate().any(|(j, &(p, t))| {
+                j != i && p == ptr && t.offset < hi && t.offset.saturating_add(t.len) > lo
+            });
+            if !shared {
+                continue;
+            }
+            let store = match ids.iter().position(|&p| p == ptr) {
+                Some(n) => n,
+                None => {
+                    ids.push(ptr);
+                    ids.len() - 1
+                }
+            };
+            names.push(AliasName {
+                start: s.start,
+                len: s.len,
+                store,
+                offset: s.offset,
+            });
+        }
+        Aliasing { names, generation }
+    }
+
+    /// The space generation this describes.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether no RAM of the space has a second address — the common case,
+    /// in which [`Aliasing::each_other`] has nothing to say about anything.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Call `f` with every *other* range of addresses, as `[start, end)`,
+    /// that names a byte of `[lo, hi)`: where a store to `[lo, hi)` also
+    /// lands. Nothing for a range that is the only name for its bytes.
+    pub fn each_other(&self, lo: u64, hi: u64, mut f: impl FnMut(u64, u64)) {
+        for (i, n) in self.names.iter().enumerate() {
+            let a = lo.max(n.start);
+            let b = hi.min(n.start.saturating_add(n.len));
+            if a >= b {
+                continue;
+            }
+            // The store offsets the store reached through this name.
+            let (slo, shi) = (n.offset + (a - n.start), n.offset + (b - n.start));
+            for (j, m) in self.names.iter().enumerate() {
+                if j == i || m.store != n.store {
+                    continue;
+                }
+                let (mlo, mhi) = m.offsets();
+                let (c, d) = (slo.max(mlo), shi.min(mhi));
+                if c < d {
+                    f(m.start + (c - mlo), m.start + (d - mlo));
+                }
+            }
+        }
+    }
+}
+
 /// A run of plain memory as an [`AccessCache`] found it: the bytes from one
 /// address to the end of the region holding it, for a holder that is about
 /// to read several values there and would rather not look the address up for

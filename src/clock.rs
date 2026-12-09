@@ -66,6 +66,7 @@
 
 use ::core::fmt;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
@@ -2282,6 +2283,39 @@ impl RateRequest {
 ///
 /// * A request is applied at the **scheduling boundary at or after it**, never
 ///   inside a round.
+/// * A request made from a processor's own access **ends that processor's
+///   turn at the instruction that made it**, so the boundary *is* the write.
+///   The owner hands this controller a way to do that when it builds it
+///   ([`ClockControl::ending_turns`]); the scheduler's ends the executing
+///   runnable's turn exactly as a device's new event does
+///   (`TickCursor::settle`), the round closes at the instant the processor
+///   stopped on, and the new rating applies from the next instruction, for
+///   every domain at once.
+///
+///   That is what the hardware does. The RCC chapters of ST's reference
+///   manuals (RM0090 §7.3.3 and RM0351 §6.4.3, `RCC_CFGR`; RM0433 §8,
+///   `RCC_D1CFGR`) put every change of this kind a small, fixed distance
+///   from the write that asked for it: `SWS` follows `SW` once the switch
+///   has synchronised to the new source; a prescaler divides by its new
+///   factor "from 1 to 16 AHB cycles after" the write; and a PLL is only
+///   ever selected after the guest has seen its ready flag, so its lock
+///   time is spent before the write rather than after it. None of that
+///   depends on anything else the machine is doing, so the instruction
+///   boundary after the write is the hardware's instant to within the
+///   latency the manuals allow — and it is the same instant for every
+///   engine of a core.
+///
+///   Before, the request waited for whichever boundary came next, and which
+///   one that was depended on every other device on the machine: a timer
+///   nobody looked at that happened to end rounds every ten cycles made the
+///   change land at once, and the same firmware without it ran a millisecond
+///   at the old rate. A clock change is rare, so the round it costs is free.
+///
+///   A request made while no processor is executing — between rounds, from
+///   a round's close, from a device's own event — or under a dispatched
+///   threading mode, or from a processor whose core takes no stop view,
+///   still lands at the next boundary, which in the first case is the
+///   instant it was made.
 /// * At that boundary the re-rated domain and everything below it has its tick
 ///   counter materialized: ticks already counted stay counted, at the rate they
 ///   were counted at, and counting continues at the new rate. **No tick is lost
@@ -2330,6 +2364,18 @@ pub struct ClockControl {
     /// How many batches have been applied, for a device that wants to know its
     /// request has landed.
     applied: AtomicU64,
+    /// What a request does to the processor executing when it is made
+    /// ([`ClockControl::ending_turns`]); nothing, when the owner gave none.
+    end_turn: Option<EndTurn>,
+}
+
+/// The owner's way to end the executing processor's turn at a request.
+struct EndTurn(Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for EndTurn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EndTurn")
+    }
 }
 
 /// What [`ClockControl`] is holding for the next boundary.
@@ -2355,6 +2401,32 @@ impl ClockControl {
             pending: Mutex::with_rank(LockRank::LEAF, Pending::default()),
             dirty: AtomicBool::new(false),
             applied: AtomicU64::new(0),
+            end_turn: None,
+        }
+    }
+
+    /// An empty controller that calls `end_turn` after every request, with
+    /// none of its own locks held.
+    ///
+    /// For whoever owns the forest and runs the processors: `end_turn` ends
+    /// the turn of the processor executing now, if one is, at the
+    /// instruction that made the request, so that the request is applied at
+    /// that instruction's boundary rather than at whatever boundary the rest
+    /// of the machine happens to make next. See the type's documentation for
+    /// why that is the hardware's answer. Called from inside a device's
+    /// access path, so it may take a leaf lock and nothing more.
+    #[must_use]
+    pub fn ending_turns(end_turn: Arc<dyn Fn() + Send + Sync>) -> ClockControl {
+        ClockControl {
+            end_turn: Some(EndTurn(end_turn)),
+            ..ClockControl::new()
+        }
+    }
+
+    /// Tell the owner a request was just made.
+    fn requested(&self) {
+        if let Some(EndTurn(end_turn)) = &self.end_turn {
+            end_turn();
         }
     }
 
@@ -2392,6 +2464,7 @@ impl ClockControl {
             }
         }
         self.dirty.store(true, Ordering::Release);
+        self.requested();
     }
 
     fn push(&self, request: RateRequest) {
@@ -2405,6 +2478,7 @@ impl ClockControl {
         }
         // Release, so an owner that sees the flag sees the entry behind it.
         self.dirty.store(true, Ordering::Release);
+        self.requested();
     }
 
     /// Whether anything is waiting to be applied.
@@ -2454,6 +2528,21 @@ impl ClockControl {
         };
         gates.sort_by_key(|(d, _)| *d);
         gates
+    }
+
+    /// What is waiting, **in domain order**, without taking it: the rates and
+    /// the gates, as [`ClockControl::take`] and [`ClockControl::take_gates`]
+    /// would return them. For an owner that has to save requests it is
+    /// holding for a later instant.
+    #[must_use]
+    pub fn pending(&self) -> (Vec<RateRequest>, Vec<(DomainId, bool)>) {
+        let (mut rates, mut gates) = {
+            let pending = self.pending.lock();
+            (pending.rates.clone(), pending.gates.clone())
+        };
+        rates.sort_by_key(|r| r.domain);
+        gates.sort_by_key(|(d, _)| *d);
+        (rates, gates)
     }
 
     /// How many batches this controller has had applied.

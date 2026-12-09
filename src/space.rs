@@ -567,7 +567,7 @@ pub use attrs::{
 };
 pub use bridge::{BridgePort, BridgeTiming};
 pub use buslock::{BusLock, BusLockGuard};
-pub use cache::{AccessCache, AccessSpan};
+pub use cache::{AccessCache, AccessSpan, Aliasing};
 pub use direct::{DirectSpan, ReadCache};
 pub use dispatch::{Dispatch, DispatchEntry, DispatchPolicy};
 pub use flat::{EntryKind, FlatEntry, FlatLeaf, FlatTarget, FlatView, RegionId};
@@ -882,6 +882,12 @@ impl AddressSpace {
     /// Invalidate whatever the watching transparencies' spaces built on
     /// this one.
     fn notify_watchers(&self) {
+        self.notify_watchers_at(0);
+    }
+
+    /// [`notify_watchers`](AddressSpace::notify_watchers), `depth` passages
+    /// down a chain of them (`passage`, "Generations").
+    fn notify_watchers_at(&self, depth: u32) {
         let watchers: Vec<Arc<Transparency>> = self
             .watchers
             .lock()
@@ -889,7 +895,7 @@ impl AddressSpace {
             .filter_map(Weak::upgrade)
             .collect();
         for w in &watchers {
-            w.invalidate();
+            w.invalidate_at(depth);
         }
     }
 
@@ -1247,6 +1253,18 @@ impl AddressSpace {
             return Some((Arc::clone(&topo.quick), self.generation()));
         }
         Some(self.passing_map(&topo))
+    }
+
+    /// Where this space's plain RAM answers at more than one address, and
+    /// the generation that is true under ([`Aliasing`]). `None` while a
+    /// retopology holds the space, when there is nothing consistent to say.
+    ///
+    /// Not cheap — a walk of the map — and meant to be asked once per
+    /// generation by a holder that keeps the answer.
+    #[must_use]
+    pub fn aliasing(&self) -> Option<Aliasing> {
+        let (map, generation) = self.quick_map()?;
+        Some(Aliasing::of(&map, generation))
     }
 
     /// [`quick_map`](AddressSpace::quick_map) for a space with passages:

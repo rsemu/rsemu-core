@@ -60,7 +60,8 @@ fn the_scheduler_chunk_carries_where_the_machine_ran_to_only_when_it_differs() {
         (&declined, declined_at),
     ] {
         let mut sched = scheduler();
-        load_sched(&mut sched, &mut SliceSource::new(saved)).unwrap();
+        let read = read_sched(sched.forest(), &mut SliceSource::new(saved)).unwrap();
+        load_sched(&mut sched, read).unwrap();
         assert_eq!(sched.snapshot(), snapshot);
     }
 }

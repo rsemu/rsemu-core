@@ -577,12 +577,14 @@ impl SpaceView<'_> {
         }
         p.adopt(this);
         let generation = self.space().generation.load(Ordering::Acquire);
-        let clear = p.through.grants(p.down(addr), len).intersect(p.perms);
+        let published = p.through.published();
+        let at = p.filter_offset(addr);
+        let clear = published.grants(at, len).intersect(p.perms);
         if clear.is_none() {
             return None;
         }
         let down = p.through.downstream()?;
-        let (mut span, perms) = down.try_view()?.direct_resolve(p.down(addr), len)?;
+        let (mut span, perms) = down.try_view()?.direct_resolve(published.down(at), len)?;
         span.generation = generation;
         span.endian = p.endian;
         Some((span, perms.intersect(clear)))

@@ -2103,6 +2103,18 @@ impl TickCursor {
         true
     }
 
+    /// [`TickCursor::yield_turn`], for a clock change this runnable has just
+    /// asked for ([`ClockControl::ending_turns`]): the instant its turn ends
+    /// at is also the one the change is applied at.
+    fn yield_for_clock(&self) {
+        if self.yield_turn() {
+            self.inner
+                .turns
+                .clock_asked
+                .store(true, AtomicOrdering::Relaxed);
+        }
+    }
+
     /// Whether this runnable asked for [`TickCursor::settle`] to answer.
     fn wants_stops(&self) -> bool {
         self.inner.stops.load(AtomicOrdering::Relaxed)
@@ -2605,6 +2617,15 @@ impl Stops {
             if self.turns.yield_now.load(AtomicOrdering::Relaxed) {
                 self.turns.yield_now.store(false, AtomicOrdering::Relaxed);
                 stop = stop.min(view.here(now));
+                // The instruction that asked for a clock change ends here,
+                // and this is the instant the change belongs to — even when
+                // the budget ends inside that instruction and the round
+                // closes before it ([`Scheduler::apply_clock_requests`]).
+                if self.turns.clock_asked.swap(false, AtomicOrdering::Relaxed) {
+                    self.turns
+                        .clock_at
+                        .store(now.saturating_add(1), AtomicOrdering::Relaxed);
+                }
             }
         }
         while touched != 0 {
@@ -2703,6 +2724,13 @@ struct Turns {
     awake_waiting: AtomicU32,
     /// Some runnable is holding inputs back ([`TickCursor::hold_input`]).
     held: AtomicBool,
+    /// The runnable executing now was told to end its turn because it asked
+    /// for a clock change ([`TickCursor::yield_for_clock`]), and has not yet
+    /// looked.
+    clock_asked: AtomicBool,
+    /// Where it stood when it looked — its own tick, plus one — or zero for
+    /// nowhere: the instant the change it asked for belongs to.
+    clock_at: AtomicU64,
 }
 
 /// What the scheduler armed for the runnable whose turn it is (see
@@ -5690,6 +5718,19 @@ pub struct Scheduler {
     /// [`Scheduler::apply_clock_requests`] for the rule and
     /// [`ClockControl`] for why a device cannot simply call the forest.
     clocks: Arc<ClockControl>,
+    /// Where the clock requests waiting in `clocks` were made: the crystal
+    /// of the processor that asked, and its position there, in units, at
+    /// the instruction boundary after the write. `None` for requests made
+    /// anywhere else — between rounds, by a device's own event — which land
+    /// at the next boundary as they always did.
+    ///
+    /// The requests are applied with that crystal standing exactly there
+    /// ([`Scheduler::apply_clock_requests`]): not before, and with the
+    /// crystal brought up to it if the slowest runnable on it had not quite
+    /// got there. When the point is past where the machine has been run to,
+    /// the next round ends on it. Machine state while it lasts, in a
+    /// snapshot with the requests it holds ([`Scheduler::clock_hold`]).
+    clock_point: Option<(OscillatorId, u64)>,
     /// Every runnable's cursor, shared with every lazy slot so a device can
     /// find the runnable an access came from ([`LazyHandle::reader_tick`]).
     readers: Arc<Readers>,
@@ -5782,6 +5823,24 @@ impl Scheduler {
         let pool = matches!(config.mode, ThreadingMode::Parallel | ThreadingMode::Accel)
             .then(|| Arc::new(Pool::new(config.workers)));
         let config_deterministic = config.mode.is_deterministic();
+        let readers = Arc::new(Readers::default());
+        // A guest's request to re-rate a clock ends the turn of the processor
+        // that made it, at that instruction, so the round closes there and
+        // the request is applied at its own instant rather than at whatever
+        // boundary the machine's other devices make next (see
+        // [`ClockControl`]). Weak, because a device holds the controller and
+        // the readers hold, through their cursors, the slots that hold the
+        // devices.
+        let clocks = {
+            let readers: Weak<Readers> = Arc::downgrade(&readers);
+            Arc::new(ClockControl::ending_turns(Arc::new(move || {
+                if let Some(readers) = readers.upgrade()
+                    && let Some(cursor) = readers.executing()
+                {
+                    cursor.yield_for_clock();
+                }
+            })))
+        };
         Scheduler {
             forest,
             queue,
@@ -5809,8 +5868,9 @@ impl Scheduler {
             rate,
             host_clock: None,
             accel_anchor: None,
-            clocks: Arc::new(ClockControl::new()),
-            readers: Arc::new(Readers::default()),
+            clocks,
+            clock_point: None,
+            readers,
             touched: Arc::new(AtomicU64::new(0)),
             board: (!config_deterministic).then(|| Arc::new(TouchBoard::new())),
             spare_stops: Vec::new(),
@@ -5977,11 +6037,16 @@ impl Scheduler {
     /// would be a torn read of the time model, and in
     /// [`ThreadingMode::Parallel`] a genuine race.
     ///
-    /// Deferring to the boundary is also what makes the result *independent of
-    /// where in the round the write happened*. The request carries no
-    /// timestamp; a second request for the same domain replaces the first; the
-    /// batch is sorted by domain. Two runs that write the same value at
-    /// different cycles of the same round reach the same state.
+    /// The boundary is not left to chance, though: a request made by a
+    /// processor's own access ends that processor's turn at the instruction
+    /// that made it ([`ClockControl::ending_turns`], which [`Scheduler::new`]
+    /// wires to the executing runnable's cursor), so under
+    /// [`ThreadingMode::Deterministic`] the round closes at the write and
+    /// this applies it there. Where a clock change lands is then a function
+    /// of the guest's own instruction stream, and not of which unrelated
+    /// device happened to end a round next. The request carries no
+    /// timestamp; a second request for the same domain replaces the first;
+    /// the batch is sorted by domain.
     ///
     /// # What happens to the ticks already counted
     ///
@@ -6007,7 +6072,23 @@ impl Scheduler {
     /// that quietly degrades is worse than one that refuses.
     pub fn apply_clock_requests(&mut self) -> SchedResult<()> {
         if !self.clocks.is_pending() {
+            self.clock_point = None;
             return Ok(());
+        }
+        if let Some((osc, units)) = self.clock_point {
+            if self.reached < self.forest.global_time_of_units(osc, units)? {
+                return Ok(());
+            }
+            self.clock_point = None;
+            // The crystal stands where its slowest runnable stands, and a
+            // runnable that took no part in the write — an idle DMA
+            // controller, handed a budget rounded down from the round's end —
+            // can leave it a tick or two short of the instruction that
+            // asked. The rating changes *there*, for every domain on the
+            // crystal, whatever the rounding left behind.
+            if self.forest.unit_position(osc)? < units {
+                self.forest.advance_tree_to(osc, units)?;
+            }
         }
         let batch = self.clocks.take();
         let gates = self.clocks.take_gates();
@@ -6046,6 +6127,64 @@ impl Scheduler {
         self.publish_lazy_positions();
         self.clocks.note_applied();
         Ok(())
+    }
+
+    /// The instant the clock requests now waiting belong to, when that is
+    /// after where the machine has been run to — and the requests, in the
+    /// order [`ClockControl::take`] and [`ClockControl::take_gates`] would
+    /// give them. `None` almost always.
+    ///
+    /// A processor asked for a clock change from an instruction its round's
+    /// budget ended inside, so the round closed a few cycles short of the
+    /// write; nothing is applied before the write's own instant, and the
+    /// next round ends there ([`Scheduler::apply_clock_requests`]). It is
+    /// machine state for as long as it lasts — a snapshot taken in between
+    /// has to carry it, or the restored machine would apply the change at
+    /// the load, or never — so a saver writes this and a loader hands it to
+    /// [`Scheduler::restore_clock_hold`].
+    ///
+    /// The point is a crystal and a position on it, in units
+    /// ([`ClockForest::unit_position`]).
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn clock_hold(
+        &self,
+    ) -> Option<((OscillatorId, u64), Vec<RateRequest>, Vec<(DomainId, bool)>)> {
+        let (osc, units) = self.clock_point?;
+        let at = self.forest.global_time_of_units(osc, units).ok()?;
+        if self.reached >= at {
+            return None;
+        }
+        let (rates, gates) = self.clocks.pending();
+        Some(((osc, units), rates, gates))
+    }
+
+    /// Put back what [`Scheduler::clock_hold`] returned, after
+    /// [`Scheduler::restore`]: whatever was waiting is dropped, and the saved
+    /// requests wait for the saved instant.
+    pub fn restore_clock_hold(
+        &mut self,
+        at: (OscillatorId, u64),
+        rates: &[RateRequest],
+        gates: &[(DomainId, bool)],
+    ) {
+        let _ = self.clocks.take();
+        let _ = self.clocks.take_gates();
+        for r in rates {
+            self.clocks.request(r.domain, r.mul, r.div);
+        }
+        for &(domain, gated) in gates {
+            self.clocks.request_gate(domain, gated);
+        }
+        self.clock_point = Some(at);
+    }
+
+    /// Stop waiting for the instant held clock requests belong to
+    /// ([`Scheduler::clock_hold`]): the next
+    /// [`Scheduler::apply_clock_requests`] applies them. For a reset, which
+    /// is a boundary every request lands at whatever was asked before it.
+    pub fn release_clock_hold(&mut self) {
+        self.clock_point = None;
     }
 
     /// The event queue.
@@ -6808,6 +6947,15 @@ impl Scheduler {
             target = at;
             why = Ended::LAZY;
         }
+        // Clock requests waiting for the instant they were made at: that
+        // instant is a boundary, as a queued event's is.
+        if let Some((osc, units)) = self.clock_point
+            && let Ok(at) = self.forest.global_time_of_units(osc, units)
+            && at < target
+        {
+            target = at;
+            why = Ended::EVENT;
+        }
         // An event already in the past pulls the target below where the
         // machine has been run to; running backwards is worse than firing it
         // late, so the round stands still and the tail of
@@ -6909,6 +7057,9 @@ impl Scheduler {
         // The runnable that ended its turn because it changed a waiting
         // runnable's input, if one did: it goes first in the next round.
         let mut signaller = None;
+        // The earliest instant a turn asked for a clock change at
+        // ([`TickCursor::yield_for_clock`]).
+        let mut clock_mark = None;
         let rotation = move || (0..count).map(move |i| (first + i) % count);
         let order = rotation()
             .filter(|index| (coupled.parked | trailing) & runnable_bit(*index) == 0)
@@ -6981,7 +7132,9 @@ impl Scheduler {
             if stops {
                 self.turns.can_yield.store(false, AtomicOrdering::Relaxed);
                 self.turns.yield_now.store(false, AtomicOrdering::Relaxed);
+                self.turns.clock_asked.store(false, AtomicOrdering::Relaxed);
             }
+            let clock_at = self.turns.clock_at.swap(0, AtomicOrdering::Relaxed);
             if coupled.all != 0
                 && signaller.is_none()
                 && self.turns.yielded.load(AtomicOrdering::Relaxed)
@@ -7023,6 +7176,26 @@ impl Scheduler {
                     self.mid_round_stops += 1;
                 }
             }
+            // A clock change this runnable asked for belongs to the
+            // instruction boundary after the write: its position there, in
+            // its crystal's units, is where the change is applied. Its turn
+            // ended there and so, as a rule, did the round. When the budget
+            // ran out inside that instruction instead — the round's end was
+            // an event somewhere in its cycles — the round closes short of
+            // the write, and the change waits for it rather than land a few
+            // cycles early, by an amount that depends on where some other
+            // device put its event. Either way the point, and not the
+            // round's end or where rounding left the crystal, decides it.
+            if clock_at != 0 {
+                let point = self.unit_point(domain, clock_at - 1)?;
+                let at = self.forest.global_time_of_units(point.0, point.1)?;
+                if clock_mark.is_none_or(|(_, mark)| at < mark) {
+                    clock_mark = Some((point, at));
+                }
+            }
+        }
+        if let Some((point, _)) = clock_mark {
+            self.clock_point = Some(point);
         }
         if count > 0 {
             // A runnable that has just signalled another goes first in the
@@ -8849,6 +9022,17 @@ impl Scheduler {
         self.forest.root_of(domain).ok()
     }
 
+    /// Where `domain` stands on its crystal, in units, when its tick count
+    /// reads `tick`: its own position, moved on by whole ticks. A tick
+    /// behind it answers the position itself.
+    fn unit_point(&self, domain: DomainId, tick: u64) -> SchedResult<(OscillatorId, u64)> {
+        let osc = self.forest.root_of(domain)?;
+        let here = self.forest.position(domain)?;
+        let ahead = tick.saturating_sub(self.forest.ticks(domain)?);
+        let per_tick = self.forest.domain(domain)?.units_per_tick();
+        Ok((osc, here.saturating_add(ahead.saturating_mul(per_tick))))
+    }
+
     /// Move a runnable's domain on by what it consumed, and its crystal on to
     /// the slowest runnable it carries.
     ///
@@ -9027,6 +9211,9 @@ impl Scheduler {
         self.reached = snapshot.reached;
         self.frontier = snapshot.frontier;
         self.cursor = snapshot.cursor;
+        // Held clock requests are put back separately, when the snapshot
+        // has any ([`Scheduler::restore_clock_hold`]).
+        self.clock_point = None;
         self.publish_lazy_positions();
         // Every device has just been loaded from the snapshot.
         self.lazy_events_moved();

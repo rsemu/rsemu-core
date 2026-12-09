@@ -196,3 +196,160 @@ fn dropping_the_space_behind_a_passage_invalidates_what_was_built_on_it() {
         "the filter's answer, as a cache-less master gets"
     );
 }
+
+/// A decoder forwarding a window: an access at offset `o` is made in the
+/// space behind at `o + base` — the STM32 boot alias's shape.
+#[derive(Debug)]
+struct Window {
+    through: Arc<Transparency>,
+    down: Weak<AddressSpace>,
+    base: AtomicU64,
+    calls: AtomicU64,
+}
+
+impl MemOps for Window {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let down = self.down.upgrade().ok_or(BusError::Unassigned)?;
+        down.read_bytes(offset + self.base.load(Ordering::Relaxed), dst, attrs)
+    }
+
+    fn write(&self, offset: u64, src: &[u8], attrs: MemAttrs) -> MemResult {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let down = self.down.upgrade().ok_or(BusError::Unassigned)?;
+        down.write_bytes(offset + self.base.load(Ordering::Relaxed), src, attrs)
+    }
+
+    fn constraints(&self) -> crate::core::space::AccessConstraints {
+        crate::core::space::AccessConstraints::ANY
+    }
+
+    fn transparency(&self) -> Option<Arc<Transparency>> {
+        Some(Arc::clone(&self.through))
+    }
+}
+
+/// RAM at `0x2000` and a window onto it at zero, in one space — the window
+/// forwarding into a private space that maps the same RAM at the same
+/// address, and a second RAM, full of `0x77`, at `0x8000` for the window to
+/// be moved onto. The private space is returned for the caller to keep.
+fn window_rig() -> (Arc<AddressSpace>, Arc<Window>, Arc<AddressSpace>) {
+    let ram: RegionRef = Arc::new(Region::ram("ram", Arc::new(RamStore::new(0x1000))));
+    let other = Arc::new(RamStore::new(0x1000));
+    other.fill(0, 0x1000, 0x77).unwrap();
+    let private = AddressSpace::new("sources", 32).into_shared();
+    {
+        let mut topo = private.topology();
+        topo.map(Arc::clone(&ram), 0x2000).unwrap();
+        topo.map(Arc::new(Region::ram("other", other)) as RegionRef, 0x8000)
+            .unwrap();
+    }
+    let through = Arc::new(Transparency::new());
+    through.attach(&private);
+    let window = Arc::new(Window {
+        through,
+        down: Arc::downgrade(&private),
+        base: AtomicU64::new(0x2000),
+        calls: AtomicU64::new(0),
+    });
+    let mem = AddressSpace::new("mem", 32).into_shared();
+    {
+        let mut topo = mem.topology();
+        topo.map(ram, 0x2000).unwrap();
+        let region = Region::io("window", 0x1000, Arc::clone(&window) as Arc<dyn MemOps>);
+        topo.map(Arc::new(region) as RegionRef, 0).unwrap();
+    }
+    (mem, window, private)
+}
+
+#[test]
+fn a_shifted_passage_reaches_the_window_and_names_its_ram_twice() {
+    let (mem, window, _private) = window_rig();
+    let calls = || window.calls.load(Ordering::Relaxed);
+    mem.write(0x2010, Width::U8, 0x5a, MemAttrs::DEFAULT)
+        .unwrap();
+    assert!(mem.aliasing().unwrap().is_empty(), "nothing published yet");
+    window
+        .through
+        .publish_shifted(0x2000, alloc::vec![Clear::new(0, 0x1000, Perms::RWX)]);
+    let mut cache = AccessCache::new();
+    assert_eq!(
+        cache.load(&mem, 0x10, Width::U8, MemAttrs::DEFAULT),
+        Ok(0x5a)
+    );
+    cache
+        .write(&mem, 0x11, Width::U8, 0xa5, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(calls(), 0, "both through the passage");
+    assert_eq!(mem.read(0x2011, Width::U8, MemAttrs::DEBUG), Ok(0xa5));
+    assert!(mem.direct_span(0, 0x1000, Perms::EXEC).is_some());
+
+    // Two names for one RAM, each the other's.
+    let aliasing = mem.aliasing().unwrap();
+    assert_eq!(aliasing.generation(), mem.generation());
+    let others = |lo, hi| {
+        let mut v = Vec::new();
+        aliasing.each_other(lo, hi, |a, b| v.push((a, b)));
+        v
+    };
+    assert_eq!(others(0x10, 0x14), alloc::vec![(0x2010, 0x2014)]);
+    assert_eq!(others(0x2ffe, 0x3002), alloc::vec![(0xffe, 0x1000)]);
+    assert!(others(0x4000, 0x4004).is_empty());
+
+    // Moved onto the other RAM: a new generation, a different answer, and
+    // the first RAM with one name again.
+    let g = mem.generation();
+    window.base.store(0x8000, Ordering::Relaxed);
+    window
+        .through
+        .publish_shifted(0x8000, alloc::vec![Clear::new(0, 0x1000, Perms::RWX)]);
+    assert_ne!(mem.generation(), g);
+    assert_eq!(
+        cache.load(&mem, 0x10, Width::U8, MemAttrs::DEFAULT),
+        Ok(0x77)
+    );
+    assert_eq!(calls(), 0);
+    assert!(mem.aliasing().unwrap().is_empty());
+}
+
+#[test]
+fn a_bump_behind_a_passage_reaches_a_passage_onto_it() {
+    // `top` sees `mid` through a filter, and `mid` holds a window of its
+    // own: what the window publishes moves `top`'s generation too.
+    let (mid, window, _private) = window_rig();
+    let through = Arc::new(Transparency::new());
+    through.attach(&mid);
+    let filter = Arc::new(Counting {
+        through: Arc::clone(&through),
+        down: Arc::downgrade(&mid),
+        calls: AtomicU64::new(0),
+    });
+    let top = AddressSpace::new("top", 32).into_shared();
+    {
+        let mut topo = top.topology();
+        let region = Region::io("filter", 0x1_0000, Arc::clone(&filter) as Arc<dyn MemOps>);
+        topo.map(Arc::new(region) as RegionRef, 0).unwrap();
+    }
+    through.publish(alloc::vec![Clear::new(0, 0x1_0000, Perms::RWX)]);
+    window
+        .through
+        .publish_shifted(0x2000, alloc::vec![Clear::new(0, 0x1000, Perms::RWX)]);
+    mid.write(0x2010, Width::U8, 0x5a, MemAttrs::DEFAULT)
+        .unwrap();
+    let mut cache = AccessCache::new();
+    assert_eq!(
+        cache.load(&top, 0x10, Width::U8, MemAttrs::DEFAULT),
+        Ok(0x5a)
+    );
+    assert_eq!(filter.calls.load(Ordering::Relaxed), 0);
+    let g = top.generation();
+    window.base.store(0x8000, Ordering::Relaxed);
+    window
+        .through
+        .publish_shifted(0x8000, alloc::vec![Clear::new(0, 0x1000, Perms::RWX)]);
+    assert_ne!(top.generation(), g, "the bump went through the filter");
+    assert_eq!(
+        cache.load(&top, 0x10, Width::U8, MemAttrs::DEFAULT),
+        Ok(0x77)
+    );
+}

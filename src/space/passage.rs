@@ -25,8 +25,10 @@
 //! [attached](Transparency::attach) to, and promises three things:
 //!
 //! 1. **It forwards.** An access it lets through is made in the attached
-//!    space at the *same* offset it was handed, with the same bytes and the
-//!    same [`MemAttrs`](super::MemAttrs) — exactly what
+//!    space at the offset it was handed plus the published **shift** — zero
+//!    for a filter that forwards in place, the window's base for a decoder
+//!    that forwards a window ([`Transparency::publish_shifted`]) — with the
+//!    same bytes and the same [`MemAttrs`](super::MemAttrs): exactly what
 //!    [`AddressSpace::read_bytes`](super::AddressSpace::read_bytes) and
 //!    `write_bytes` of that space would do.
 //! 2. **What it publishes is exact.** For every range it marks
@@ -43,7 +45,8 @@
 //!    before the access or call that caused it returns. Publishing bumps the
 //!    topology generation of every space the filter is mapped in, so each
 //!    cache built on the old answer fails its next generation check and asks
-//!    again.
+//!    again. A decoder that moves its window publishes the new shift the
+//!    same way.
 //!
 //! A filter that cannot keep 2 or 3 for some range simply does not publish
 //! it: an access there goes to the filter as it always did. Publishing
@@ -76,11 +79,15 @@
 //! a passage adds two more reasons for it to move, both bumping it the way a
 //! retopology does:
 //!
-//! * the filter publishes a different set of clear ranges; and
+//! * the filter publishes a different set of clear ranges, or a different
+//!   shift; and
 //! * the attached space is retopologised, or gains an exclusive-monitor
 //!   registration ([`MonitorSlot::new`](super::MonitorSlot::new)), or is
-//!   dropped — it notifies the transparencies watching it, which bump their
-//!   spaces in turn.
+//!   dropped, or is bumped by a passage of its own — it notifies the
+//!   transparencies watching it, which bump their spaces in turn. The last
+//!   is what keeps passages exact when they nest: an STM32L4's core may sit
+//!   behind the firewall's filter, and the memory map behind that holds the
+//!   boot alias, a decoder with a transparency of its own.
 //!
 //! So every existing holder of a generation — an `AccessCache`, a
 //! `ReadCache` slot, a kept [`DirectSpan`](super::DirectSpan), a JIT's
@@ -156,8 +163,8 @@ impl Clear {
 /// [`MemOps::transparency`](super::MemOps::transparency).
 #[derive(Debug, Default)]
 pub struct Transparency {
-    /// The clear ranges, sorted and not overlapping.
-    clear: Mutex<Arc<[Clear]>>,
+    /// What is published, read and replaced as one.
+    published: Mutex<Published>,
     /// The space accesses are forwarded to.
     ///
     /// Weak, for the reason the STM32 Firewall gives for its own handle: the
@@ -166,6 +173,34 @@ pub struct Transparency {
     downstream: Mutex<Weak<AddressSpace>>,
     /// The spaces that have built caches on this: bumped on every change.
     upstreams: Mutex<Vec<Weak<AddressSpace>>>,
+}
+
+/// How many passages deep a bump is carried ([`Transparency::invalidate_at`]):
+/// far more than any board nests — the deepest is two, a core behind a
+/// filter onto a map holding a decoder.
+const MAX_NESTING: u32 = 8;
+
+/// The clear ranges and the shift, as one publication.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Published {
+    /// What is added to a filter offset to make the attached space's
+    /// address of it.
+    pub(super) shift: u64,
+    /// The clear ranges, in the filter's own offsets, sorted and not
+    /// overlapping.
+    pub(super) clear: Arc<[Clear]>,
+}
+
+impl Published {
+    /// What every byte of the filter's `[start, start + len)` is clear for.
+    pub(super) fn grants(&self, start: u64, len: u64) -> Perms {
+        grants(&self.clear, start, len)
+    }
+
+    /// The attached space's address of filter offset `offset`.
+    pub(super) fn down(&self, offset: u64) -> u64 {
+        offset.wrapping_add(self.shift)
+    }
 }
 
 impl Transparency {
@@ -192,7 +227,21 @@ impl Transparency {
     /// # Panics
     ///
     /// In debug builds, if two ranges overlap.
-    pub fn publish(&self, mut clear: Vec<Clear>) {
+    pub fn publish(&self, clear: Vec<Clear>) {
+        self.publish_shifted(0, clear);
+    }
+
+    /// [`Transparency::publish`] for a filter that forwards a *window*: an
+    /// access at filter offset `o` is made in the attached space at
+    /// `o + shift` (wrapping). `clear` is in the filter's own offsets. A
+    /// decoder whose window moves — the STM32 boot alias, where `MEMRMP`
+    /// picks what answers at zero — publishes the new shift with its ranges,
+    /// and every cache built afterwards takes the two as one.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, if two ranges overlap.
+    pub fn publish_shifted(&self, shift: u64, mut clear: Vec<Clear>) {
         clear.retain(|c| c.len != 0 && !c.perms.is_none());
         clear.sort_by_key(|c| c.start);
         debug_assert!(
@@ -200,11 +249,15 @@ impl Transparency {
             "overlapping clear ranges: {clear:?}"
         );
         {
-            let mut current = self.clear.lock();
-            if **current == *clear {
+            let mut current = self.published.lock();
+            // Nothing clear forwards nothing, whatever the shift says.
+            if *current.clear == *clear && (clear.is_empty() || current.shift == shift) {
                 return;
             }
-            *current = Arc::from(clear);
+            *current = Published {
+                shift,
+                clear: Arc::from(clear),
+            };
         }
         self.invalidate();
     }
@@ -212,12 +265,24 @@ impl Transparency {
     /// The clear ranges as they stand.
     #[must_use]
     pub fn clear(&self) -> Arc<[Clear]> {
-        Arc::clone(&self.clear.lock())
+        Arc::clone(&self.published.lock().clear)
     }
 
-    /// What every byte of `[start, start + len)` is clear for: the
-    /// intersection of the ranges covering it, and [`Perms::NONE`] if any
-    /// byte is in none of them.
+    /// The shift as it stands: what is added to a filter offset to make the
+    /// attached space's address of it ([`Transparency::publish_shifted`]).
+    #[must_use]
+    pub fn shift(&self) -> u64 {
+        self.published.lock().shift
+    }
+
+    /// The ranges and the shift, as one.
+    pub(super) fn published(&self) -> Published {
+        self.published.lock().clone()
+    }
+
+    /// What every byte of `[start, start + len)` — filter offsets — is clear
+    /// for: the intersection of the ranges covering it, and [`Perms::NONE`]
+    /// if any byte is in none of them.
     #[must_use]
     pub fn grants(&self, start: u64, len: u64) -> Perms {
         grants(&self.clear(), start, len)
@@ -232,6 +297,11 @@ impl Transparency {
     /// Bump the generation of every space built on this, so that their
     /// caches ask again.
     pub fn invalidate(&self) {
+        self.invalidate_at(0);
+    }
+
+    /// [`Transparency::invalidate`], `depth` passages down a chain of them.
+    pub(super) fn invalidate_at(&self, depth: u32) {
         // Handles taken under the lock and used — and dropped — outside it.
         let ups: Vec<Arc<AddressSpace>> = {
             let mut list = self.upstreams.lock();
@@ -242,6 +312,14 @@ impl Transparency {
             // Release: a space that reads the new generation with acquire
             // reads the ranges stored before it.
             up.generation.fetch_add(1, Ordering::Release);
+            // And whatever a further space built on this one's stores,
+            // through a filter of its own, is stale with it (module docs,
+            // "Generations"). Passages form no cycle — a space's map through
+            // one is built from the attached space's, which could not finish
+            // if they did — but the walk is bounded all the same.
+            if depth < MAX_NESTING {
+                up.notify_watchers_at(depth + 1);
+            }
         }
     }
 
@@ -290,7 +368,8 @@ pub(super) struct Passage {
     pub(super) len: u64,
     /// Which entry of the flat view.
     pub(super) index: usize,
-    /// The filter's offset at `start`: the attached space's address of it.
+    /// The filter's offset at `start`. The attached space's address of it
+    /// is that plus the published shift.
     pub(super) offset: u64,
     /// What the mapping grants.
     pub(super) perms: Perms,
@@ -339,8 +418,8 @@ impl Passage {
         }
     }
 
-    /// The attached space's address of `addr`, an address in the entry.
-    pub(super) fn down(&self, addr: u64) -> u64 {
+    /// The filter's offset of `addr`, an address in the entry.
+    pub(super) fn filter_offset(&self, addr: u64) -> u64 {
         self.offset.wrapping_add(addr.wrapping_sub(self.start))
     }
 }
@@ -407,15 +486,12 @@ impl super::SpaceView<'_> {
         }
         p.adopt(this);
         let generation = self.space().generation.load(Ordering::Acquire);
-        let down_addr = p.down(addr);
-        if !p
-            .through
-            .grants(down_addr, len)
-            .intersect(p.perms)
-            .contains(need)
-        {
+        let published = p.through.published();
+        let at = p.filter_offset(addr);
+        if !published.grants(at, len).intersect(p.perms).contains(need) {
             return None;
         }
+        let down_addr = published.down(at);
         let down = p.through.downstream()?;
         if need.contains(Perms::WRITE) && down.monitor().has_registrations() {
             return None;
@@ -437,7 +513,7 @@ pub(super) fn passing_map(own: &QuickMap, passages: &[Passage]) -> QuickMap {
         let Some(down) = p.through.downstream() else {
             continue;
         };
-        let clear = p.through.clear();
+        let Published { shift, clear } = p.through.published();
         if clear.is_empty() {
             continue;
         }
@@ -461,8 +537,19 @@ pub(super) fn passing_map(own: &QuickMap, passages: &[Passage]) -> QuickMap {
             if perms.is_none() {
                 continue;
             }
-            dmap.each_within(lo, hi, |down_start, len, span| {
-                let start = p.start.wrapping_add(down_start - p.offset);
+            // `lo..hi` is in filter offsets; the attached space has it
+            // `shift` further on.
+            let (dlo, dhi) = (lo.wrapping_add(shift), hi.wrapping_add(shift));
+            if dlo >= dhi {
+                // A window the shift carries over the top: nothing offered
+                // to a cache, which is always correct.
+                continue;
+            }
+            dmap.each_within(dlo, dhi, |down_start, len, span| {
+                let start = p
+                    .start
+                    .wrapping_add(lo - p.offset)
+                    .wrapping_add(down_start - dlo);
                 map.push_through(span, down_start, start, len, perms, p.endian);
             });
         }

@@ -5339,6 +5339,229 @@ fn a_gated_domain_stops_its_devices_and_resumes_where_it_stood() {
     assert!(sched.lazy_deadline().is_some());
 }
 
+/// A core of `width`-cycle instructions that honours its stops, as
+/// [`Honouring`] does, and in the instruction that ends on its cycle `at`
+/// asks the clock seam to re-rate `target` — the guest's write to a
+/// prescaler. An instruction the budget ends inside runs to its end, and
+/// the overrun is carried as debt into the next call, as every core does.
+#[derive(Debug)]
+struct Rerating {
+    cursor: Arc<Mutex<Option<TickCursor>>>,
+    control: Arc<ClockControl>,
+    target: DomainId,
+    mul: u64,
+    div: u64,
+    at: u64,
+    width: u64,
+    ticks: u64,
+    debt: u64,
+}
+
+impl Runnable for Rerating {
+    fn run(&mut self, budget: Budget) -> Consumed {
+        let cursor = self.cursor.lock().clone().expect("wired");
+        let anchor = cursor.anchor();
+        let mut allowance = budget.ticks;
+        let mut used = self.debt.min(allowance);
+        self.debt -= used;
+        while used < allowance {
+            used += self.width;
+            self.ticks += self.width;
+            cursor.set(anchor + used);
+            if self.ticks == self.at {
+                self.control.request(self.target, self.mul, self.div);
+            }
+            if let Some(stop) = cursor.settle(anchor + used) {
+                allowance = allowance.min(stop - anchor);
+            }
+        }
+        if used > allowance {
+            self.debt += used - allowance;
+            used = allowance;
+        }
+        Consumed::new(used)
+    }
+}
+
+/// A lazily advanced device with an event every `period` of its ticks,
+/// which ends a round at each: the unrelated device a clock change must not
+/// depend on.
+#[derive(Debug)]
+struct Ticker {
+    tick: u64,
+    period: u64,
+}
+
+impl LazyDevice for Ticker {
+    fn current_tick(&self) -> u64 {
+        self.tick
+    }
+    fn advance_to(&mut self, tick: u64) {
+        self.tick = tick;
+    }
+    fn next_event_tick(&self) -> Option<u64> {
+        Some((self.tick / self.period + 1) * self.period)
+    }
+}
+
+/// [`rerate_scheduler`] with a [`Rerating`] core of `width`-cycle
+/// instructions on `sysclk` asking for ×21 at its cycle `at`, a quiet lazy
+/// device on `pclk` so the core has a stop view, and — with `busy` — a
+/// [`Ticker`] of `busy`-tick period on `sysclk` beside it.
+fn rerating(at: u64, width: u64, busy: Option<u64>) -> (Scheduler, DomainId, DomainId) {
+    let (mut sched, sys, pclk) = rerate_scheduler();
+    let control = sched.clock_control();
+    sched.add_lazy_device(pclk, Box::new(Ppu::default()));
+    if let Some(period) = busy {
+        sched.add_lazy_device(sys, Box::new(Ticker { tick: 0, period }));
+    }
+    let cursor = Arc::new(Mutex::new(None));
+    let id = sched.add_runnable(
+        sys,
+        Box::new(Rerating {
+            cursor: Arc::clone(&cursor),
+            control,
+            target: sys,
+            mul: 21,
+            div: 1,
+            at,
+            width,
+            ticks: 0,
+            debt: 0,
+        }),
+    );
+    let live = sched.runnable_cursor(id).expect("just registered");
+    live.stop_at_new_events();
+    *cursor.lock() = Some(live);
+    (sched, sys, pclk)
+}
+
+#[test]
+fn a_re_rating_a_processor_asks_for_lands_at_its_instruction() {
+    // The request ends the asking processor's turn where it was made, the
+    // round closes there, and the new rating is in force from the next
+    // instruction — not a millisecond later at the round's planned end.
+    let (mut sched, sys, pclk) = rerating(4_000, 1, None);
+    let report = sched.run_quantum().unwrap();
+    assert_eq!(sched.forest().ticks(sys).unwrap(), 4_000);
+    assert_eq!(
+        report.to,
+        sched.forest().global_time_of_tick(sys, 4_000).unwrap(),
+        "the round closed at the write"
+    );
+    assert_eq!(
+        sched.forest().domain_frequency(sys).unwrap(),
+        Rational::integer(168_000_000)
+    );
+    assert_eq!(
+        sched.forest().domain_frequency(pclk).unwrap(),
+        Rational::integer(42_000_000)
+    );
+    // The rest of the millisecond is counted at the new rate: three
+    // quarters of 168 000 and of 42 000.
+    sched.run_until(GlobalTime::from_nanos(1_000_000)).unwrap();
+    assert_eq!(sched.forest().ticks(sys).unwrap(), 4_000 + 126_000);
+    assert_eq!(sched.forest().ticks(pclk).unwrap(), 1_000 + 31_500);
+}
+
+#[test]
+fn where_a_re_rating_lands_does_not_depend_on_other_devices() {
+    // The same core, the same write, with and without a device that ends a
+    // round every few cycles: the same counts at the same instant.
+    let end = GlobalTime::from_nanos(2_000_000);
+    let state = |busy| {
+        let (mut sched, sys, pclk) = rerating(4_321, 1, busy);
+        sched.run_until(end).unwrap();
+        (
+            sched.forest().ticks(sys).unwrap(),
+            sched.forest().ticks(pclk).unwrap(),
+        )
+    };
+    let quiet = state(None);
+    assert_eq!(quiet, state(Some(10)));
+    assert_eq!(quiet, state(Some(7)));
+    // 4 321 cycles at 16 MHz, then the rest of two milliseconds at 168:
+    // 336 000 − 4 321 × 10.5 more.
+    assert!(quiet.0.abs_diff(4_321 + 290_629) <= 1, "{quiet:?}");
+}
+
+#[test]
+fn a_re_rating_asked_for_by_an_instruction_a_round_ends_inside_waits_for_it() {
+    // Four-cycle instructions, the write in the one ending on cycle 4 004,
+    // and a device whose event on cycle 4 002 ends the round inside it. The
+    // round closes two cycles short of the write; the change is held for
+    // the write's own instant, the next round ends there, and from then on
+    // the machine is the one with no such device.
+    let (mut sched, sys, pclk) = rerating(4_004, 4, Some(4_002));
+    let report = sched.run_quantum().unwrap();
+    assert_eq!(
+        report.to,
+        sched.forest().global_time_of_tick(sys, 4_002).unwrap()
+    );
+    assert_eq!(
+        sched.forest().domain_frequency(sys).unwrap(),
+        Rational::integer(16_000_000),
+        "not yet: the write is two cycles on"
+    );
+    let ((osc, units), rates, gates) = sched.clock_hold().expect("held");
+    assert_eq!(osc, sched.forest().root_of(sys).unwrap());
+    assert_eq!(
+        rates,
+        [RateRequest {
+            domain: sys,
+            mul: 21,
+            div: 1
+        }]
+    );
+    assert!(gates.is_empty());
+    let at = sched.forest().global_time_of_units(osc, units).unwrap();
+    assert_eq!(at, sched.forest().global_time_of_tick(sys, 4_004).unwrap());
+
+    let report = sched.run_quantum().unwrap();
+    assert_eq!(report.to, at, "the next round ends on the write");
+    assert!(sched.clock_hold().is_none());
+    assert_eq!(
+        sched.forest().domain_frequency(sys).unwrap(),
+        Rational::integer(168_000_000)
+    );
+    assert_eq!(sched.forest().ticks(sys).unwrap(), 4_004);
+
+    let end = GlobalTime::from_nanos(1_000_000);
+    sched.run_until(end).unwrap();
+    let (mut quiet, _, _) = rerating(4_004, 4, None);
+    quiet.run_until(end).unwrap();
+    for d in [sys, pclk] {
+        assert_eq!(
+            sched.forest().ticks(d).unwrap(),
+            quiet.forest().ticks(d).unwrap()
+        );
+    }
+}
+
+#[test]
+fn a_held_re_rating_survives_a_restore() {
+    // What a snapshot taken between the round's close and the write
+    // carries (`Scheduler::clock_hold`), put back on a scheduler restored
+    // to the same instant, lands at the same point.
+    let (mut sched, sys, _) = rerating(4_004, 4, Some(4_002));
+    sched.run_quantum().unwrap();
+    let (point, rates, gates) = sched.clock_hold().expect("held");
+    let snapshot = sched.snapshot();
+    sched.restore(&snapshot).unwrap();
+    assert!(
+        sched.clock_hold().is_none(),
+        "a restore drops what it is not given"
+    );
+    sched.restore_clock_hold(point, &rates, &gates);
+    assert_eq!(sched.clock_hold(), Some((point, rates, gates)));
+    sched.run_quantum().unwrap();
+    assert_eq!(sched.forest().ticks(sys).unwrap(), 4_004);
+    assert_eq!(
+        sched.forest().domain_frequency(sys).unwrap(),
+        Rational::integer(168_000_000)
+    );
+}
+
 #[test]
 fn a_re_rating_the_forest_refuses_stops_the_round_rather_than_degrading() {
     let (mut sched, sys, _) = rerate_scheduler();

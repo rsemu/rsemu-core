@@ -90,7 +90,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::clock::{ClockForest, DomainId, GlobalTime};
+use crate::core::clock::{ClockForest, DomainId, GlobalTime, OscillatorId, RateRequest};
 use crate::core::device::{Deferred, Device, DeviceClass, ExportId, ResetKind};
 use crate::core::entropy::EntropyMeter;
 use crate::core::error::{Error, Result};
@@ -615,7 +615,9 @@ impl Machine {
         // computes a budget from it. Ignored rather than propagated because
         // `reset` cannot fail, and a rating the forest refuses leaves it
         // exactly as it was — the first round then reports the same refusal
-        // where a caller can see it.
+        // where a caller can see it. Nothing waits for the instant a request
+        // was made at, either: a reset lands every one of them here.
+        self.sched.release_clock_hold();
         let _ = self.sched.apply_clock_requests();
         self.sweep();
         self.sched.lazy_events_moved();
@@ -1199,15 +1201,28 @@ impl Machine {
         // being replaced. The clock chunk then has the last word on every
         // rating, where it has one (`save_clocks`): what the devices ask for
         // here is all that a snapshot older than that section brings.
+        //
+        // Except when the snapshot holds clock requests back for the instant
+        // a processor made them at (`Scheduler::clock_hold`): then the
+        // registers already say what the forest is only about to become, and
+        // the saved forest is the one to restore — the held requests come
+        // back with the scheduler and land where they would have.
+        let sched = reader.load(SCHED_PATH, SCHED_CLASS, MACHINE_STATE_VERSION, migrations)?;
+        let saved_sched = read_sched(self.sched.forest(), &mut sched.reader())?;
         self.sched.forest_mut().restore_ratings(&[])?;
-        self.sched.apply_clock_requests()?;
+        if saved_sched.hold.is_some() {
+            let control = self.sched.clock_control();
+            let _ = control.take();
+            let _ = control.take_gates();
+        } else {
+            self.sched.apply_clock_requests()?;
+        }
         let clocks = reader.load(CLOCK_PATH, CLOCK_CLASS, MACHINE_STATE_VERSION, migrations)?;
         load_clocks(self.sched.forest_mut(), &mut clocks.reader())?;
         // After the clocks: the scheduler's restore republishes every lazily
         // advanced device's domain position, which is only right once the tick
         // counters those positions come from are back.
-        let sched = reader.load(SCHED_PATH, SCHED_CLASS, MACHINE_STATE_VERSION, migrations)?;
-        load_sched(&mut self.sched, &mut sched.reader())?;
+        load_sched(&mut self.sched, saved_sched)?;
         let wires = reader.load(WIRE_PATH, WIRE_CLASS, MACHINE_STATE_VERSION, migrations)?;
         load_wires(&self.nets, &mut wires.reader())?;
         self.deferred.drain();
@@ -1824,20 +1839,62 @@ fn save_sched(sched: &Scheduler, sink: &mut impl Sink) -> Result<()> {
     // instant*, which is every snapshot a build before this one wrote and
     // every one taken anywhere else, so neither their bytes nor their hashes
     // change. The precedent is `save_clocks`'s lead section.
-    if snapshot.reached != snapshot.now || snapshot.frontier != snapshot.reached {
+    let hold = sched.clock_hold();
+    if snapshot.reached != snapshot.now || snapshot.frontier != snapshot.reached || hold.is_some() {
         sink.write_u128(snapshot.reached.raw())?;
     }
     // And where the last executed round ended, only when that is not
     // `reached`: after a declined round (`Scheduler::frontier`). Absent
     // means the same instant, by the same rule, and is read back as such.
-    if snapshot.frontier != snapshot.reached {
+    if snapshot.frontier != snapshot.reached || hold.is_some() {
         sink.write_u128(snapshot.frontier.raw())?;
+    }
+    // Clock requests waiting for the instant a processor made them at
+    // (`Scheduler::clock_hold`), only when there are any: a snapshot taken
+    // in the few cycles between a round that closed inside the writing
+    // instruction and the write itself. Both instants above are then
+    // written whatever they are, so a reader knows this section follows.
+    // Absent is *nothing held*, which is every other snapshot.
+    if let Some(((osc, units), rates, gates)) = hold {
+        sink.write_u64(osc.index() as u64)?;
+        sink.write_u64(units)?;
+        sink.write_seq_len(rates.len() as u64)?;
+        for r in &rates {
+            sink.write_u64(r.domain.index() as u64)?;
+            sink.write_u64(r.mul)?;
+            sink.write_u64(r.div)?;
+        }
+        sink.write_seq_len(gates.len() as u64)?;
+        for (domain, gated) in &gates {
+            sink.write_u64(domain.index() as u64)?;
+            sink.write_u8(u8::from(*gated))?;
+        }
     }
     Ok(())
 }
 
-/// Restore what [`save_sched`] wrote.
-fn load_sched<'a>(sched: &mut Scheduler, src: &mut impl Source<'a>) -> Result<()> {
+/// Clock requests a snapshot holds for the instant they were made at
+/// (`Scheduler::clock_hold`): the point, the rates and the gates.
+type HeldClocks = ((OscillatorId, u64), Vec<RateRequest>, Vec<(DomainId, bool)>);
+
+/// What [`save_sched`] wrote, read and not yet applied.
+struct SavedSched {
+    snapshot: SchedulerSnapshot,
+    hold: Option<HeldClocks>,
+}
+
+/// Restore what [`read_sched`] read.
+fn load_sched(sched: &mut Scheduler, saved: SavedSched) -> Result<()> {
+    sched.restore(&saved.snapshot)?;
+    if let Some((at, rates, gates)) = saved.hold {
+        sched.restore_clock_hold(at, &rates, &gates);
+    }
+    Ok(())
+}
+
+/// Read what [`save_sched`] wrote, against `forest` for the crystals and
+/// domains a held clock request names.
+fn read_sched<'a>(forest: &ClockForest, src: &mut impl Source<'a>) -> Result<SavedSched> {
     let now = GlobalTime::from_raw(src.read_u128()?);
     let next_seq = src.read_u64()?;
     let cursor = usize::try_from(src.read_u64()?)
@@ -1866,15 +1923,50 @@ fn load_sched<'a>(sched: &mut Scheduler, src: &mut impl Source<'a>) -> Result<()
     } else {
         reached
     };
-    sched.restore(&SchedulerSnapshot {
-        now,
-        reached,
-        frontier,
-        next_seq,
-        cursor,
-        events,
-    })?;
-    Ok(())
+    // The held clock requests `save_sched` writes only when there are any.
+    let hold = if src.remaining() > 0 {
+        let osc = src.read_u64()?;
+        let osc = forest
+            .oscillators()
+            .find(|o| o.index() as u64 == osc)
+            .ok_or_else(|| Error::State(String::from("held clock requests name no crystal")))?;
+        let at = (osc, src.read_u64()?);
+        let domain = |index: u64| {
+            forest
+                .domains()
+                .find(|d| d.index() as u64 == index)
+                .ok_or_else(|| Error::State(String::from("a held clock request names no domain")))
+        };
+        // Three words a rate, nine bytes a gate.
+        let count = src.read_seq_len(24)? as usize;
+        let mut rates = Vec::with_capacity(count.min(src.remaining()));
+        for _ in 0..count {
+            rates.push(RateRequest {
+                domain: domain(src.read_u64()?)?,
+                mul: src.read_u64()?,
+                div: src.read_u64()?,
+            });
+        }
+        let count = src.read_seq_len(9)? as usize;
+        let mut gates = Vec::with_capacity(count.min(src.remaining()));
+        for _ in 0..count {
+            gates.push((domain(src.read_u64()?)?, src.read_u8()? != 0));
+        }
+        Some((at, rates, gates))
+    } else {
+        None
+    };
+    Ok(SavedSched {
+        snapshot: SchedulerSnapshot {
+            now,
+            reached,
+            frontier,
+            next_seq,
+            cursor,
+            events,
+        },
+        hold,
+    })
 }
 
 /// Write each net's per-source drives.
