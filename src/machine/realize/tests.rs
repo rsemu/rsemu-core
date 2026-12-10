@@ -1,6 +1,9 @@
 use super::*;
+use crate::core::clock::GlobalTime;
 use crate::core::device::{DeviceClass, PropertySpec};
+use crate::core::hosts::HostKind;
 use crate::core::props::ValueKind;
+use crate::core::record::{Channel, FnSink, InputSink};
 use crate::core::sched::{Budget, Consumed};
 use crate::core::space::{MemAttrs, MemOps, MemResult, RamStore};
 use crate::core::state::{ChunkReader, ChunkWriter, Migrations, Sink, Source, StateReader};
@@ -1870,4 +1873,115 @@ machine "short" {
         .expect_err("both rails on one net")
         .to_string();
     assert!(e.contains("shorted together"), "{e}");
+}
+
+// -----------------------------------------------------------------
+// input posted between runs (#244)
+// -----------------------------------------------------------------
+
+/// The toy with a 1 ms quantum, run deterministically so it can record.
+fn toy_with_a_millisecond_quantum() -> Machine {
+    let source = TOY.replacen(
+        "osc master = 1000000 Hz",
+        "osc master = 1000000 Hz\n  quantum = 1ms\n  threading deterministic",
+        1,
+    );
+    let options = BuildOptions::new().with_bindings(bindings());
+    match build("toy.machine", &source, &registry(), &options) {
+        Ok(m) => m,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Attach `recorder` with one channel whose sink is guest-visible: it
+/// copies the cycle count the cpu last stored (0x0100) into the RAM the cpu
+/// sums (0x0040), so where the input landed shows in what the cpu reads
+/// next and in the state hash.
+fn attach_keys(machine: &mut Machine, recorder: Recorder) -> (Arc<Recorder>, Channel) {
+    let space = Arc::clone(machine.space("cpubus").expect("cpubus"));
+    let channel = Channel::new(HostKind::new("keys"), "keys");
+    let sink = FnSink::new("keys", move |payload: &[u8]| {
+        let cycles = space
+            .read(0x0100, Width::U32, MemAttrs::DEFAULT)
+            .expect("mapped");
+        space
+            .write(0x0040, Width::U32, cycles, MemAttrs::DEFAULT)
+            .expect("mapped");
+        space
+            .write(0x0044, Width::U8, u64::from(payload[0]), MemAttrs::DEFAULT)
+            .expect("mapped");
+    });
+    let recorder = Arc::new(recorder);
+    recorder
+        .register(channel.clone(), Arc::new(sink) as Arc<dyn InputSink>)
+        .expect("a fresh recorder takes a channel");
+    machine
+        .set_recorder(Arc::clone(&recorder))
+        .expect("the toy runs deterministically");
+    (recorder, channel)
+}
+
+/// Run `machine` on to exactly `at`: a span made of rounded microseconds
+/// would stop just short of a quantum boundary and decline the round there.
+fn run_to(machine: &mut Machine, at: GlobalTime) {
+    let left = at.raw() - machine.scheduler().now().raw();
+    machine.run_for(GlobalTime::from_raw(left)).expect("runs");
+}
+
+/// Input posted after a run stopped inside a round reaches the guest where
+/// the machine stands — the frontier, 1 ms — and not at the end of the next
+/// round to execute, and a replay taken whole puts it in the same place.
+/// Before the fix the recorder was drained once per frontier, at a round top
+/// that had already gone by, and the key reached the guest at 2 ms.
+#[test]
+fn input_posted_after_a_declined_round_lands_on_the_frontier() {
+    let ms = a_millisecond();
+    let two_ms = GlobalTime::from_raw(ms.raw() * 2);
+    let us = |n: u64| GlobalTime::from_nanos(n * 1_000);
+
+    let mut machine = toy_with_a_millisecond_quantum();
+    let (recorder, channel) = attach_keys(&mut machine, Recorder::recording());
+    machine.run_for(ms).expect("runs");
+    // A stop inside the next round declines it: time moves, nothing runs.
+    machine.run_for(us(200)).expect("runs");
+    assert_eq!(machine.scheduler().frontier(), ms);
+    assert_eq!(machine.scheduler().now(), us(1_200));
+
+    assert!(recorder.post(&channel, &[0x5a]).expect("posts"));
+    run_to(&mut machine, two_ms);
+    assert_eq!(
+        peek(&machine, 0x0044),
+        0x5a,
+        "the key reached the guest within the run it was posted before"
+    );
+    let at_delivery = machine
+        .space("cpubus")
+        .unwrap()
+        .read(0x0040, Width::U32, MemAttrs::DEFAULT)
+        .unwrap();
+    assert_eq!(
+        at_delivery, 250,
+        "delivered where the machine stood, after one millisecond of cpu"
+    );
+    let log = recorder.log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log.events()[0].at, ms, "stamped with the frontier");
+    let hash = machine.state_hash().expect("hashes");
+
+    // Replayed whole, and in slices that decline rounds of their own, the
+    // log reproduces the run.
+    for slice in [two_ms, us(250), us(7)] {
+        let mut replay = toy_with_a_millisecond_quantum();
+        let _ = attach_keys(&mut replay, Recorder::replaying(log.clone()));
+        while replay.scheduler().now() < two_ms {
+            let left = two_ms.raw() - replay.scheduler().now().raw();
+            let step = GlobalTime::from_raw(slice.raw().min(left));
+            replay.run_for(step).expect("replays");
+        }
+        assert_eq!(
+            replay.state_hash().expect("hashes"),
+            hash,
+            "replayed at {slice:?} slices"
+        );
+    }
 }

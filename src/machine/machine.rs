@@ -394,11 +394,6 @@ pub struct Machine {
     /// threading mode, and attaching one has to be able to fail — see
     /// [`Machine::set_recorder`].
     recorder: Option<Arc<Recorder>>,
-    /// The frontier the recorder was last drained at, if it has been since
-    /// it was attached or the machine was last loaded. See
-    /// [`Machine::pump_inputs`] for the one case it exists for. A property of
-    /// the run, like the recorder: not machine state and never snapshotted.
-    pumped_at: Option<GlobalTime>,
     /// Whether a debugger currently has the machine stopped (§4.3).
     ///
     /// Not machine state and never snapshotted: it belongs to whatever is
@@ -475,7 +470,6 @@ impl Machine {
             requested_resets: 0,
             last_requested_reset: None,
             recorder: None,
-            pumped_at: None,
             debug_halted: false,
             spin: None,
             spin_reported: 0,
@@ -1316,12 +1310,10 @@ impl Machine {
                 // just loaded. Delivering it again would be delivering it
                 // twice.
                 recorder.rewind_past(at);
-                self.pumped_at = Some(at);
             } else {
                 // The last round executed and nothing has stood on where it
                 // ended since: its input is still to come.
                 recorder.rewind_to(at);
-                self.pumped_at = None;
             }
         }
         Ok(())
@@ -1466,7 +1458,6 @@ impl Machine {
         }
         recorder.set_shape(self.shape.clone());
         self.recorder = Some(recorder);
-        self.pumped_at = None;
         Ok(())
     }
 
@@ -1506,20 +1497,29 @@ impl Machine {
     /// The instant every slicing agrees on is where the last executed round
     /// ended ([`Scheduler::frontier`]): it moves only when a round executes,
     /// and the same rounds execute however the run is cut. Every top that
-    /// shares a frontier comes before the same round, and the recorder is
-    /// drained at the **first** of them only — in either mode — because a
-    /// declined round between two of them can still bring a lazily advanced
-    /// device up to the caller's deadline, and an input delivered after that
-    /// catch-up is not delivered where one delivered before it is. What the
-    /// host posts meanwhile waits for the next round to execute, and is
-    /// stamped with where that round ended.
+    /// shares a frontier comes before the same round, with nothing executed
+    /// between them, so the recorder is drained at **each** of them: input
+    /// the host posts while the machine stands on a frontier is delivered
+    /// there and stamped with it, and a replay that delivers it at the first
+    /// top on that frontier hands the guest the same thing before the same
+    /// round. A declined round between two tops moves no device past the
+    /// frontier — it ages nobody (`Scheduler::decline_round`) — and what it
+    /// did claim, that nothing is due before the caller's deadline, is taken
+    /// back when input arrives ([`Scheduler::reopen_declined`]), since the
+    /// input may have made something due.
+    ///
+    /// This used to drain once per frontier, so input posted after a
+    /// declined round waited for the next round to execute and reached the
+    /// guest at that round's **end**: a button released 0.2 ms into a
+    /// millisecond was seen after the timer interrupt at the end of it,
+    /// rather than where the machine stood (#244). Applied directly — a
+    /// keypad's `Keys::press` from the host — the same release had always
+    /// landed on the frontier.
     fn pump_inputs(&mut self) -> Result<()> {
-        if let Some(recorder) = &self.recorder {
-            let at = self.sched.frontier();
-            if self.pumped_at != Some(at) {
-                recorder.deliver(at)?;
-                self.pumped_at = Some(at);
-            }
+        if let Some(recorder) = &self.recorder
+            && recorder.deliver(self.sched.frontier())? != 0
+        {
+            self.sched.reopen_declined();
         }
         Ok(())
     }

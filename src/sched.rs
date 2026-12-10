@@ -6598,8 +6598,10 @@ impl Scheduler {
     /// A declined round brings it up to [`Scheduler::now`] with virtual time:
     /// nothing was due in the interval it skips, or the round would have
     /// ended there instead. It is therefore not monotonic — it moves *back*
-    /// when the declined round is finally run and ends early — and a run
-    /// loop that tests for progress compares it for change, not for order.
+    /// when the declined round is finally run and ends early, and when input
+    /// delivered on the frontier reopens the interval
+    /// ([`Scheduler::reopen_declined`]) — and a run loop that tests for
+    /// progress compares it for change, not for order.
     #[inline]
     pub const fn reached(&self) -> GlobalTime {
         self.reached
@@ -6621,8 +6623,8 @@ impl Scheduler {
     /// does not depend on the slicing (`Scheduler::run_quantum_until`).
     ///
     /// That is what the record/replay seam keys on
-    /// ([`Machine`](crate::machine::Machine)'s round top drains the recorder
-    /// once per frontier and stamps the input with it). Keyed on virtual
+    /// ([`Machine`](crate::machine::Machine)'s round tops drain the recorder
+    /// and stamp the input with it). Keyed on virtual
     /// time instead, an input taken at a top a declined round had moved
     /// virtual time to was stamped with the caller's deadline, and a replay
     /// sliced differently first reached that stamp *after* executing the
@@ -6633,6 +6635,27 @@ impl Scheduler {
     #[inline]
     pub const fn frontier(&self) -> GlobalTime {
         self.frontier
+    }
+
+    /// Something has just reached the machine at [`Scheduler::frontier`]
+    /// from outside it — input delivered at a round top — so the interval a
+    /// declined round skipped is open again: [`Scheduler::reached`] goes back
+    /// to the frontier.
+    ///
+    /// A declined round moved `reached` to the caller's deadline on the
+    /// grounds that nothing was due in between (`Scheduler::decline_round`),
+    /// and that was true of the machine as it stood. Input delivered at a
+    /// later top on the same frontier can change it: a key that starts a
+    /// debounce, a byte that starts a frame, each an event of a device's own
+    /// that may fall before the deadline. Measured from the deadline it
+    /// would count as gone by (`Scheduler::lazy_deadline_of`) and be
+    /// delivered at the next close, late; measured from the frontier it ends
+    /// the next round where it falls, which is where a run that delivered
+    /// the same input at the first top on this frontier — before the round
+    /// was declined — ends it. Virtual time is not touched. A no-op unless
+    /// the last round was declined.
+    pub fn reopen_declined(&mut self) {
+        self.reached = self.frontier;
     }
 
     /// How many deterministic rounds have ended early because a runnable

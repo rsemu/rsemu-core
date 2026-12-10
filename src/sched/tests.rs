@@ -616,6 +616,47 @@ fn ticks_a_declined_round_deferred_come_back() {
     assert_eq!(sched.forest().ticks(cpu).unwrap(), 1_000_000);
 }
 
+/// Input delivered on the frontier after a declined round takes back what
+/// the round claimed about the interval it skipped: `reached` returns to the
+/// frontier, virtual time stays at the caller's deadline, and the next round
+/// is the one the declined round would have been (#244).
+#[test]
+fn reopening_a_declined_round_brings_reached_back_to_the_frontier() {
+    let mut forest = ClockForest::new();
+    let osc = forest
+        .add_oscillator("core", Rational::integer(1_000_000_000))
+        .unwrap();
+    let cpu = forest.add_domain("cpu", osc, 1, 1).unwrap();
+    let mut sched = Scheduler::new(forest, SchedulerConfig::default());
+    sched.add_runnable(cpu, Box::new(Cpu::default()));
+    let ms = GlobalTime::from_nanos(1_000_000);
+
+    // With nothing declined it changes nothing.
+    sched.run_quantum().unwrap();
+    sched.reopen_declined();
+    assert_eq!(
+        (sched.now(), sched.reached(), sched.frontier()),
+        (ms, ms, ms)
+    );
+
+    let stop = GlobalTime::from_nanos(1_200_000);
+    let report = sched.run_quantum_until(stop).unwrap();
+    assert_eq!(report.ended, Ended::DECLINED);
+    assert_eq!(sched.reached(), stop);
+
+    sched.reopen_declined();
+    assert_eq!(sched.reached(), ms, "back where the machine stands");
+    assert_eq!(sched.frontier(), ms);
+    assert_eq!(sched.now(), stop, "virtual time is not touched");
+
+    // The round that follows still ends on the quantum boundary and pays
+    // for the whole of it.
+    sched.run_quantum().unwrap();
+    let two = GlobalTime::from_nanos(2_000_000);
+    assert_eq!((sched.reached(), sched.frontier()), (two, two));
+    assert_eq!(sched.forest().ticks(cpu).unwrap(), 2_000_000);
+}
+
 /// A declined round moves virtual time and `reached` and leaves the
 /// frontier where the last executed round ended — which is what the
 /// record/replay seam stamps input with, so it must not depend on where
