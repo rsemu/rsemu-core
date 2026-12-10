@@ -452,6 +452,11 @@ impl Machine {
             .enumerate()
             .map(|(i, d)| (d.path.clone(), i))
             .collect();
+        // A reset a device asks for mid-round ends the round at the asking
+        // instruction (`MachineReset::request`).
+        if let Some(request) = &parts.reset_request {
+            request.end_turns_with(parts.sched.turn_ender());
+        }
         Machine {
             name: parts.name,
             spaces: parts
@@ -615,7 +620,19 @@ impl Machine {
     /// The deferred queue is drained after each device, so an action a reset
     /// handler pushes runs before the next device is touched, in the order it
     /// was pushed.
+    ///
+    /// A power-on kind also drops whatever reset a device had asked for and
+    /// the machine had not yet carried out
+    /// ([`reset_request`](Machine::reset_request)): the power cycle
+    /// subsumes it, and carrying it out at the next boundary would reset the
+    /// freshly powered board a second time, warm, mid-boot.
     pub fn reset(&mut self, kind: ResetKind) {
+        if kind.is_power_on()
+            && let Some(request) = &self.reset_request
+        {
+            let _ = request.take_scopes();
+            let _ = request.take();
+        }
         self.reset_where(kind, |_| true);
     }
 

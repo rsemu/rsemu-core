@@ -3039,6 +3039,31 @@ impl TouchBoard {
     }
 }
 
+/// Ends the turn of the runnable executing now, at the instruction it is on
+/// ([`Scheduler::turn_ender`]).
+///
+/// [`LazyHandle::yield_executing`] without a lazy slot: the round closes at
+/// the instant the runnable stopped on, every runnable still to take its turn
+/// executes up to that instant, and the machine's boundary work — a reset
+/// request taken there, for one — happens before anything executes past it.
+/// The same conditions apply: it does something only inside a deterministic
+/// round's `run` call, for a runnable that took a stop view.
+#[derive(Debug, Clone)]
+pub struct TurnEnder {
+    readers: Arc<Readers>,
+}
+
+impl TurnEnder {
+    /// End the executing runnable's turn at its next look at its stops.
+    /// Returns whether a turn was asked to end. Takes no lock but the
+    /// readers' leaf.
+    pub fn end_executing(&self) -> bool {
+        self.readers
+            .executing()
+            .is_some_and(|cursor| cursor.yield_turn())
+    }
+}
+
 /// Every runnable's cursor, so a device answering an access can find the
 /// runnable that made it by the requester id the access carries.
 ///
@@ -7038,6 +7063,16 @@ impl Scheduler {
             self.visit_lazy(LazyId(index as u32), slot)?;
         }
         Ok(())
+    }
+
+    /// A handle that ends the turn of whichever runnable is executing when
+    /// it is used ([`TurnEnder::end_executing`]) — what
+    /// [`LazyHandle::yield_executing`] does, for something that is not a
+    /// lazily advanced device: the machine's reset request.
+    pub fn turn_ender(&self) -> TurnEnder {
+        TurnEnder {
+            readers: Arc::clone(&self.readers),
+        }
     }
 
     /// Something outside the scheduler's sight may have moved every

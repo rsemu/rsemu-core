@@ -1452,7 +1452,10 @@ impl Deferred {
 /// controller bringing the supply back
 /// ([`request_wake`](MachineReset::request_wake)), [`ResetKind::Wake`] — at the
 /// next quantum boundary, in declaration order, exactly as
-/// [`Machine::reset`](crate::machine::Machine::reset) does.
+/// [`Machine::reset`](crate::machine::Machine::reset) does. A request filed by
+/// a processor's own instruction ends that processor's round there, so the
+/// boundary is the instant it was asked for
+/// ([`request`](MachineReset::request)).
 ///
 /// It meets the machine through the table private to that one machine
 /// ([`RealizeCtx::machine_objects`]) as a
@@ -1468,6 +1471,11 @@ pub struct MachineReset {
     /// Warm resets owed to one chip of the machine rather than all of it,
     /// as instance-path prefixes, in the order they were asked for.
     scopes: crate::core::sync::Mutex<Vec<String>>,
+    /// What ends the executing runnable's turn when a request is filed, so
+    /// the reset lands at the instruction that asked for it rather than up
+    /// to a quantum later. Installed by the machine once it has a scheduler
+    /// ([`MachineReset::end_turns_with`]); `None` for a request nobody runs.
+    ender: crate::core::sync::Mutex<Option<crate::core::sched::TurnEnder>>,
 }
 
 impl MachineReset {
@@ -1488,9 +1496,17 @@ impl MachineReset {
     }
 
     /// Ask for a warm reset of the whole machine at the next quantum boundary.
+    ///
+    /// Asked from inside a deterministic round — a reset controller's input
+    /// pulsed by the instruction that wrote `SYSRESETREQ` — the round ends
+    /// at that instruction, so the boundary the reset is taken at is the
+    /// instant it was asked for: no processor executes past a reset of the
+    /// whole part, and none fetches a reset vector before every device,
+    /// the boot-mapping ones among them, has been reset.
     pub fn request(&self) {
         self.pending
             .fetch_max(1, crate::core::sync::Ordering::AcqRel);
+        self.end_turn();
     }
 
     /// Ask for a [`ResetKind::Wake`] of the whole machine at the next quantum
@@ -1500,6 +1516,7 @@ impl MachineReset {
     pub fn request_wake(&self) {
         self.pending
             .fetch_max(2, crate::core::sync::Ordering::AcqRel);
+        self.end_turn();
     }
 
     /// Ask for a warm reset of one chip at the next quantum boundary: every
@@ -1521,9 +1538,29 @@ impl MachineReset {
             self.request();
             return;
         }
-        let mut scopes = self.scopes.lock();
-        if !scopes.iter().any(|s| s == scope) {
-            scopes.push(String::from(scope));
+        {
+            let mut scopes = self.scopes.lock();
+            if !scopes.iter().any(|s| s == scope) {
+                scopes.push(String::from(scope));
+            }
+        }
+        self.end_turn();
+    }
+
+    /// Have every request end the turn of the runnable executing when it is
+    /// filed ([`TurnEnder`](crate::core::sched::TurnEnder)), so the
+    /// boundary that takes it is the instant it was asked for. The machine
+    /// installs its scheduler's when it is assembled.
+    pub fn end_turns_with(&self, ender: crate::core::sched::TurnEnder) {
+        *self.ender.lock() = Some(ender);
+    }
+
+    /// End the executing turn, if the machine installed the means. Cloned
+    /// out first, so the readers' leaf is never taken under this lock.
+    fn end_turn(&self) {
+        let ender = self.ender.lock().clone();
+        if let Some(ender) = ender {
+            ender.end_executing();
         }
     }
 
