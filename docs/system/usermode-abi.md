@@ -25,6 +25,9 @@ is on the other side of it.
 | `elf(5)`, `getauxval(3)`, `mmap(2)`, `brk(2)`, `getrandom(2)` | The Linux manual pages: the auxiliary vector's `AT_*` values and what the kernel actually puts in them | Free — `man-pages`, GPL-compatible documentation, quoted rather than copied |
 | [Linux `include/uapi/asm-generic/unistd.h`](https://www.kernel.org/) | The syscall numbers RISC-V, AArch64 and every architecture added since 2012 share | The header is a UAPI interface definition; **numbers are facts** (`ROADMAP.md` §1, "facts versus expression") |
 | [`Documentation/arch/riscv/hwprobe.rst`](https://www.kernel.org/) | What `AT_HWCAP` means on RISC-V: one bit per single-letter extension | Free |
+| [System V AMD64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI) | The x86-64 supplement: `EM_X86_64 = 62`, and §A.2.1's kernel convention — `rax` the number, `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` the arguments, `rax` the result | Free |
+| [Intel SDM](https://www.intel.com/sdm) vol. 2 and 3A | The encodings the synthetic x86-64 guests are assembled from; `CR0`, `CR4`, `EFER`, the 64-bit descriptors and the four-level walk (§2.5, §4.5, §5.2) | Free |
+| Linux `asm/unistd_64.h`, `asm/stat.h`, `asm/prctl.h` | x86-64's own syscall numbers, its `struct stat`, and `ARCH_SET_FS` | UAPI interface definitions; numbers and layouts are facts, as above |
 
 **On the kernel headers.** rsemu does not read Linux's *implementation* — it is
 GPLv2 and §1 is unambiguous. Syscall numbers, structure layouts and `AT_*`
@@ -165,6 +168,101 @@ kernel, and here it demonstrably is not.
 
 RISC-V has no counterpart and needs none: `A` is not optional in RV64GC, so
 there is no second encoding for a guest to select between.
+
+## The third architecture, and the first that is not `asm-generic`
+
+x86-64 is third, and it is the first whose syscall interface is not
+`asm-generic`'s: its own numbers, its own `struct stat` (`st_nlink` a full word
+ahead of `st_mode`), a 32-byte `struct sigaction` because it has
+`SA_RESTORER`, `clone`'s last two arguments the other way round, `arch_prctl`
+to set the thread pointer, and the path calls `asm-generic` dropped — `open`,
+`stat`, `lstat`, `access`, `readlink`, `poll` — still there and still what
+`musl` calls. None of that reached the syscall table. `Arch` gained an `Abi`
+that translates a native call into the `asm-generic` call that means the same,
+once, at the edge; the table still has one row per call. A native number with
+no generic meaning is reported as `NATIVE | n`, so it can neither alias a
+generic one nor hide in a trace.
+
+| | x86-64 |
+| --- | --- |
+| `e_machine` | 62 |
+| syscall number | `rax` |
+| arguments | `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` |
+| result | `rax` |
+| thread pointer | `FS.base`, through `arch_prctl(ARCH_SET_FS)` |
+| the call | `syscall` |
+| unprivileged state | CPL 3 in a 64-bit `CS` (`0x33`), `SS` `0x2b`, null `DS`/`ES`/`FS`/`GS` |
+| `AT_HWCAP` | `CPUID.01H:EDX`, from the same `Features` the core's `CPUID` answers from |
+| the FP unit | `CR0.EM` clear, `CR4.OSFXSR`/`OSXMMEXCPT` set, x87 in its `FNINIT` state |
+
+**There is a page table**, because long mode has no "translation off": `LMA`
+*is* `PG` with `LME`. It is the nearest thing to `SCTLR_EL1.M = 0` — every
+canonical lower-half address maps to itself, user and writable, in 1 GiB pages
+(one `PML4` and 256 page-directory-pointer tables) — and it lives at physical
+`0x8000_0000_0000`, the first page above the canonical lower half, where no
+guest linear address can name it. Permissions stay where they are on the other
+two architectures, in the address space, per mapping.
+
+**Two core defects**, both found by this harness and fixed in `cpu::x86`:
+
+* A new core owes its power-on RESET sequence and ran it on the first step,
+  replacing every register a host had written. In-crate harnesses cleared the
+  latch through private state; nothing outside the crate could.
+  `X86::complete_reset` runs it now, and a host writes afterwards.
+* What the address space refused never reached a host that takes faults: a
+  load from nothing read open bus, a store to a read-only mapping was dropped,
+  and a fetch from a mapping without `PROT_EXEC` executed — in the interpreter
+  and in translated blocks. Those are now `#PF` exits at the instruction, with
+  the address and the kind of access (`docs/cpu/x86.md`, "Exits to the host").
+
+**x86 has no load-reserved / store-conditional pair**, so the reservation race
+(`a_siblings_store_breaks_this_cores_reservation`) does not apply and skips it
+by name. `LOCK CMPXCHG` compares a value where a reservation watches an
+address; it is not the same question and is not faked as one.
+
+The same two built guests, `x86_64-unknown-linux-musl`:
+
+```
+usermode/hello on x86_64:   24 syscall(s), 1 thread(s),   250568 tick(s); refused []
+usermode/threads on x86_64: 174 syscall(s), 8 thread(s), 2249179 tick(s); refused []
+```
+
+`hello`'s 24 calls are the same program's 24 under `strace` on an x86-64 host,
+one for one, starting with `arch_prctl(ARCH_SET_FS)` and `poll` on the three
+standard descriptors. `threads` agrees on the answer; the count differs from the
+host's by `futex` retries, as on the other two.
+
+## Adding an architecture
+
+What a new entry in `ARCHES` supplies, all in one module of
+`src/usermode/proof.rs` behind its CPU feature (and that feature added to the
+`cfg` on `mod proof` in `src/usermode/mod.rs`):
+
+1. **`Elf`** — class, byte order, `e_machine`. The loader, the synthetic-image
+   builder and the initial stack read their field offsets and word width from
+   it; ELF32 and big-endian are tested against the format alone
+   (`an_image_of_either_class_and_either_byte_order_loads`,
+   `the_initial_stack_is_built_in_the_guests_word_size_and_byte_order`).
+2. **`hwcap`, `uname`, `suffix`** — what the guest is told, and the name
+   `scripts/fetch-testdata.sh usermode-guests` builds its guests under (add the
+   target to that script's list).
+3. **`start`** — a core over the process's `UserMemory`, in the state a Linux
+   kernel enters a process in, returned as a `Thread` (seven methods: the core,
+   the native syscall number and six arguments, the result, the stack pointer,
+   the thread pointer, the pc, and `spawn` for `clone`).
+4. **`Abi`** — `Abi::ASM_GENERIC` for an `asm-generic` architecture (and add it
+   to the `cfg` on that constant); otherwise the native↔generic number table,
+   the argument rewrites, `struct stat`, and the size of `struct sigaction`.
+5. **`Asm`** — byte encoders for `li`, `ld`, `st`, `nop`, `fpu`, `jr`,
+   `syscall`, and the reservation pair if the architecture has one. `li`'s
+   length may depend on the register, never on the value.
+
+What is **not** generalised yet, and a 32-bit architecture will meet: the
+syscall table's structure readers (`iovec`, `timespec`, `stack_t`, `struct
+flock`, `clone_args`, the futex word aside) assume 64-bit little-endian fields,
+and a 32-bit Linux ABI also differs in which calls take 64-bit offsets
+(`_llseek`, `mmap2`, `fstat64`). Two ELF-surgery tests assert ELF64
+little-endian rather than silently patching the wrong bytes.
 
 ## The differential oracle, which is the point of level 3
 
