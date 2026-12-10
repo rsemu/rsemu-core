@@ -780,7 +780,11 @@ pub fn optional_media_slots(machine: &Resolved, registry: &Registry) -> Vec<Stri
 /// one `RealizeOptions` are deliberately the *same* set of ports and pads, and
 /// a caller that wants two isolated machines makes two `RealizeOptions`. See
 /// [`hosts`](RealizeOptions::hosts).
+///
+/// `#[non_exhaustive]`: start from [`RealizeOptions::new`] (or `default()`)
+/// and set the fields you need, so a new option is not a breaking change.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct RealizeOptions {
     /// How the scheduler is configured: threading mode, worker count, quantum,
     /// rate control.

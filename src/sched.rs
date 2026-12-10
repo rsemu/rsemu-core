@@ -3658,7 +3658,11 @@ impl RateController {
 // ---------------------------------------------------------------------------
 
 /// How a [`Scheduler`] is set up.
+///
+/// `#[non_exhaustive]`: start from `SchedulerConfig::default()` and set the
+/// fields you need, so a new setting is not a breaking change.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SchedulerConfig {
     /// Threading mode.
     pub mode: ThreadingMode,
