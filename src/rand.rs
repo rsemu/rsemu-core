@@ -80,6 +80,21 @@ pub fn derive_seed(seed: u64, path: &str) -> u64 {
     mix(seed ^ hash)
 }
 
+/// The `n`th draw (counting from zero) of [`Stream::new`]`(seed)`, without
+/// the stream: the same number `n` calls to [`Stream::next_u64`] followed by
+/// one more would return, in constant time.
+///
+/// What a consumer wants when the *position* is an address rather than a
+/// count — a RAM's power-on content, where word `n` of the pattern belongs at
+/// byte `8 * n` whichever order the words are written in. SplitMix64's state
+/// is a Weyl sequence, so the `n`th state is one multiply away
+/// (Steele, Lea and Flood, §4).
+#[inline]
+#[must_use]
+pub const fn draw(seed: u64, n: u64) -> u64 {
+    mix(seed.wrapping_add(GAMMA.wrapping_mul(n.wrapping_add(1))))
+}
+
 /// A seeded, snapshot-able stream of bytes.
 ///
 /// The position is the whole state: `Stream::new(s)` and a `Stream` restored

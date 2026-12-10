@@ -37,9 +37,11 @@ use alloc::vec::Vec;
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
+use crate::core::rand::{derive_seed, draw};
 use crate::core::registry::Registry;
 use crate::core::space::{RamStore, Region, RegionRef, RomStore, RomWrite};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use crate::core::sync::{AtomicU64, Ordering};
 use crate::machine::realize::{BindCtx, Bindings, Instance};
 use crate::machine::validate::{ClassSchema, PropSchema};
 
@@ -52,15 +54,59 @@ const ROM_CLASS_NAME: &str = "rom";
 /// And the one for a bare node in the clock forest.
 const CLOCK_CLASS_NAME: &str = "clock";
 
+/// What a `ram` object holds when power comes up.
+///
+/// Configuration rather than state: a snapshot carries the bytes, and the
+/// machine file says which of these produced them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerOn {
+    /// Every byte zero — the default, and what every board had before there
+    /// was a choice.
+    Zero,
+    /// A deterministic pseudo-random pattern from the board's `seed` and this
+    /// object's instance path.
+    Pattern,
+}
+
+/// The words `power-on` accepts, in the order a diagnostic lists them.
+const POWER_ON_VALUES: &[&str] = &["zero", "pattern"];
+
 /// Read/write memory: `size` bytes, mapped wherever a `map` statement puts it.
 ///
 /// Not a device model — there is no chip called "RAM" — but it is a device as
 /// far as the machine graph is concerned: it publishes one region, it is
-/// snapshotted, and a cold reset zeroes it.
+/// snapshotted, and a power-on reset sets its content; a warm reset leaves it
+/// alone.
+///
+/// # Power-on content
+///
+/// `power-on = "zero"` (the default) clears it. `power-on = "pattern"` fills
+/// it instead with a SplitMix64 stream ([`crate::core::rand::draw`]) seeded
+/// from `seed` mixed with the instance path
+/// ([`crate::core::rand::derive_seed`]), so a run replays exactly and two
+/// objects on one board hold different bytes. That is the hardware-faithful
+/// choice for an SRAM: a cell's power-up state is not defined (RM0433 gives
+/// the STM32H7's SRAMs no reset value, and its RAMECC chapter has software
+/// initialise a RAM before reading it), and firmware that reads memory it
+/// never wrote sees zeroes on a zero-filled model and something else on a
+/// unit. Word `n` of the stream lands at byte `8 * n`, least significant byte
+/// first, whatever the guest's endianness — the pattern is noise, not a value.
+///
+/// The fill happens at every power-on reset (cold, and a wake from a state
+/// that removed power), never at a warm one — an SRAM keeps its content
+/// across a system reset, which is what lets a guest's reset handler tell the
+/// two apart. A patterned object writes every byte, so all of it becomes
+/// resident on the host; a zero-filled one costs nothing until touched.
 #[derive(Debug)]
 pub struct Ram {
     store: Arc<RamStore>,
     region: RegionRef,
+    power_on: PowerOn,
+    /// The board's `seed` property, as written.
+    seed: u64,
+    /// `seed` mixed with the instance path at realize; until then (a test
+    /// that never realizes) with the empty path.
+    pattern_seed: AtomicU64,
 }
 
 impl Ram {
@@ -68,11 +114,17 @@ impl Ram {
     ///
     /// # Errors
     ///
-    /// [`Error::Property`] if `size` is missing, is not a byte count, or if a
-    /// property nothing here accepts was given.
+    /// [`Error::Property`] if `size` is missing, is not a byte count, if
+    /// `power-on` is not one of its words, or if a property nothing here
+    /// accepts was given.
     pub fn new(props: &Props) -> Result<Ram> {
         let mut r = props.reader();
         let size = r.require_size("size")?;
+        let power_on = match r.or_enum("power-on", "zero", POWER_ON_VALUES)? {
+            "pattern" => PowerOn::Pattern,
+            _ => PowerOn::Zero,
+        };
+        let seed: u64 = r.or("seed", 0u64)?;
         r.finish()?;
         if size == 0 {
             return Err(Error::Property(alloc::string::String::from(
@@ -85,7 +137,21 @@ impl Ram {
             .map_err(|e| Error::Property(alloc::format!("property `size`: {e}")))?;
         let store = Arc::new(store);
         let region = Arc::new(Region::ram("ram", Arc::clone(&store)));
-        Ok(Ram { store, region })
+        Ok(Ram {
+            store,
+            region,
+            power_on,
+            seed,
+            pattern_seed: AtomicU64::new(derive_seed(seed, "")),
+        })
+    }
+
+    /// Mix `seed` with the instance path `path`, as [`Device::realize`] does;
+    /// a test that is not building a machine calls it directly. Takes effect
+    /// at the next power-on reset.
+    pub fn seed_from_path(&self, path: &str) {
+        self.pattern_seed
+            .store(derive_seed(self.seed, path), Ordering::Relaxed);
     }
 
     /// The backing store, for a test or a debugger that wants the bytes.
@@ -112,17 +178,25 @@ impl Device for Ram {
         &RAM_CLASS
     }
 
-    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+    fn realize(&self, ctx: &mut RealizeCtx<'_>) -> Result<()> {
         // Nothing outward: a `map` statement places the region, and the
-        // realizer does that after every device has realized.
+        // realizer does that after every device has realized. The path is
+        // what makes two patterned objects on one board differ.
+        self.seed_from_path(ctx.path());
         Ok(())
     }
 
     fn reset(&self, kind: ResetKind) {
-        // Power clears memory; a reset line does not. That is what makes a
+        // Power sets memory; a reset line does not. That is what makes a
         // "did we come from power-on?" check in a guest's reset handler work.
         if kind.is_power_on() {
-            let _ = self.store.fill(0, self.store.len(), 0);
+            let _ = match self.power_on {
+                PowerOn::Zero => self.store.fill(0, self.store.len(), 0),
+                PowerOn::Pattern => {
+                    let seed = self.pattern_seed.load(Ordering::Relaxed);
+                    self.store.fill_with(0, self.store.len(), |n| draw(seed, n))
+                }
+            };
         }
     }
 
@@ -311,12 +385,30 @@ pub static RAM_CLASS: DeviceClass = DeviceClass {
     name: RAM_CLASS_NAME,
     version: 1,
     summary: "read/write memory: a block of bytes a `map` statement places",
-    properties: &[PropertySpec {
-        name: "size",
-        kind: ValueKind::Size,
-        required: true,
-        summary: "how many bytes, as in `size = 2K`",
-    }],
+    properties: &[
+        PropertySpec {
+            name: "size",
+            kind: ValueKind::Size,
+            required: true,
+            summary: "how many bytes, as in `size = 2K`",
+        },
+        PropertySpec {
+            name: "power-on",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "what a power-on reset leaves in it: \"zero\" (default) or \"pattern\", \
+                      a deterministic pseudo-random fill from `seed` and the instance path — \
+                      the hardware-faithful choice for an SRAM, whose power-up content is \
+                      undefined. A warm reset keeps the content either way",
+        },
+        PropertySpec {
+            name: "seed",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the board's seed, as in `seed = seed`, for `power-on = \"pattern\"` \
+                      (default 0)",
+        },
+    ],
     construct: |props| Ok(Box::new(Ram::new(props)?)),
 };
 
@@ -325,6 +417,8 @@ pub static RAM_CLASS: DeviceClass = DeviceClass {
 pub fn ram_schema() -> ClassSchema {
     ClassSchema::new(RAM_CLASS_NAME)
         .prop(PropSchema::new("size", ValueKind::Size).required())
+        .prop(PropSchema::new("power-on", ValueKind::Str).values(POWER_ON_VALUES))
+        .prop(PropSchema::new("seed", ValueKind::Uint))
         .region("")
 }
 

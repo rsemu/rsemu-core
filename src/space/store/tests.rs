@@ -239,6 +239,59 @@ fn a_fill_sets_the_same_bytes_at_every_alignment_and_length() {
     assert!(bytes_of(&ram).iter().all(|&b| b == 0));
 }
 
+/// The word fill puts byte `o` of `word(o / 8)` at every offset `o`, however
+/// the range is cut, and dirties exactly the pages it covers.
+#[test]
+fn a_word_fill_is_a_function_of_the_offset_alone() {
+    const SIZE: u64 = 0x2000 + 5;
+    let word = |k: u64| k.wrapping_mul(0x0101_0101_0101_0101) ^ 0x8040_2010_0804_0201;
+    let byte = |o: u64| (word(o / 8) >> (8 * (o % 8))) as u8;
+    for offset in [0u64, 1, 7, 8, 9, 0xff8, 0xfff, 0x1000, 0x1001] {
+        for len in [0u64, 1, 7, 8, 9, 15, 16, 17, 0xfff, 0x1000, 0x1003] {
+            let ram = RamStore::new(SIZE);
+            ram.fill(0, SIZE, 0xee).expect("in range");
+            ram.clear_dirty();
+            let mut calls = Vec::new();
+            ram.fill_with(offset, len, |k| {
+                calls.push(k);
+                word(k)
+            })
+            .expect("in range");
+            let got = bytes_of(&ram);
+            for (o, b) in got.iter().enumerate() {
+                let o = o as u64;
+                let want = if (offset..offset + len).contains(&o) {
+                    byte(o)
+                } else {
+                    0xee
+                };
+                assert_eq!(*b, want, "byte {o:#x} of {len:#x} at {offset:#x}");
+            }
+            let want_calls: Vec<u64> = if len == 0 {
+                Vec::new()
+            } else {
+                (offset / 8..=(offset + len - 1) / 8).collect()
+            };
+            assert_eq!(
+                calls, want_calls,
+                "{len:#x} at {offset:#x}: words asked for"
+            );
+            let want: Vec<u64> = if len == 0 {
+                Vec::new()
+            } else {
+                (offset >> 12..=(offset + len - 1) >> 12).collect()
+            };
+            let mut pages = Vec::new();
+            ram.for_each_dirty_page(|p| pages.push(p));
+            assert_eq!(pages, want, "{len:#x} at {offset:#x}: dirty pages");
+        }
+    }
+    let ram = RamStore::new(SIZE);
+    assert_eq!(ram.fill_with(SIZE - 3, 4, word), Err(BusError::BadAccess));
+    assert_eq!(ram.fill_with(u64::MAX, 2, word), Err(BusError::BadAccess));
+    assert!(bytes_of(&ram).iter().all(|&b| b == 0));
+}
+
 /// One odd byte anywhere in a page is enough to have the page rewritten:
 /// the comparison has no blind spot at a word or a chunk boundary.
 #[test]

@@ -26,6 +26,14 @@ fn skipping_n_draws_lands_where_n_draws_do() {
 }
 
 #[test]
+fn draw_n_is_the_nth_word_of_the_stream() {
+    let words = take(0x5eed, 64);
+    for (n, word) in words.iter().enumerate() {
+        assert_eq!(draw(0x5eed, n as u64), *word, "draw {n}");
+    }
+}
+
+#[test]
 fn a_partial_word_is_filled_and_the_stream_continues_across_calls() {
     let mut a = Stream::new(1);
     let mut whole = [0u8; 16];

@@ -1352,6 +1352,45 @@ impl RamStore {
         Ok(())
     }
 
+    /// Set `len` bytes at `offset` from a function of the store's own
+    /// 8-byte-aligned words, marking them dirty.
+    ///
+    /// Byte `o` of the store takes byte `o % 8`, least significant first, of
+    /// `word(o / 8)` — so the content is a function of the *offset* alone and
+    /// not of where the fill started, how long it was, or how the host
+    /// allocation happens to be aligned. `word` is called once per word the
+    /// range touches, in ascending order; a word the range only partly covers
+    /// contributes just the bytes inside it.
+    ///
+    /// The fill for content that is not one repeated byte — a RAM's power-on
+    /// pattern (`core::rand::draw`) is the case it was written for. A whole
+    /// word is one host store where the store's word is host-aligned, which
+    /// it is wherever `ram-wide` is on (guest byte zero is host-page aligned),
+    /// and eight byte stores where it is not. Unlike [`fill`](RamStore::fill)
+    /// nothing is compared first: content that varies word to word is
+    /// written, and every page it covers becomes resident.
+    pub fn fill_with(&self, offset: u64, len: u64, mut word: impl FnMut(u64) -> u64) -> MemResult {
+        let base = self.range(offset, len)?;
+        let n = usize::try_from(len).map_err(|_| BusError::BadAccess)?;
+        let mut cells = self.cells.get(base..base + n).ok_or(BusError::BadAccess)?;
+        let mut at = offset;
+        while !cells.is_empty() {
+            let skip = (at % 8) as usize;
+            let take = (8 - skip).min(cells.len());
+            let (now, later) = cells.split_at(take);
+            let raw = word(at / 8);
+            if take != 8 || store_u64(now, raw).is_none() {
+                for (i, cell) in now.iter().enumerate() {
+                    cell.store((raw >> (8 * (skip + i))) as u8, Ordering::Relaxed);
+                }
+            }
+            cells = later;
+            at += take as u64;
+        }
+        self.mark_dirty(offset, len);
+        Ok(())
+    }
+
     /// Mark the pages covering `[offset, offset + len)` dirty.
     ///
     /// Public because a device that writes its own backing store through some
