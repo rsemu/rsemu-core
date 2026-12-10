@@ -159,6 +159,9 @@ pub struct BindCtx<'a> {
     /// [`export`](BindCtx::export) and [`peer`](BindCtx::peer) — a device gets
     /// a named handle or a named neighbour, never the device table.
     peers: &'a [Built],
+    /// The machine's clock forest, as the file declared it: read-only, and
+    /// only until the scheduler takes it over.
+    clocks: &'a ClockForest,
 }
 
 impl<'a> BindCtx<'a> {
@@ -213,6 +216,20 @@ impl<'a> BindCtx<'a> {
     /// The clock domain the machine file gave it, if any.
     pub fn domain(&self) -> Option<DomainId> {
         self.domain
+    }
+
+    /// The machine's clock forest, read-only, as the machine file declared
+    /// it — every oscillator at its declared frequency and every domain at
+    /// its declared ratio, before anything has run or re-rated one.
+    ///
+    /// The route a device takes to the *rate* of a domain rather than its
+    /// handle: a clock controller learns the crystal it is clocked from with
+    /// [`ClockForest::domain_frequency`] of its own [`domain`](BindCtx::domain)
+    /// instead of a property that has to repeat the `osc`, and checks that an
+    /// output it drives hangs off the reference it rates against
+    /// ([`ClockDomain::parent`](crate::core::clock::ClockDomain::parent)).
+    pub fn clocks(&self) -> &'a ClockForest {
+        self.clocks
     }
 
     /// The address space it declared with `space = …` — *its* view, which is
@@ -1471,6 +1488,7 @@ impl<'a> Realizer<'a> {
                 space: built.space.and_then(|i| spaces.get(i)).map(|(_, s)| s),
                 spaces,
                 peers: &self.built,
+                clocks: &self.forest,
             };
             instance.bind(&ctx)?;
         }
