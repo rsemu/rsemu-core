@@ -10,6 +10,37 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.0](https://github.com/rsemu/rsemu-core/compare/v0.1.1...v0.2.0) - 2026-12-10
+
+### Added
+
+- *(machine)* a power-on pattern for ram objects
+- *(dev-rcc)* take the HSE crystal as one machine parameter
+- *(sched)* let a lazily advanced device turn its quiet promise off while it works
+- *(chardev)* tell a listener before host input is queued
+- *(nvram)* keep an MBC3's clock in its battery save
+- *(machine)* build a reference that catches every device up every round, and hand a run back caught up
+- *(sync)* name the calling host thread with `thread_token`
+- *(nvram)* publish a cartridge's battery RAM for a front end to keep
+- *(sched)* count rounds, and the device each was planned to end on
+
+### Fixed
+
+- *(machine)* deliver input posted between runs where the machine stands
+- *(machine)* let RealizeOptions and SchedulerConfig grow without a major release
+- *(machine)* take a system reset at the instruction that asked for it
+- *(machine)* catch quiet devices up before flush
+- *(sched)* answer a device's link alike in a dispatched round with no workers
+- *(sched)* place a dispatched round's catch-ups and wire edges where their runnable stands
+- *(sched)* a live view keeps the phase its round began at
+
+### Other
+
+- start the 0.2 series with rsemu-core 0.2
+- *(usermode)* run the level-3 proof on x86-64
+- *(sched)* say a part only its master reaches is inside a quiet device
+- *(sched)* name the link answers a test runnable records
+- unlink private items from public documentation again
 ## [0.1.1](https://github.com/rsemu/rsemu-core/compare/v0.1.0...v0.1.1) - 2026-12-09
 
 ### Added
