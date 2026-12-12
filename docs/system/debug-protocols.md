@@ -102,7 +102,7 @@ rsemu ever resolves guest symbols itself for tracing or profiling output.
 ## Proving it against a real client
 
 Two ends of the same protocol written by the same people agree with each other
-by construction, so `tests/gdb_session.rs` — rsemu's own client against rsemu's
+by construction, so `rsemu-host/tests/gdb_session.rs` — rsemu's own client against rsemu's
 own stub — cannot be the phase-9 gate on its own.
 `tests/gdb_real_client.rs` runs the **distribution's `gdb` binary** in batch
 mode against a running guest and asserts on what GDB printed. Running a GPL
@@ -115,7 +115,7 @@ gdbarch for it. The flash session is on an x86-64 board because that is the one
 a stock `gdb` attaches to, with `st.flash` mapped onto it: the packets it
 proves are the stub's and the stub is one piece of code for every core, while
 the array's own board drives the same sequence with a client of ours in
-`tests/gdb_flash.rs`. On the
+`rsemu-host/tests/gdb_flash.rs`. On the
 common x86-64 developer machine the two x86 sessions run and the AArch64 one
 skips; with `gdb-multiarch`, or a cross `gdb` named in `$RSEMU_GDB`, all three
 run. Several tests in the same file need no `gdb` at all — the x86 fixture board
@@ -219,7 +219,7 @@ would need.
   that for free in both threading modes: virtual time only advances inside
   `DebugTarget::resume` and `DebugTarget::step`, and the scheduling round those
   drive joins every job it submitted before it returns — under `parallel` that
-  join *is* §4.7's rendezvous. `tests/gdb_multicpu.rs` debugs a two-core machine
+  join *is* §4.7's rendezvous. `rsemu-host/tests/gdb_multicpu.rs` debugs a two-core machine
   in that mode rather than leaving it a claim.
 - A watchpoint, and every memory access, belongs to **a CPU**: the address is
   virtual and the space is that core's. Polling a watchpoint through CPU 0 on a
@@ -355,5 +355,5 @@ block cache on `load` and are fixed by it. **`cpu.arm.a64` does not**: its
 `Device::reset` does the same. That is a defect in the core rather than in the
 debugger, and the debugger is not its only victim — a snapshot restored into a
 warm AArch64 core keeps blocks lifted from the RAM the restore just replaced.
-`tests/gdb_engines.rs` covers the two cores that honour the contract and says
+`rsemu-host/tests/gdb_engines.rs` covers the two cores that honour the contract and says
 why it stops there.

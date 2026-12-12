@@ -1,14 +1,14 @@
 # Design principles
 
 What rsemu holds itself to, and why. [`CLAUDE.md`](../CLAUDE.md) is the
-working rulebook these are enforced from, and [`ROADMAP.md`](../ROADMAP.md) §0
+working rulebook these are enforced from, and [`ROADMAP.md`](https://github.com/rsemu/rsemu/blob/master/ROADMAP.md) §0
 has the non-negotiables.
 
 - **Pure Rust, no foreign code.** No C, no FFI, no vendored assembly, no build
   scripts. The default build has an empty `cargo tree` — literally just
   `rsemu`, and CI gates on it — and every dependency is feature-gated. Turning
   *everything* on costs eleven crates, seven of them first-party Karpelès Lab;
-  the other four are one transitive chain and [*Built on*](building.md#built-on) names it
+  the other four are one transitive chain and [*Built on*](https://github.com/rsemu/rsemu/blob/master/docs/building.md#built-on) names it
   rather than rounding it away.
 - **`unsafe` is quarantined.** `unsafe_code = "deny"` crate-wide, and exactly
   **seven** subsystems *may* opt back in with a scoped allow: the RAM
@@ -51,10 +51,10 @@ has the non-negotiables.
   `WebAssembly.Module` rather than to machine code and reaches the same state
   hash as the interpreter on the same guest. **The browser embedder is built**:
   three imports, four exports and forty lines in
-  [`web/src/jit.js`](../web/src/jit.js), measured at **1.50× the IR interpreter**
+  [`web/src/jit.js`](https://github.com/rsemu/rsemu/blob/master/web/src/jit.js), measured at **1.50× the IR interpreter**
   in V8 on an RV64I guest — per basic block, with no chaining and no
   superblocks, which is more than `ROADMAP.md` §11.4 expected.
-  [`docs/techniques/wasm-jit.md`](techniques/wasm-jit.md) is the design
+  [`docs/techniques/wasm-jit.md`](https://github.com/rsemu/rsemu/blob/master/docs/techniques/wasm-jit.md) is the design
   note.
 - **One crate, one feature per component.** A NES build links a 6502 and
   nothing else.

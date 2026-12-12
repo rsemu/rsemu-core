@@ -22,8 +22,8 @@ block to a WebAssembly module instead.
 **AArch64 has a frontend** means an AArch64 *guest* is lowered to host code —
 which is not the same claim as having an aarch64 code generator. There are
 three backends: `jit::x86` (x86-64 Linux), `jit::arm64` (aarch64 Linux, written
-on an x86-64 machine and executed by the `aarch64 JIT` workflow's native
-runner) and `jit::wasm`
+on an x86-64 machine and executed on a native aarch64 runner by rsemu-jit's
+CI and by each frontend crate's) and `jit::wasm`
 (`engine = "jit-wasm"`, a `WebAssembly.Module` per block). **Every number in the
 table below was taken on x86-64 Linux under `jit-host`**, so it says nothing
 about the other two. Each row below is the median of interleaved
@@ -65,7 +65,7 @@ function with `FPSCR`, `Q` and `GE` passed through, so results and cumulative
 flags are the interpreter's on every host; `ExecuteFPCheck` (`NOCP`, lazy
 state preservation, `CONTROL.FPCA`) stays the interpreter's, through the block
 cache's key. Measured
-under `jit-host` on x86-64 (`benches/v7m_dispatch.rs`, `run_budget`, guest
+under `jit-host` on x86-64 (`rsemu-cpu-arm/benches/v7m_dispatch.rs`, `run_budget`, guest
 cycles a wall second against the interpreter): ALU loop 4.2×, the same under a
 1 kHz SysTick 3.6×, RAM loads and stores 1.5×, calls and returns 1.1×, a
 device-register poll 1.2×, divides 2.3×, single-precision FP 1.3× (0.64×
@@ -120,9 +120,9 @@ inline rather than through a call (1,749,886 of 1,753,140). The RISC-V
 headline *fell* from 2.28× to 2.15× along the way, because the interpreter it is
 measured against got **1.27× faster** (155.1 s → 122.3 s) and the control moved;
 the numbers and that argument are in
-[`docs/platforms/riscv-virt.md`](platforms/riscv-virt.md),
-[`docs/platforms/pc64.md`](platforms/pc64.md) and
-[`docs/platforms/arm64-virt.md`](platforms/arm64-virt.md).
+[`docs/platforms/riscv-virt.md`](https://github.com/rsemu/rsemu-dev-platform/blob/master/docs/platforms/riscv-virt.md),
+[`docs/platforms/pc64.md`](https://github.com/rsemu/rsemu-dev-pc/blob/master/docs/platforms/pc64.md) and
+[`docs/platforms/arm64-virt.md`](https://github.com/rsemu/rsemu-dev-platform/blob/master/docs/platforms/arm64-virt.md).
 
 **The wasm backend runs in a browser engine now, and it wins.** `engine =
 "jit-wasm"` lowers each IR block to a WebAssembly module and executes it, on
@@ -132,7 +132,7 @@ that can run one of those modules is a reference wasm interpreter, which makes
 `jit-wasm` the *slowest* of the four engines there and is the point: the
 translation is executed and hashed everywhere rather than only where a browser
 is. On `wasm32-unknown-unknown` the page's own engine compiles them, through
-three imports and four exports ([`web/src/jit.js`](../web/src/jit.js)), and the
+three imports and four exports ([`web/src/jit.js`](https://github.com/rsemu/rsemu/blob/master/web/src/jit.js)), and the
 same guest for the same span comes out:
 
 | Engine | native (reference executor) | in V8 (node 26) |
@@ -157,7 +157,7 @@ run third-party system software — `riscv-virt`, `arm64-virt`, `arm64-virt-smp`
 `rsemu run -p engine=jit-host` picks it from the command line there. It is
 **still a literal** on `pc-at`, `pc-at-smp`, `pc-apic`, `q35` and `a64-mini`,
 which are therefore still interpreted whatever you pass. And the table above is
-**informative rather than gating**: [`docs/bench-host.md`](bench-host.md)
+**informative rather than gating**: [`docs/bench-host.md`](https://github.com/rsemu/rsemu/blob/master/docs/bench-host.md)
 now names the reference host, but these ratios were not taken under the
 discipline the benchmark harness applies — interleaved sides, a minimum over
 repetitions, a run-to-run spread beside every figure. One set of numbers in
@@ -166,7 +166,7 @@ this repository was, and it is the next paragraph.
 **And rsemu has been measured against something other than itself.** Every
 figure above compares rsemu with rsemu, which can say a change made things
 faster and can never say whether the result is fast.
-[`docs/testing/benchmarks.md`](testing/benchmarks.md) is the external
+[`docs/testing/benchmarks.md`](https://github.com/rsemu/rsemu/blob/master/docs/testing/benchmarks.md) is the external
 comparison phase 8's gate asks for: the same kernel, the same initramfs and the
 same five workloads under rsemu and under `qemu-system-…`, timed by markers the
 *guest* prints, with QEMU run as a measuring instrument and never read (that is

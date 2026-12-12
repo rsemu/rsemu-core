@@ -40,7 +40,7 @@ section, with each message citing the section that defines it. It speaks RFB
 3.3, 3.7 and 3.8; security type `None` and nothing else; Raw (§7.7.1) and the
 DesktopSize pseudo-encoding (§7.8.2); and it takes `KeyEvent` (§7.5.4) and
 `PointerEvent` (§7.5.5) back. `rsemu run <machine> --vnc :5900` is the frontend;
-`tests/vnc_protocol.rs` is a client speaking the whole handshake to a real VGA
+`rsemu-host/tests/vnc_protocol.rs` is a client speaking the whole handshake to a real VGA
 adapter's framebuffer, and it will also drive an installed viewer binary if
 there is one.
 
@@ -63,10 +63,10 @@ drives. That last one is the newest and the one with a caveat:
   (`usb-mini`, `hub-mini`, `xhci-mini`) have no display, and every board with a
   display has no USB — and joining them is not a machine-file edit, because
   neither `usb.ehci` nor `usb.xhci` has a PCI attachment for the PC boards. So
-  `tests/vnc_pointer.rs` proves the host end against a mouse built by hand:
+  `rsemu-host/tests/vnc_pointer.rs` proves the host end against a mouse built by hand:
   real `PointerEvent` bytes through the server's own parser, out as the report
   a host controller collects from the interrupt endpoint.
-  `tests/usb_ehci.rs` already proves the far end, with an RV32 guest reading
+  `rsemu-dev-usb/tests/usb_ehci.rs` already proves the far end, with an RV32 guest reading
   the same reports out of its own RAM.
 
 Three of the implementation notes above turned out differently, and the reasons
