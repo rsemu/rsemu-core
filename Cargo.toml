@@ -166,6 +166,32 @@ trace = []
 #       --features std,wasm-threads
 wasm-threads = ["std"]
 
+# Benchmarks. `harness = false` throughout: libtest's bench harness is
+# nightly-only and this project is stable. They moved here from rsemu with the
+# split (docs/split/design.md §1.3, the `benches/` row).
+[[bench]]
+# What one guest memory access costs in `core::space`, alone: a fetch, a RAM
+# load and store, an MMIO access, a miss and the debug path, in the call shapes
+# the ARM interpreters issue them, over an STM32WB55-shaped map and an arm64
+# `virt`-shaped one. Every core pays this on every fetch and every data access,
+# so it is the denominator under the other benchmarks, and it needs no feature
+# because `core/` is never gated -- there is always a space to measure.
+name    = "space_access"
+harness = false
+
+[[bench]]
+# What guest RAM itself costs, below the address space: `RamStore`'s value
+# reads and writes at every width, aligned and not, a 64-byte burst copy, the
+# same loads through a `DirectSpan`, and `fill` of 1 MiB and 64 MiB over fresh,
+# unchanged and changing memory. `space_access` prices an access with the
+# guard, the dispatch and the checks around it; this prices the cells alone, so
+# a change to how the bytes are held can be measured before a core is asked to
+# show it. Its `--count` mode runs one case an exact number of times for an
+# instruction count under callgrind. Needs no feature, for the reason
+# `space_access` gives.
+name    = "ram_cells"
+harness = false
+
 [lints.rust]
 # Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
 unsafe_code       = "deny"
