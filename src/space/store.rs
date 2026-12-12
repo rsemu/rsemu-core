@@ -18,9 +18,15 @@
 //! at a naturally aligned host address is reached as the one wider atomic
 //! that occupies the same bytes — the private `wide` module below. That is the
 //! sanctioned "RAM host-pointer fast path" `unsafe` (`ROADMAP.md` §0), it is
-//! the only `unsafe` under `core::space`, and it went in *behind this same
-//! API* without touching a single caller, which is what this paragraph used
-//! to promise of it.
+//! the only `unsafe` under `core::space` but one, and it went in *behind this
+//! same API* without touching a single caller, which is what this paragraph
+//! used to promise of it.
+//!
+//! The one is the same allowance's other shape, behind its own feature,
+//! `ram-host`: the private `cells` module, which lets
+//! `RamStore::from_host` put guest RAM in memory an embedder owns. It too
+//! hands out only `&[AtomicU8]`, so the accessors cannot tell the two
+//! backings apart.
 //!
 //! Ordering is `Relaxed` throughout. Guest atomicity and guest barriers are
 //! the IR lifter's job (§4.7). The store provides single-copy atomicity for a
@@ -360,8 +366,8 @@ const fn align_gap(addr: usize) -> usize {
 
 /// The one place guest RAM is reached more than a byte at a time.
 ///
-/// This is `ROADMAP.md` §0's "RAM host-pointer fast path", and the only
-/// `unsafe` under `core::space`. It hands out *references to atomics*, never a
+/// This is `ROADMAP.md` §0's "RAM host-pointer fast path", and with `cells`
+/// below the only `unsafe` under `core::space`. It hands out *references to atomics*, never a
 /// pointer and never a `&[u8]`: a group of [`AtomicU8`] cells that happens to
 /// sit at a naturally aligned host address, seen as the one wider atomic that
 /// occupies the same bytes. Everything a caller then does with it is an
@@ -522,6 +528,135 @@ mod wide {
     #[inline]
     pub(super) fn words(cells: &[AtomicU8]) -> (&[AtomicU8], &[AtomicUsize], &[AtomicU8]) {
         (cells, &[], &[])
+    }
+}
+
+/// The bytes behind a [`RamStore`]: its own allocation, or — with the
+/// `ram-host` feature — memory an embedder lent it
+/// ([`RamStore::from_host`]).
+///
+/// Every accessor reaches the bytes as `&[AtomicU8]`, through `Deref`, so
+/// nothing past this module can tell the two apart or pays a branch for the
+/// difference: an owned store is a pointer and a length into its own
+/// allocation, exactly as a borrowed one is.
+///
+/// This is the RAM host-pointer fast path's `unsafe` allowance again
+/// (`ROADMAP.md` §0, `CLAUDE.md`'s first subsystem), for the second shape the
+/// roadmap names it for: guest RAM *at a host address*, which is the whole of
+/// what an embedder mapping its own memory pool needs. Without the feature
+/// this module is a type alias for the vector it always was, and the store
+/// has no `unsafe` beyond `wide`'s.
+#[cfg(feature = "ram-host")]
+#[allow(unsafe_code)]
+mod cells {
+    use ::core::ops::Deref;
+    use ::core::ptr::NonNull;
+    use ::core::sync::atomic::AtomicU8;
+    use alloc::vec::Vec;
+
+    /// A pointer and a length, and the allocation they point into when the
+    /// store owns one.
+    pub(super) struct Cells {
+        ptr: NonNull<AtomicU8>,
+        len: usize,
+        /// The store's own allocation, never resized or touched after
+        /// construction, so `ptr` into it stays valid for as long as this
+        /// field is alive. `None` for borrowed memory.
+        _owned: Option<Vec<AtomicU8>>,
+    }
+
+    // SAFETY: a `Cells` is, by its construction invariant, a `[AtomicU8]`
+    // that lives at least as long as the `Cells` — either its own `Vec` or
+    // memory `RamStore::from_host`'s caller promised for the store's whole
+    // life. `[AtomicU8]` is `Send + Sync` (every access is atomic), and the
+    // raw pointer is the only thing that makes the compiler unable to see it.
+    // Upheld by the two constructors below.
+    unsafe impl Send for Cells {}
+    // SAFETY: as for `Send`.
+    unsafe impl Sync for Cells {}
+
+    impl Cells {
+        /// Cells that own their allocation.
+        pub(super) fn owned(cells: Vec<AtomicU8>) -> Cells {
+            let len = cells.len();
+            // `as_ptr` of a `Vec` is non-null even when it is empty (it is
+            // dangling and aligned then), which is what `from_raw_parts`
+            // asks of a zero-length slice too.
+            let ptr = NonNull::from(cells.as_slice()).cast::<AtomicU8>();
+            Cells {
+                ptr,
+                len,
+                _owned: Some(cells),
+            }
+        }
+
+        /// Cells in memory the store does not own.
+        ///
+        /// # Safety
+        ///
+        /// [`RamStore::from_host`](super::RamStore::from_host)'s contract:
+        /// `ptr` is valid for reads and writes of `len` bytes for as long as
+        /// the returned value lives, and not reached through a Rust reference
+        /// meanwhile. A null `ptr` is accepted only with `len == 0`.
+        pub(super) unsafe fn borrowed(ptr: *mut u8, len: usize) -> Cells {
+            let ptr = match NonNull::new(ptr.cast::<AtomicU8>()) {
+                Some(ptr) => ptr,
+                None => {
+                    assert!(len == 0, "a null host pointer with {len} bytes behind it");
+                    NonNull::dangling()
+                }
+            };
+            Cells {
+                ptr,
+                len,
+                _owned: None,
+            }
+        }
+    }
+
+    impl Deref for Cells {
+        type Target = [AtomicU8];
+
+        #[inline(always)]
+        fn deref(&self) -> &[AtomicU8] {
+            // SAFETY: `ptr` is non-null and aligned (an `AtomicU8` has
+            // alignment 1), and valid for `len` cells for as long as `self`
+            // lives: the owned `Vec` is held in `self` and never resized, and
+            // borrowed memory is `from_host`'s caller's promise. `AtomicU8`
+            // has the layout of `u8` and every bit pattern is valid for it,
+            // so any bytes there are a valid `[AtomicU8]`; the cells are
+            // interior-mutable and only ever touched by atomic operations, so
+            // a shared reference to them may coexist with other threads'
+            // accesses. `len` bytes from one allocation, so the slice is no
+            // larger than `isize::MAX`. Upheld by the constructors and by
+            // `from_host`'s caller.
+            unsafe { ::core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+}
+
+/// [`Cells`](cells::Cells) without the `ram-host` feature: the vector itself,
+/// no `unsafe`, and no way to borrow memory.
+#[cfg(not(feature = "ram-host"))]
+mod cells {
+    use ::core::sync::atomic::AtomicU8;
+    use alloc::vec::Vec;
+
+    pub(super) struct Cells(Vec<AtomicU8>);
+
+    impl Cells {
+        pub(super) fn owned(cells: Vec<AtomicU8>) -> Cells {
+            Cells(cells)
+        }
+    }
+
+    impl ::core::ops::Deref for Cells {
+        type Target = [AtomicU8];
+
+        #[inline(always)]
+        fn deref(&self) -> &[AtomicU8] {
+            &self.0
+        }
     }
 }
 
@@ -825,7 +960,10 @@ pub struct RamStore {
     /// a reallocation would hand the guest a window onto whatever the
     /// allocator did next. Every method takes `&self`, which is what makes
     /// that unrepresentable rather than merely intended.
-    cells: Vec<AtomicU8>,
+    ///
+    /// Or, for `from_host`, memory the store does not
+    /// own, with `base` zero: the same `[AtomicU8]` either way.
+    cells: cells::Cells,
     /// Index of guest byte zero: chosen so `cells.as_ptr() + base` is
     /// [`HOST_PAGE`] aligned.
     base: usize,
@@ -973,13 +1111,82 @@ impl RamStore {
         // slice's own length instead of checking it twice.
         cells.truncate(base + (total - pad));
         Ok(RamStore {
-            cells,
+            cells: cells::Cells::owned(cells),
             base,
             dirty,
             page_bits,
             len,
             pages,
         })
+    }
+
+    /// Guest RAM in `len` bytes of host memory at `ptr`, which the store
+    /// neither owns nor frees.
+    ///
+    /// For an embedder that keeps its own memory pool and wants it mapped
+    /// into an address space as RAM — with every core's direct-store fast
+    /// path, the access cache, the inlined JIT stores and the RAM
+    /// compare-exchange — rather than as an I/O region, which costs a virtual
+    /// call and a copy per access. Everything else about the store is as for
+    /// one [`new`](RamStore::new) allocates, with three differences:
+    ///
+    /// * **No dirty tracking.** The dirty bitmap is empty:
+    ///   [`is_page_dirty`](RamStore::is_page_dirty) is always `false` and
+    ///   [`for_each_dirty_page`](RamStore::for_each_dirty_page) visits
+    ///   nothing, and [`page_count`](RamStore::page_count) is zero. The embedder writes this memory behind the store's back,
+    ///   so a log of the store's own writes would be a partial answer
+    ///   presented as a whole one.
+    /// * **No snapshot.** A machine snapshot holds RAM through the `ram`
+    ///   object (`machine::builtin::Ram`), which always allocates its own
+    ///   store; a host-backed store is mapped by the embedder outside the
+    ///   device tree, so no `save` ever reads it and no `load` ever writes
+    ///   it. Its contents are the embedder's to keep, alongside whatever
+    ///   else in the pool they belong with.
+    /// * **[`host_addr`](RamStore::host_addr) is `ptr`**, aligned however
+    ///   the embedder aligned it, rather than [`HOST_PAGE`] aligned. A
+    ///   hypervisor memory slot needs page alignment, so give it a pool that
+    ///   has it.
+    ///
+    /// # Safety
+    ///
+    /// For as long as the returned store — and every `Arc` and region that
+    /// holds it — is alive:
+    ///
+    /// * `ptr` is valid for reads and writes of `len` bytes, and those bytes
+    ///   are not freed, unmapped or remapped. `ptr` may be null only when
+    ///   `len` is zero.
+    /// * No Rust reference (`&[u8]`, `&mut [u8]`, or one to any type
+    ///   overlapping them) to those bytes is alive. The store reaches them
+    ///   as `AtomicU8` cells — wider atomics where aligned — from any number
+    ///   of host threads; the embedder's own accesses are plain memory
+    ///   racing with them, which the store promises nothing about. Use
+    ///   atomic, `read_volatile` or raw-pointer accesses, and the bytes you
+    ///   see are each old or new, as for any other observer of guest RAM.
+    ///
+    /// # Panics
+    ///
+    /// If `len` does not fit this host's address space, or `ptr` is null
+    /// with a non-zero `len`.
+    #[cfg(feature = "ram-host")]
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub unsafe fn from_host(ptr: *mut u8, len: u64) -> RamStore {
+        let n = usize::try_from(len)
+            .ok()
+            .filter(|&n| isize::try_from(n).is_ok())
+            .unwrap_or_else(|| panic!("{len} bytes ({len:#x}) of host memory cannot exist here"));
+        RamStore {
+            // SAFETY: the caller's, forwarded: `Cells::borrowed` asks exactly
+            // what this function's `# Safety` section requires.
+            cells: unsafe { cells::Cells::borrowed(ptr, n) },
+            base: 0,
+            dirty: Vec::new(),
+            page_bits: DEFAULT_PAGE_BITS,
+            len,
+            // No page is tracked, so `page_count` says so and `mark_dirty`
+            // stops at its first test.
+            pages: 0,
+        }
     }
 
     /// The host address of guest byte zero, as an integer.

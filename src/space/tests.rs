@@ -4157,3 +4157,77 @@ fn master_filters_combine_down_the_tree() {
     );
     assert!(space.read_bytes(0x10fe, &mut buf, sp).is_ok());
 }
+
+/// `RamStore::from_host`: the only way to put guest RAM in memory the caller
+/// owns, and so the one `unsafe` call in these tests (the RAM host-pointer
+/// fast path, `CLAUDE.md`'s first sanctioned subsystem).
+#[cfg(feature = "ram-host")]
+#[allow(unsafe_code)]
+#[test]
+fn a_host_backed_store_is_ram_in_the_hosts_memory() {
+    const LEN: u64 = 0x3000;
+    let mut pool = vec![0u8; LEN as usize];
+    pool[0x1234] = 0x77;
+    let ptr = pool.as_mut_ptr();
+    {
+        // SAFETY: `pool` outlives the store and the space, both dropped at
+        // the end of this block before `pool` is touched again, and nothing
+        // forms a reference to its bytes meanwhile.
+        let store = Arc::new(unsafe { RamStore::from_host(ptr, LEN) });
+        assert_eq!(store.len(), LEN);
+        assert_eq!(store.host_addr(), ptr as u64, "the address is the host's");
+        assert_eq!(store.page_count(), 0, "no page is tracked");
+        assert_eq!(
+            store.read_u8(0x1234),
+            Ok(0x77),
+            "it starts as the host left it"
+        );
+
+        let space = AddressSpace::new("host", 32);
+        space
+            .topology()
+            .map(Region::ram("pool", Arc::clone(&store)), 0x1_0000)
+            .expect("the pool maps");
+        space
+            .write(0x1_0010, Width::U32, 0xdead_beef, MemAttrs::DEFAULT)
+            .expect("a store lands");
+        space
+            .write_bytes(0x1_2ffe, &[1, 2], MemAttrs::DEFAULT)
+            .expect("so does a burst at the very end");
+        assert!(
+            space
+                .write(0x1_3000, Width::U8, 0, MemAttrs::DEFAULT)
+                .is_err(),
+            "and nothing past it"
+        );
+        let view = space.try_view().expect("a view");
+        assert_eq!(
+            view.compare_exchange_ram(0x1_0010, Width::U32, 0xdead_beef, 0x0bad_f00d),
+            Some(Ok(true)),
+            "a store-exclusive's compare-exchange reaches it"
+        );
+        assert_eq!(store.dirty_page_count(), 0, "and no write was logged");
+    }
+    assert_eq!(pool[0x10..0x14], 0x0bad_f00du32.to_le_bytes());
+    assert_eq!(pool[0x2ffe..], [1, 2]);
+}
+
+#[cfg(feature = "ram-host")]
+#[allow(unsafe_code)]
+#[test]
+fn a_host_backed_store_of_nothing_may_have_no_address() {
+    // SAFETY: zero bytes at a null pointer is the one null the contract
+    // admits, and there is nothing to read or write.
+    let store = unsafe { RamStore::from_host(::core::ptr::null_mut(), 0) };
+    assert!(store.is_empty());
+    assert_eq!(store.read_u8(0), Err(BusError::BadAccess));
+}
+
+#[cfg(feature = "ram-host")]
+#[allow(unsafe_code)]
+#[test]
+#[should_panic(expected = "null host pointer")]
+fn a_null_host_pointer_with_bytes_behind_it_is_refused() {
+    // SAFETY: refused before anything is dereferenced, which is the claim.
+    let _ = unsafe { RamStore::from_host(::core::ptr::null_mut(), 16) };
+}

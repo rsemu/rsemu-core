@@ -92,6 +92,16 @@ display-png = ["std"]
 # compiles; this gates an implementation inside it, not the module.
 ram-wide = []
 
+# `RamStore::from_host` (src/core/space/store.rs): guest RAM in host memory the
+# embedder owns and lends to the store -- its own memory pool mapped into an
+# address space as RAM, keeping every core's direct-store fast path, rather
+# than as an I/O region that costs a virtual call and a copy per access. No
+# dirty tracking and no snapshot of those bytes; they are the embedder's. The
+# RAM fast path's `unsafe` allowance again, for its other shape -- RAM at a
+# host address -- so it is a labelled feature like `ram-wide`: without it the
+# store's cells are a plain vector and the constructor does not exist.
+ram-host = []
+
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
 std = []
