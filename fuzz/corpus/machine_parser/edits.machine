@@ -1,0 +1,14 @@
+# A board built on another, dropping one part and replacing another.
+machine "base" {
+  osc xtal = 1 MHz
+  object cpu "cpu" { clock = xtal / 1 }
+  object chip "se" { }
+  object oled "lcd" { variant = "a" }
+  wire cpu.pa23 -> chip.sda
+  wire cpu.pb17 -> oled.dc
+}
+machine "unit" extends "base" {
+  drop object chip
+  replace object oled "lcd" { variant = "b", flip = true }
+  replace object core0.cpu "cpu"
+}

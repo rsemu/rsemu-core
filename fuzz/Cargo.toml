@@ -1,0 +1,74 @@
+# The fuzz harness is its own crate, deliberately detached from the parent.
+#
+# `[workspace]` below is not decoration: the parent `Cargo.toml` has no
+# `[workspace]` section, so without this line cargo would walk up, find
+# `rsemu-core`, and pull `libfuzzer-sys` into its dependency graph, which would
+# break the dependency-policy check for a package that is not even part of the
+# product. The parent's `exclude` keeps this directory out of the published
+# crate. This is the one place in the repository where an external dependency
+# is acceptable: nothing here ships.
+#
+# These targets came from rsemu's own `fuzz/` when the families split
+# (rsemu's docs/split/design.md §1.3, the `fuzz/` row).
+[workspace]
+
+[package]
+name        = "rsemu-core-fuzz"
+version     = "0.0.0"
+edition     = "2024"
+authors     = ["Karpeles Lab Inc."]
+license     = "MIT"
+description = "cargo-fuzz targets for rsemu-core."
+publish     = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+# Structured input is hand-decoded from the raw byte stream, so no `arbitrary`
+# derive dependency is needed, which also keeps the corpus stable across
+# `arbitrary` versions: a derive change silently reinterprets every seed.
+[dependencies.rsemu-core]
+path             = ".."
+default-features = false
+features         = ["std"]
+
+# Each `[[bin]]` is a separate fuzz target. Per cargo-fuzz convention they live
+# under fuzz_targets/.
+
+# ROADMAP.md §13 phase 2 gate: "the parser fuzz target survives 1 CPU-hour from
+# a seeded corpus with zero crashes and zero timeouts".
+[[bin]]
+name  = "machine_parser"
+path  = "fuzz_targets/machine_parser.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "state_decoder"
+path  = "fuzz_targets/state_decoder.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "state_roundtrip"
+path  = "fuzz_targets/state_roundtrip.rs"
+test  = false
+doc   = false
+bench = false
+
+# A recording is a file a user hands us — `rsemu replay session.trace` on a
+# different host, out of a bug report — so `core::record`'s reader is a parser
+# on untrusted input like `core::state`'s. Paired with the replay path, because
+# a cursor that could fail to advance over attacker-chosen instants is an
+# infinite loop inside a run rather than a crash.
+[[bin]]
+name  = "record_log"
+path  = "fuzz_targets/record_log.rs"
+test  = false
+doc   = false
+bench = false
