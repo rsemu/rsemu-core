@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.2](https://github.com/rsemu/rsemu-core/compare/v0.2.1...v0.2.2) - 2026-12-12
+
+### Other
+
+- take execution-budgets from rsemu, and carry its later path edits
 ## [0.2.1](https://github.com/rsemu/rsemu-core/compare/v0.2.0...v0.2.1) - 2026-12-12
 
 ### Other
