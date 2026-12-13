@@ -18,22 +18,32 @@ browser frontend over all of them.
 
 ```toml
 [dependencies]
-rsemu-core = { version = "0.2", features = ["std"] }
+rsemu-core = "0.2"
 ```
 
-A device family is used through `rsemu_core::machine::Catalog`:
+A new `Catalog` includes the built-in RAM, ROM, clock and wire classes.
+You can build a machine from these alone. This example maps 4 KiB of RAM
+at the start of a 16-bit address space.
 
-```rust,ignore
-let mut catalog = rsemu_core::machine::Catalog::new();
-rsemu_core::register(&mut catalog)?;
+```rust
+use rsemu_core::machine::{Catalog, build};
+
+fn main() -> rsemu_core::Result<()> {
+    let catalog = Catalog::new();
+    let source = r#"machine "demo" {
+        space bus { width = 16 }
+        object ram "ram" { size = 0x1000 }
+        map bus 0x0000 size 0x1000 = ram
+    }"#;
+    let machine = build("demo", source, catalog.registry(), &catalog.build_options())?;
+    assert!(machine.space("bus").is_some());
+    Ok(())
+}
 ```
 
-Every component is a Cargo feature, with the same name as in `rsemu`. This
-crate's own: `dev-fdt`, `dev-medium`, `ram-wide`, `test-support`, `trace`, `wasm-threads`. A feature that names a component of another rsemu
-crate turns that crate on with it. `std` is a default feature;
-`--no-default-features` is the `no_std + alloc` build.
-
-Depends on: none.
+For CPU or device classes, pass a mutable catalog to each family crate's
+`register` function before building. Use `default-features = false` to
+build the core with `no_std` and `alloc` instead of the default `std`.
 
 ## Scheduler guides
 
@@ -43,14 +53,21 @@ Depends on: none.
 
 ## Developing
 
-The rsemu crates are developed side by side, without a Cargo workspace. Clone
-[rsemu-dev](https://github.com/rsemu/rsemu-dev) and run its `clone-all.sh` and
-`gen-patch.py`: they check out every crate next to each other and write a
-`.cargo/config.toml` in the parent directory whose `[patch.crates-io]` points
-each `rsemu-*` dependency at its local checkout.
+Clone [rsemu-dev](https://github.com/rsemu/rsemu-dev) and run these commands
+from its root.
 
-Design rules, provenance rules and commit conventions are rsemu's:
-[CLAUDE.md](https://github.com/rsemu/rsemu/blob/master/CLAUDE.md).
+```sh
+./clone-all.sh
+cd crates/rsemu-core
+cargo test --all-features
+```
+
+The script checks out the crates side by side and writes
+`crates/.cargo/config.toml`. Run Cargo inside the crate directory to use
+the local dependencies. Each checkout has its own Git history.
+
+See [the project guidelines](https://github.com/rsemu/rsemu/blob/master/CLAUDE.md)
+for design rules, source provenance and commit conventions.
 
 ## License
 
