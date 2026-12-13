@@ -73,8 +73,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::error::{Error, Result};
-use crate::core::hosts::{HostKind, HostObjects};
+use crate::error::{Error, Result};
+use crate::hosts::{HostKind, HostObjects};
 
 // ---------------------------------------------------------------------------
 // Duration
@@ -1357,7 +1357,7 @@ impl FromValue for Value {
 /// meant two machines built in one process shared them. They now come from the
 /// build's own [`HostObjects`], carried here because `Props` is what a
 /// constructor is given — see [`Props::host`] and
-/// [`core::hosts`](crate::core::hosts).
+/// [`core::hosts`](crate::hosts).
 ///
 /// It is deliberately **not** part of equality or of the insertion order: two
 /// property sets with the same properties are the same properties, whichever
@@ -1501,7 +1501,7 @@ impl Props {
     ///
     /// This is how `port = "console"` becomes an `Arc<CharPort>` the host can
     /// also reach. Call it from `new(props)`: acquiring a host object is
-    /// allocation, not an outward action — [`core::hosts`](crate::core::hosts)
+    /// allocation, not an outward action — [`core::hosts`](crate::hosts)
     /// argues the case.
     ///
     /// **A `Props` with no table gets a private object**, freshly made and

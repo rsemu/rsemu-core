@@ -59,7 +59,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::core::error::{Error, Result};
+use crate::error::{Error, Result};
 
 /// `FDT_MAGIC` — the four bytes every DTB starts with (§5.2).
 pub const FDT_MAGIC: u32 = 0xd00d_feed;

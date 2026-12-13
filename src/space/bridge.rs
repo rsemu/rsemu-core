@@ -16,7 +16,7 @@
 //! behind [`Region::bridged`], and every access that crosses it is reported
 //! to the bridge's [`BridgeTiming`] once the region has answered it. The
 //! bridge charges the access's master through the scheduler's per-access
-//! stall ([`TickCursor::stall_until`](crate::core::sched::TickCursor::stall_until)),
+//! stall ([`TickCursor::stall_until`](crate::sched::TickCursor::stall_until)),
 //! so the cost lands where every other cycle a processor spends does, and a
 //! core's interpreter and its translated engines, which make their device
 //! accesses through the same code, agree on it.
@@ -30,7 +30,7 @@ use alloc::sync::Arc;
 
 use super::attrs::{AccessConstraints, MemAttrs, MemOps, MemResult};
 use super::region::{Region, RegionKind, RegionRef};
-use crate::core::error::{Error, Result};
+use crate::error::{Error, Result};
 
 /// What crossing a bridge costs the master of an access.
 ///
@@ -46,7 +46,7 @@ pub trait BridgeTiming: fmt::Debug + Send + Sync {
 }
 
 /// A bridge, as a device publishes it under
-/// [`ExportId::BUS_BRIDGE`](crate::core::device::ExportId::BUS_BRIDGE) for
+/// [`ExportId::BUS_BRIDGE`](crate::device::ExportId::BUS_BRIDGE) for
 /// the machine layer to put a mapping behind.
 #[derive(Debug, Clone)]
 pub struct BridgePort(pub Arc<dyn BridgeTiming>);

@@ -14,7 +14,7 @@
 //!
 //! * [`RamStore`] — a flat buffer, filled from a media slot. `no_std`, no
 //!   dependency, and the whole capacity costs host memory.
-//! * [`dev::blk::Image`](crate::dev::blk) — a host file through
+//! * [`dev::blk::Image`](https://docs.rs/rsemu-dev-storage/latest/rsemu_dev_storage/blk/) — a host file through
 //!   `fstool::BlockDevice`, so sparse raw, qcow2, DMG and LUKS all work and a
 //!   16 GiB drive costs 16 GiB of *disk*. `std`, and one of the two documented
 //!   exceptions to the `no_std` rule (`CLAUDE.md`).
@@ -73,12 +73,12 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{Export, ExportId};
-use crate::core::error::{BusError, Error, Result};
-use crate::core::hosts::{HostKind, HostObjects};
-use crate::core::props::Props;
-use crate::core::space::{MemResult, RamStore};
-use crate::core::sync::{LockRank, Mutex};
+use crate::device::{Export, ExportId};
+use crate::error::{BusError, Error, Result};
+use crate::hosts::{HostKind, HostObjects};
+use crate::props::Props;
+use crate::space::{MemResult, RamStore};
+use crate::sync::{LockRank, Mutex};
 
 /// A drive's storage: capacity, bytes by offset, and durability.
 ///
@@ -230,7 +230,7 @@ impl Medium for RamStore {
 /// instant, so no `(instant, payload)` log describes it and a sealed
 /// host-object table has nothing to demand. What this needs is an identity
 /// check on the image, which is [`Snapshot::Reference`] and a weak one;
-/// [`core::record`](crate::core::record)'s table lists it as uncovered.
+/// [`core::record`](crate::record)'s table lists it as uncovered.
 pub const KIND: HostKind = HostKind::pulled("medium");
 
 /// Where a medium slot's lock sits in the ranked order.
@@ -377,7 +377,7 @@ pub struct MediumInfo {
 
 /// One bay a medium can be put into and taken out of.
 ///
-/// # Not [`ata::bays::Bay`](crate::dev::ata::bays)
+/// # Not [`ata::bays::Bay`](https://docs.rs/rsemu-dev-storage/latest/rsemu_dev_storage/ata/bays/)
 ///
 /// That one is a *cable position*: which ATA device answers as device 0 on a
 /// channel, decided once when the machine is built. This one is a **door** —
@@ -425,7 +425,7 @@ pub struct MediaBay {
 /// where the monitor console calls it from. That is not a locking
 /// requirement — the implementations take their own state lock and are safe
 /// from anywhere — it is a *determinism* one, and
-/// [`core::record`](crate::core::record) has the argument: a swap is an
+/// [`core::record`](crate::record) has the argument: a swap is an
 /// instant plus an action, and an action that arrives from a host thread
 /// while the guest runs lands at an instant nothing recorded. Between rounds
 /// there is no such ambiguity, because the instant is the one the session's

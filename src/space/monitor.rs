@@ -110,7 +110,7 @@
 //! domain and that is the only thing the two mechanisms have to agree about —
 //! but it is a different object, and its cost lands only on locked accesses
 //! rather than on every store. It is ranked
-//! [`LockRank::BUS_LOCK`](crate::core::sync::LockRank::BUS_LOCK), between
+//! [`LockRank::BUS_LOCK`](crate::sync::LockRank::BUS_LOCK), between
 //! `BUS` and `DEVICE`: above `BUS` because the core takes it while holding its
 //! own execution lock, and below `DEVICE` because a `LOCK`ed access to an MMIO
 //! region reaches a device handler while it is held.
@@ -282,7 +282,7 @@ use super::AddressSpace;
 /// One slot per core attached to the space, claimed when the core is given the
 /// space and released when it is given another one or dropped. 256 is far more
 /// than any board here has, and the ceiling that matters is
-/// [`usermode`](crate::usermode), where a guest thread *is* a core: a process
+/// [`usermode`](https://docs.rs/rsemu-usermode/latest/rsemu_usermode/), where a guest thread *is* a core: a process
 /// with more than 256 live threads gets slots for the first 256 and the rest
 /// keep the core-local monitor they would have had anyway.
 pub const MONITOR_SLOTS: usize = 256;

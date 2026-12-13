@@ -60,7 +60,7 @@ fn clearing_a_port_empties_both_queues() {
 #[test]
 fn a_name_reaches_the_same_port_from_both_ends() {
     // The whole point of the table: two callers that never meet.
-    let hosts = crate::core::hosts::HostObjects::new();
+    let hosts = crate::hosts::HostObjects::new();
     let device_end: Arc<dyn CharDevice> = ports::open(&hosts, "console").unwrap();
     let host_end = ports::open(&hosts, "console").unwrap();
     host_end.feed(b"Q");
@@ -79,8 +79,8 @@ fn a_name_reaches_the_same_port_from_both_ends() {
 #[test]
 fn two_builds_with_one_port_name_are_two_ports() {
     // What the process-wide `static` this replaced could not do.
-    let left = crate::core::hosts::HostObjects::new();
-    let right = crate::core::hosts::HostObjects::new();
+    let left = crate::hosts::HostObjects::new();
+    let right = crate::hosts::HostObjects::new();
     let a = ports::open(&left, "console").unwrap();
     let b = ports::open(&right, "console").unwrap();
     assert!(!Arc::ptr_eq(&a, &b));
@@ -90,7 +90,7 @@ fn two_builds_with_one_port_name_are_two_ports() {
 
 #[test]
 fn a_listener_hears_before_the_bytes_are_queued_and_is_forgotten_once_gone() {
-    use crate::core::sync::{AtomicUsize, Ordering};
+    use crate::sync::{AtomicUsize, Ordering};
 
     struct Seen {
         port: Arc<CharPort>,

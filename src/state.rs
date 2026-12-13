@@ -24,7 +24,7 @@
 //! Everything is **little-endian on the wire**, on every host, for every width.
 //! That is a format decision, not a host property: a snapshot written by a
 //! big-endian host must load on a little-endian one, and guest byte order is a
-//! separate matter carried by [`crate::core::value::Endian`] at the device
+//! separate matter carried by [`crate::value::Endian`] at the device
 //! level. Integers are fixed width (no varints): a fixed encoding has exactly
 //! one representation for a value, which is what makes byte-identical output
 //! provable rather than hoped for.
@@ -66,12 +66,12 @@
 //! steps that *are* registered. A newer-than-supported chunk is refused —
 //! snapshots move forwards only.
 //!
-//! The table this build ships is
-//! [`machine::default_migrations`](crate::machine::default_migrations), and
-//! [`Machine::load`](crate::machine::Machine::load) reaches for it without
-//! being asked — which is what makes the mechanism load-bearing rather than
-//! merely available. It matters because snapshots are a user-facing artefact:
-//! `rsemu_save`/`rsemu_load` in `crate::wasm` (behind the `wasm` feature) are
+//! [`Machine::load`](crate::machine::Machine::load) uses the table passed
+//! through [`BuildOptions::migrations`](crate::machine::BuildOptions::migrations).
+//! [`Catalog::build_options`](crate::machine::Catalog::build_options) supplies
+//! the steps registered by each family. The browser uses these steps when
+//! users restore a snapshot.
+//! `rsemu_save`/`rsemu_load` in `rsemu::wasm` (behind the `wasm` feature) are
 //! §11.7's "take a save state, all client-side with nothing uploaded", and
 //! `web/src/session.js` puts them behind a button. (The `rsemu` binary has no
 //! such command, which is the direction the asymmetry runs.)
@@ -204,7 +204,7 @@
 //!   of a few reads, and still not proof, which it should say.
 //! - **A big-endian host.** None is buildable-and-runnable here, so the claim
 //!   rests on the encoding rather than on a test. Big-endian *guests* (`m68k`,
-//!   `mips`) do cross, which exercises [`crate::core::value::Endian`] and says
+//!   `mips`) do cross, which exercises [`crate::value::Endian`] and says
 //!   nothing about the host side.
 //! - **A shape change**, which is the section above and is deliberate.
 //!
@@ -263,7 +263,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::core::error::{Error, Result};
+use crate::error::{Error, Result};
 
 /// Magic at the start of every snapshot.
 const MAGIC: [u8; 8] = *b"RSEMUSNP";
@@ -832,7 +832,7 @@ impl MachineShape {
     ///
     /// Public because the shape is the identity check for more than one file
     /// format: a snapshot carries it in its header, and a
-    /// [recording](crate::core::record::InputLog) carries it so that replaying
+    /// [recording](crate::record::InputLog) carries it so that replaying
     /// into a differently-shaped machine fails with a [`ShapeDiff`] rather than
     /// by injecting input into whatever device answers to that name.
     ///

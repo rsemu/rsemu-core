@@ -18,7 +18,7 @@
 //! | Module | Role |
 //! | --- | --- |
 //! | [`builtin`] | what the language ships with: `ram`, `rom`, `clock`, and the `gnd`/`vcc` rails |
-//! | [`catalog`] | what this build can emulate: classes, bindings, machines |
+//! | [`Catalog`] | what this build can emulate: classes, bindings, machines |
 //! | [`compose`] | [`Catalog`], the same answer assembled family by family |
 //! | [`span`] | byte-offset spans, and mapping them to `file:line:col` |
 //! | [`diag`] | one precise error, rendered with the line and a caret |
@@ -123,8 +123,8 @@ pub use crate::machine::validate::{ClassTable, ValidateOptions, validate};
 /// Use [`parse`] directly when the caller wants the [`Diagnostic`] itself — to
 /// render it differently, or to attach it to a larger report.
 ///
-/// [`Error::Config`]: crate::core::Error::Config
-pub fn parse_file(name: &str, text: &str) -> crate::core::Result<SourceUnit> {
+/// [`Error::Config`]: crate::Error::Config
+pub fn parse_file(name: &str, text: &str) -> crate::Result<SourceUnit> {
     let src = SourceFile::new(name, text);
     parse(&src).map_err(|d| d.to_error(&src))
 }
@@ -143,12 +143,8 @@ pub fn parse_file(name: &str, text: &str) -> crate::core::Result<SourceUnit> {
 ///
 /// [`Error::Config`] for a syntax error, an unresolved name or an `include`.
 ///
-/// [`Error::Config`]: crate::core::Error::Config
-pub fn resolve_file(
-    name: &str,
-    text: &str,
-    options: &ResolveOptions,
-) -> crate::core::Result<Resolved> {
+/// [`Error::Config`]: crate::Error::Config
+pub fn resolve_file(name: &str, text: &str, options: &ResolveOptions) -> crate::Result<Resolved> {
     resolve_file_with(name, text, &mut sources::NoIncludes, options)
 }
 
@@ -165,7 +161,7 @@ pub fn resolve_file_with(
     text: &str,
     loader: &mut dyn IncludeLoader,
     options: &ResolveOptions,
-) -> crate::core::Result<Resolved> {
+) -> crate::Result<Resolved> {
     let mut map = SourceMap::new();
     let root = map.add(name, text).map_err(|d| map.to_error(&d))?;
     resolve(&mut map, root, loader, options).map_err(|d| map.to_error(&d))
@@ -196,7 +192,7 @@ pub struct BuildOptions {
     /// [`Machine::load`]. Empty means a snapshot loads only if every chunk is
     /// already at its class's current version; `catalog::build_options()`
     /// fills it with every step the build's classes register.
-    pub migrations: alloc::sync::Arc<crate::core::state::Migrations>,
+    pub migrations: alloc::sync::Arc<crate::state::Migrations>,
 }
 
 impl BuildOptions {
@@ -231,7 +227,7 @@ impl BuildOptions {
     #[must_use]
     pub fn with_migrations(
         mut self,
-        migrations: impl Into<alloc::sync::Arc<crate::core::state::Migrations>>,
+        migrations: impl Into<alloc::sync::Arc<crate::state::Migrations>>,
     ) -> BuildOptions {
         self.migrations = migrations.into();
         self
@@ -307,9 +303,9 @@ impl BuildOptions {
 pub fn build(
     name: &str,
     text: &str,
-    registry: &crate::core::Registry,
+    registry: &crate::Registry,
     options: &BuildOptions,
-) -> crate::core::Result<Machine> {
+) -> crate::Result<Machine> {
     build_with_includes(name, text, &mut &options.includes, registry, options)
 }
 
@@ -330,9 +326,9 @@ pub fn build_with_includes(
     name: &str,
     text: &str,
     loader: &mut dyn IncludeLoader,
-    registry: &crate::core::Registry,
+    registry: &crate::Registry,
     options: &BuildOptions,
-) -> crate::core::Result<Machine> {
+) -> crate::Result<Machine> {
     let mut map = SourceMap::new();
     let root = map.add(name, text).map_err(|d| map.to_error(&d))?;
     let resolved =
@@ -349,7 +345,7 @@ pub fn build_with_includes(
     for object in &resolved.objects {
         if registry.get(&object.class).is_none() {
             let message = match registry.create(&object.class, &object.props) {
-                Err(crate::core::Error::Config { message, .. }) => message,
+                Err(crate::Error::Config { message, .. }) => message,
                 _ => alloc::format!("unknown device class `{}`", object.class),
             };
             return Err(map.to_error(&Diagnostic::new(object.class_span, message)));
@@ -367,7 +363,7 @@ pub fn build_with_includes(
                     // promises every config error: under the property when the
                     // device named one that was written, and otherwise under the
                     // object.
-                    (crate::core::Error::Property(message), Some(object)) => {
+                    (crate::Error::Property(message), Some(object)) => {
                         let span = named_property(&message)
                             .and_then(|name| object.prop_spans.get(name))
                             .unwrap_or(object.name_span);

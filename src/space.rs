@@ -67,7 +67,7 @@
 //!   [`Perms::WRITE`]. The first store faults; whoever is driving the machine
 //!   gives that side a private copy, [`replace`](TopologyGuard::replace)s the
 //!   mapping, and reissues. Nothing here knows what a process is —
-//!   [`usermode`](crate::usermode) builds `fork` out of exactly this.
+//!   [`usermode`](https://docs.rs/rsemu-usermode/latest/rsemu_usermode/) builds `fork` out of exactly this.
 //! * **One address, two chips.** The flattener resolves reads and writes
 //!   **separately**: the highest-priority mapping that permits reads need not
 //!   be the one that permits writes. A Master System's slot 2 reads a ROM bank
@@ -253,14 +253,14 @@
 //!
 //! That is not left to good intentions. Acquiring the write guard while an
 //! access is in flight is a lock-order violation, and
-//! [`LockRank::enter`](crate::core::sync::LockRank::enter) panics on it in
+//! [`LockRank::enter`](crate::sync::LockRank::enter) panics on it in
 //! debug builds naming both ranks — whether or not a CPU's `BUS` lock is also
 //! held, because the access path's own read guard is already recorded at
 //! `TOPOLOGY` and `TOPOLOGY <= TOPOLOGY` fails the strictly-increasing rule.
 //! Under the `single` backend the lock itself catches the re-entry in release
 //! builds too.
 //!
-//! The supported spelling is [`Deferred`](crate::core::device::Deferred): the
+//! The supported spelling is [`Deferred`](crate::device::Deferred): the
 //! handler pushes the remap and returns, its critical section is released, and
 //! whoever drove the access drains the queue.
 //!
@@ -480,12 +480,12 @@
 //!   argument to it is not, and it is read afresh twice per block from outside
 //!   this module.
 //!
-//! [`Epoch`]: crate::jit::Epoch
-//! [`jit::Tlb::fill`]: crate::jit::Tlb::fill
+//! [`Epoch`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/struct.Epoch.html
+//! [`jit::Tlb::fill`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/struct.Tlb.html#method.fill
 //!
-//! [`Endian::load`]: crate::core::value::Endian::load
-//! [`jit::Tlb::note_fast_store`]: crate::jit::Tlb::note_fast_store
-//! [`jit::Tlb::sync`]: crate::jit::Tlb::sync
+//! [`Endian::load`]: crate::value::Endian::load
+//! [`jit::Tlb::note_fast_store`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/struct.Tlb.html#method.note_fast_store
+//! [`jit::Tlb::sync`]: https://docs.rs/rsemu-jit/latest/rsemu_jit/struct.Tlb.html#method.sync
 //!
 //! # `unsafe`
 //!
@@ -514,11 +514,11 @@
 //!   that cares can already take the guard around its own remap, which is what
 //!   a snapshot does.
 //!
-//! [`Scheduler::stop_the_world`]: crate::core::sched::Scheduler::stop_the_world
+//! [`Scheduler::stop_the_world`]: crate::sched::Scheduler::stop_the_world
 //!
-//! [`LockRank::TOPOLOGY`]: crate::core::sync::LockRank::TOPOLOGY
-//! [`LockRank::BUS`]: crate::core::sync::LockRank::BUS
-//! [`LockRank::DEVICE`]: crate::core::sync::LockRank::DEVICE
+//! [`LockRank::TOPOLOGY`]: crate::sync::LockRank::TOPOLOGY
+//! [`LockRank::BUS`]: crate::sync::LockRank::BUS
+//! [`LockRank::DEVICE`]: crate::sync::LockRank::DEVICE
 
 mod attrs;
 mod bridge;
@@ -532,9 +532,9 @@ mod passage;
 mod region;
 mod store;
 
-/// The memory an idle-loop tracker asks about ([`core::idle`](crate::core::idle)),
+/// The memory an idle-loop tracker asks about ([`core::idle`](crate::idle)),
 /// read without side effect.
-impl crate::core::idle::Memory for AddressSpace {
+impl crate::idle::Memory for AddressSpace {
     fn value(&self, addr: u64, width: u8) -> Option<u64> {
         Width::from_bytes(u64::from(width)).and_then(|w| self.read(addr, w, MemAttrs::DEBUG).ok())
     }
@@ -547,10 +547,9 @@ impl crate::core::idle::Memory for AddressSpace {
         Width::from_bytes(u64::from(width)).is_some_and(|w| self.steady_fetch(addr, w))
     }
 
-    fn kind(&self, addr: u64, width: u8) -> crate::core::idle::StoreKind {
-        Width::from_bytes(u64::from(width)).map_or(crate::core::idle::StoreKind::Other, |w| {
-            self.store_kind(addr, w)
-        })
+    fn kind(&self, addr: u64, width: u8) -> crate::idle::StoreKind {
+        Width::from_bytes(u64::from(width))
+            .map_or(crate::idle::StoreKind::Other, |w| self.store_kind(addr, w))
     }
 
     fn ram_holds(&self, addr: u64, bytes: &[u8]) -> bool {
@@ -581,9 +580,9 @@ pub use region::{
 };
 pub use store::{DEFAULT_PAGE_BITS, HOST_PAGE, RamStore, RomStore};
 
-use crate::core::error::{BusError, Error};
-use crate::core::sync::{LockRank, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use crate::core::value::{Endian, Width};
+use crate::error::{BusError, Error};
+use crate::sync::{LockRank, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use crate::value::{Endian, Width};
 use ::core::sync::atomic::{AtomicU64, Ordering};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
@@ -606,7 +605,7 @@ pub enum UnassignedAction {
     /// Reads return zero; writes are discarded.
     ReadAsZeros,
     /// Reads return the last byte the *master* drove
-    /// ([`MemAttrs::bus`](crate::core::space::MemAttrs::bus)); writes are
+    /// ([`MemAttrs::bus`](crate::space::MemAttrs::bus)); writes are
     /// discarded.
     ///
     /// What a board with no bus-error line and no pull-ups actually does. On a
@@ -751,7 +750,7 @@ impl Topology {
 /// shared through an `Arc` between the CPUs that execute from it and the
 /// devices that initiate accesses on it, and to stay retopologisable
 /// afterwards. Topology lives behind an [`RwLock`] at
-/// [`LockRank::TOPOLOGY`](crate::core::sync::LockRank::TOPOLOGY) — see the
+/// [`LockRank::TOPOLOGY`](crate::sync::LockRank::TOPOLOGY) — see the
 /// [module docs](self) for which guard does what, and why a remap from inside
 /// an MMIO handler has to be deferred.
 #[derive(Debug)]
@@ -1058,7 +1057,7 @@ impl AddressSpace {
     /// # Where this may be called from
     ///
     /// Machine assembly, a safe point, or a
-    /// [`Deferred`](crate::core::device::Deferred) action — anywhere no access
+    /// [`Deferred`](crate::device::Deferred) action — anywhere no access
     /// is in flight. **Not** from inside an MMIO handler: the access that
     /// reached that handler holds this same lock for reading and a CPU holds a
     /// `BUS`-ranked lock above it, so acquiring `TOPOLOGY` there inverts the
@@ -1368,7 +1367,7 @@ impl AddressSpace {
     /// register its [`MemOps::steady_read`] vouches for — no side effect, and
     /// a value only a bus write or an event can change. `false` for anything
     /// unmapped, straddling, combined, or held by a retopology. What
-    /// [`core::idle`](crate::core::idle) asks of a poll loop's loads.
+    /// [`core::idle`](crate::idle) asks of a poll loop's loads.
     #[must_use]
     pub fn steady_read(&self, addr: u64, width: Width) -> bool {
         self.try_view().is_some_and(|v| v.steady_read(addr, width))
@@ -1376,7 +1375,7 @@ impl AddressSpace {
 
     /// [`steady_read`](AddressSpace::steady_read) for an instruction fetch:
     /// the same, but a device is asked [`MemOps::steady_fetch`]. What
-    /// [`core::idle`](crate::core::idle) asks of a poll loop's fetches from
+    /// [`core::idle`](crate::idle) asks of a poll loop's fetches from
     /// anything that is not plain memory.
     #[must_use]
     pub fn steady_fetch(&self, addr: u64, width: Width) -> bool {
@@ -1385,7 +1384,7 @@ impl AddressSpace {
 
     /// Whether writing `value` (`width` bytes) at `addr` would change
     /// nothing: the target is plain RAM that already holds it. What
-    /// [`core::idle`](crate::core::idle) asks of a poll loop's stores — a
+    /// [`core::idle`](crate::idle) asks of a poll loop's stores — a
     /// `push` of unchanged registers to the same stack slots is no work.
     #[must_use]
     pub fn steady_store(&self, addr: u64, width: Width, value: u64) -> bool {
@@ -1394,16 +1393,14 @@ impl AddressSpace {
     }
 
     /// What a `width` store at `addr` would hit, for
-    /// [`core::idle`](crate::core::idle): plain RAM, a device register whose
+    /// [`core::idle`](crate::idle): plain RAM, a device register whose
     /// [`MemOps::plain_write`] vouches the write only stores, or anything
     /// else (unmapped, straddling, combined, redirected, held by a
     /// retopology).
     #[must_use]
-    pub fn store_kind(&self, addr: u64, width: Width) -> crate::core::idle::StoreKind {
+    pub fn store_kind(&self, addr: u64, width: Width) -> crate::idle::StoreKind {
         self.try_view()
-            .map_or(crate::core::idle::StoreKind::Other, |v| {
-                v.store_kind(addr, width)
-            })
+            .map_or(crate::idle::StoreKind::Other, |v| v.store_kind(addr, width))
     }
 
     /// Read `width` bytes at `addr` and assemble them into a value using the
@@ -1750,10 +1747,10 @@ impl SpaceView<'_> {
 
     /// Whether the bytes from `addr` up are one run of plain RAM — what
     /// [`store_kind`](SpaceView::store_kind) calls
-    /// [`StoreKind::Ram`](crate::core::idle::StoreKind::Ram) — holding
+    /// [`StoreKind::Ram`](crate::idle::StoreKind::Ram) — holding
     /// `bytes`, read without side effect. `false` for a run that crosses
     /// from one mapping into the next, RAM or not: the caller asks byte by
-    /// byte then ([`core::idle`](crate::core::idle), checking that what an
+    /// byte then ([`core::idle`](crate::idle), checking that what an
     /// idle loop wrote is as the loop left it).
     #[must_use]
     pub fn ram_holds(&self, addr: u64, bytes: &[u8]) -> bool {
@@ -1776,8 +1773,8 @@ impl SpaceView<'_> {
 
     /// [`AddressSpace::store_kind`] under this view.
     #[must_use]
-    pub fn store_kind(&self, addr: u64, width: Width) -> crate::core::idle::StoreKind {
-        use crate::core::idle::StoreKind;
+    pub fn store_kind(&self, addr: u64, width: Width) -> crate::idle::StoreKind {
+        use crate::idle::StoreKind;
         let Some(i) = self.locate(addr) else {
             return StoreKind::Other;
         };

@@ -15,8 +15,8 @@ fn the_machine_chunk_paths_cannot_collide_with_a_device() {
 /// always had.
 #[test]
 fn the_scheduler_chunk_carries_where_the_machine_ran_to_only_when_it_differs() {
-    use crate::core::sched::SchedulerConfig;
-    use crate::core::state::SliceSource;
+    use crate::sched::SchedulerConfig;
+    use crate::state::SliceSource;
 
     let scheduler = || Scheduler::new(ClockForest::new(), SchedulerConfig::default());
     let at = |now: u64, reached: u64| SchedulerSnapshot {

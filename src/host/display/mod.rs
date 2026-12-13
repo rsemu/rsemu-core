@@ -58,9 +58,9 @@
 //!
 //! Two consumers exist in every build and neither of them is a window:
 //!
-//! * [`png`] captures a surface as a PNG, or a sequence of them as an APNG —
+//! * [`png`](https://docs.rs/rsemu-host/latest/rsemu_host/display/png/) captures a surface as a PNG, or a sequence of them as an APNG —
 //!   headless, so CI and `docs/` get real screenshots of a real run.
-//! * [`crate::wasm`] hands the surface's address to a `<canvas>`; `web/` is the
+//! * [`rsemu::wasm`](https://docs.rs/rsemu/latest/rsemu/wasm/) hands the surface's address to a `<canvas>`; `web/` is the
 //!   page that draws it.
 //!
 //! **There is no native window in a default build.** The `window` feature adds
@@ -93,8 +93,8 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::error::Result;
-use crate::core::hosts::HostObjects;
+use crate::error::Result;
+use crate::hosts::HostObjects;
 use crate::machine::{BuildOptions, Machine};
 
 // ---------------------------------------------------------------------------

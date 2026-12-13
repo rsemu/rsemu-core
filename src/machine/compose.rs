@@ -1,9 +1,9 @@
 //! A catalog that is *composed*: what one build can emulate, assembled from
 //! the families that contribute to it (`docs/split/design.md` §2.1).
 //!
-//! [`catalog`](crate::machine::catalog) answers "what can this binary run?"
-//! for the whole build, with one `#[cfg]` arm per component. A [`Catalog`] is
-//! the same answer as a value: a registry, the bindings, the validator's class
+//! The [frontend](https://github.com/rsemu/rsemu/blob/master/src/machine/catalog.rs)
+//! composes all the families enabled in a build. The resulting [`Catalog`]
+//! holds a registry, the bindings, the validator's class
 //! table, the snapshot migrations, the shipped boards and chip templates, the
 //! built-in images and generated firmware, each family adding its part. That
 //! is what lets an embedder depend on the framework plus one family and run
@@ -29,20 +29,20 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::debug::Arch;
-use crate::core::error::{Error, Result};
-use crate::core::hosts::HostObjects;
-use crate::core::registry::Registry;
-use crate::core::state::Migrations;
-use crate::core::trace::cpu::TraceHook;
+use crate::debug::Arch;
+use crate::error::{Error, Result};
 use crate::host::audio::AudioHook;
 use crate::host::display::DisplayHook;
 use crate::host::input::{InputHook, PadHook};
+use crate::hosts::HostObjects;
 use crate::machine::builtin;
 use crate::machine::realize::Bindings;
 use crate::machine::sources::Includes;
 use crate::machine::validate::{ClassSchema, ClassTable};
 use crate::machine::{BuildOptions, Machine};
+use crate::registry::Registry;
+use crate::state::Migrations;
+use crate::trace::cpu::TraceHook;
 
 /// One machine description a catalog ships.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +156,7 @@ impl Hooks {
     }
 
     /// Every register map the registered cores carry, in registration order:
-    /// the slice a gdb stub serves (see [`core::debug`](crate::core::debug)).
+    /// the slice a gdb stub serves (see [`core::debug`](crate::debug)).
     #[must_use]
     pub fn gdb_arches(&self) -> &[&'static Arch] {
         &self.gdb_arches
@@ -164,7 +164,7 @@ impl Hooks {
 
     /// Every core family's trace hook, in registration order: what
     /// `host::trace::install_hooks` installs and the `cpu` channel collects
-    /// through (see [`core::trace::cpu`](crate::core::trace::cpu)).
+    /// through (see [`core::trace::cpu`](crate::trace::cpu)).
     #[must_use]
     pub fn traces(&self) -> &[TraceHook] {
         &self.traces
@@ -548,7 +548,7 @@ impl Catalog {
     ///
     /// Order matters where one class has two maps (`cpu.x86`'s 32-bit and
     /// 64-bit views): the first is what
-    /// [`debug::for_class`](crate::core::debug::for_class) answers with.
+    /// [`debug::for_class`](crate::debug::for_class) answers with.
     pub fn add_gdb_arch(&mut self, arch: &'static Arch) {
         if !self
             .hooks
@@ -627,7 +627,7 @@ impl Catalog {
 
     /// Build one of the catalog's boards, and keep the host objects its
     /// devices opened (the far end of every character port, pad and signal;
-    /// see [`core::hosts`](crate::core::hosts)).
+    /// see [`core::hosts`](crate::hosts)).
     ///
     /// `media` binds the slots the description names: for the NES that is
     /// `[("cart", &image)]`.

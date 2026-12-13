@@ -78,7 +78,7 @@ fn every_named_counter_is_inside_the_array_and_clear_of_the_histogram() {
 
 #[test]
 fn every_end_reason_has_a_slot_and_the_two_names_agree() {
-    use crate::core::sched::Ended;
+    use crate::sched::Ended;
 
     // The window is eight wide and five are used, so a sixth reason costs no
     // slot arithmetic anywhere. `quantum_report` drops a reason past the eighth

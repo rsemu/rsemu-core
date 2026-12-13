@@ -87,7 +87,7 @@
 //!
 //! Measured rather than argued — the store-buffer litmus, 200 000 rounds on an
 //! x86-64 host, with nothing between the store and the load, with a
-//! [`fence`](crate::core::sync::fence) at `SeqCst`, and with a mutex critical
+//! [`fence`](crate::sync::fence) at `SeqCst`, and with a mutex critical
 //! section over a word the other thread never touches: tens of forbidden
 //! outcomes for the first, **zero** for the other two, run after run. The
 //! mutex is indistinguishable from the fence *here*, which is exactly why the
@@ -304,12 +304,12 @@
 //! taken at a safe point can never observe one held. There is nothing to
 //! serialize and no chunk version moves.
 //!
-//! [`ThreadingMode::Deterministic`]: crate::core::sched::ThreadingMode::Deterministic
+//! [`ThreadingMode::Deterministic`]: crate::sched::ThreadingMode::Deterministic
 
 use ::core::fmt;
 use ::core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::core::sync::{LockRank, Mutex, MutexGuard, fence};
+use crate::sync::{LockRank, Mutex, MutexGuard, fence};
 
 /// How many times [`BusLock::acquire`] looks for the bus before it waits for
 /// it: some microseconds, against a hold of nanoseconds.

@@ -6,8 +6,8 @@
 //! keyframe list alone, plus the two refusals a mis-wired caller gets.
 
 use super::*;
-use crate::core::hosts::HostKind;
-use crate::core::record::{Channel, InputSink, NullSink, Recorder};
+use crate::hosts::HostKind;
+use crate::record::{Channel, InputSink, NullSink, Recorder};
 
 fn t(nanos: u64) -> GlobalTime {
     GlobalTime::from_nanos(nanos)
@@ -74,7 +74,7 @@ fn a_timeline_with_no_machine_recorder_refuses() {
     let timeline = timeline();
     assert!(matches!(
         timeline.recorder().mode(),
-        crate::core::record::Mode::Record
+        crate::record::Mode::Record
     ));
 }
 

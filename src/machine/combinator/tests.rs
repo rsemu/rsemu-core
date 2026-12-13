@@ -1,6 +1,6 @@
 use super::*;
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
-use crate::core::wire::{Wire, WireIdAllocator};
+use crate::state::{MachineShape, Migrations, StateReader, StateWriter};
+use crate::wire::{Wire, WireIdAllocator};
 use ::core::sync::atomic::{AtomicU32, Ordering};
 
 /// A pin that remembers its level and counts every transition, so a pulse
@@ -283,7 +283,7 @@ fn a_pin_a_gate_does_not_have_is_a_configuration_error() {
 #[test]
 fn every_combinator_has_a_class_a_binding_and_a_schema() {
     use crate::machine::validate::Classes;
-    let mut reg = crate::core::registry::Registry::new();
+    let mut reg = crate::registry::Registry::new();
     register(&mut reg).expect("nothing else claims these names");
     let mut b = Bindings::new();
     bind(&mut b).expect("nothing else binds them");

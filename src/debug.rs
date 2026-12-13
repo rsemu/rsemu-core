@@ -69,13 +69,13 @@
 //! # Where the register values come from
 //!
 //! There is **no route from a `dyn Device` to a concrete CPU type**:
-//! [`Device`](crate::core::device::Device) deliberately keeps `Any` out of its
+//! [`Device`](crate::device::Device) deliberately keeps `Any` out of its
 //! supertrait chain, and the core exposes no register accessor. What it does
 //! expose is the surface `ROADMAP.md` §4.5 already promises — a device's
 //! snapshot chunk, which by invariant 3 *is* its architectural state, caches
 //! excluded. So a register here is a byte offset into that chunk, and reading
-//! the register file is [`Device::save`](crate::core::device::Device::save) into a scratch chunk; writing it is
-//! [`Device::load`](crate::core::device::Device::load) of a patched one.
+//! the register file is [`Device::save`](crate::device::Device::save) into a scratch chunk; writing it is
+//! [`Device::load`](crate::device::Device::load) of a patched one.
 //!
 //! A chunk is flat little-endian, so for almost everything a register is a
 //! slice of it and an offset is the whole story. Two things break that and
@@ -101,7 +101,7 @@ use ::core::fmt::Write as _;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::core::device::DeviceClass;
+use crate::device::DeviceClass;
 
 /// How GDB should present a register.
 ///

@@ -23,12 +23,12 @@
 //!    devices opened is wired to it, and one that cannot be fails the build.
 //!    Here and nowhere else, because this is the only point at which the doors
 //!    are open and nothing has acted yet —
-//!    [`core::record`](crate::core::record) has the argument.
+//!    [`core::record`](crate::record) has the argument.
 //! 5. **Realize** every device, in declaration order, draining its deferred
 //!    actions after each. A failure here unrealizes what was already realized
 //!    and returns — a half-wired machine never escapes this function.
 //! 6. **Map** every `map` statement into its space, through
-//!    [`AddressSpace::topology`](crate::core::space::AddressSpace::topology).
+//!    [`AddressSpace::topology`](crate::space::AddressSpace::topology).
 //!    Nothing about this step is final any more: a space stays retopologisable
 //!    after realize, which is what hot-plug and a BAR move need.
 //! 7. **Bind**: hand each device its clock domain and its address space.
@@ -74,7 +74,7 @@
 //! * **Catch-up reaches a device, not the scheduler.** Sync-on-access (§4.2)
 //!   has to fire from `MemOps::read`, which has `&self` and runs with the bus
 //!   lock held. `core::sched` answers that with
-//!   [`LazyHandle`](crate::core::sched::LazyHandle): a shared handle to one
+//!   [`LazyHandle`](crate::sched::LazyHandle): a shared handle to one
 //!   lazily-advanced device that catches it up without taking any
 //!   scheduler-ranked lock — `LockRank::SCHED` is *above* `LockRank::BUS`, so
 //!   an access that reached back for one would invert the ladder. A class says
@@ -97,7 +97,7 @@
 //!   which meant two machines built in one process shared it. It now comes from
 //!   [`RealizeOptions::hosts`], one table per build, carried into every
 //!   constructor by [`Props`] and readable by whoever owns the options
-//!   afterwards. [`core::hosts`](crate::core::hosts) has the argument and
+//!   afterwards. [`core::hosts`](crate::hosts) has the argument and
 //!   `tests/two_machines.rs` has the assertion.
 //! * **An [`InstanceCtor`] used to be a bare `fn`,** which captures nothing, so
 //!   a host that wanted a handle on what it constructed had to leave it in a
@@ -111,28 +111,16 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use crate::core::clock::{ClockForest, DomainId, Rational as ClockRational};
-pub use crate::core::device::SinkPin;
+use crate::clock::{ClockForest, DomainId, Rational as ClockRational};
+pub use crate::device::SinkPin;
 use ::core::any::Any;
 use ::core::fmt;
 
-use crate::core::device::{
+use crate::device::{
     CycleGate, Deferred, Device, DeviceClass, Export, ExportId, RealizeCtx, ResetKind,
 };
-use crate::core::error::{Error, Result};
-use crate::core::hosts::HostObjects;
-use crate::core::props::{Media, Props, Value, ValueKind};
-use crate::core::record::Recorder;
-use crate::core::registry::Registry;
-use crate::core::sched::{Scheduler, SchedulerConfig};
-use crate::core::space::{
-    AddressSpace, BridgePort, Mapping as SpaceMapping, Perms, Region, RegionRef, RequesterId,
-    UnassignedPolicy,
-};
-use crate::core::state::MachineShape;
-use crate::core::sync::AtomicU64;
-use crate::core::value::Endian;
-use crate::core::wire::{NetMode, Pull, Wire, WireId, WireIdAllocator, WireSource};
+use crate::error::{Error, Result};
+use crate::hosts::HostObjects;
 use crate::machine::builtin::Rail;
 use crate::machine::machine::{
     DeviceEntry, LazyAdapter, Machine, MachineParts, Net, PinRef, RunAdapter,
@@ -141,6 +129,18 @@ use crate::machine::resolver::{
     Clock, ClockParent, MapTarget, Mapping, ObjectId, Resolved, SpaceId,
 };
 use crate::machine::validate::{ClassSchema, ClassTable, realize_order};
+use crate::props::{Media, Props, Value, ValueKind};
+use crate::record::Recorder;
+use crate::registry::Registry;
+use crate::sched::{Scheduler, SchedulerConfig};
+use crate::space::{
+    AddressSpace, BridgePort, Mapping as SpaceMapping, Perms, Region, RegionRef, RequesterId,
+    UnassignedPolicy,
+};
+use crate::state::MachineShape;
+use crate::sync::AtomicU64;
+use crate::value::Endian;
+use crate::wire::{NetMode, Pull, Wire, WireId, WireIdAllocator, WireSource};
 
 // ---------------------------------------------------------------------------
 // the Instance seam
@@ -187,7 +187,7 @@ impl<'a> BindCtx<'a> {
     ///
     /// A per-processor register window is the case that asked for it: one page,
     /// decoded to a different device depending on which processor is reading,
-    /// which [`MemAttrs::requester`](crate::core::space::MemAttrs::requester)
+    /// which [`MemAttrs::requester`](crate::space::MemAttrs::requester)
     /// has always carried to the leaf and nothing had yet read back.
     ///
     /// # Errors
@@ -227,7 +227,7 @@ impl<'a> BindCtx<'a> {
     /// [`ClockForest::domain_frequency`] of its own [`domain`](BindCtx::domain)
     /// instead of a property that has to repeat the `osc`, and checks that an
     /// output it drives hangs off the reference it rates against
-    /// ([`ClockDomain::parent`](crate::core::clock::ClockDomain::parent)).
+    /// ([`ClockDomain::parent`](crate::clock::ClockDomain::parent)).
     pub fn clocks(&self) -> &'a ClockForest {
         self.clocks
     }
@@ -442,7 +442,7 @@ impl<'a> Peer<'a> {
     }
 
     /// The requester id its accesses carry in
-    /// [`MemAttrs`](crate::core::space::MemAttrs).
+    /// [`MemAttrs`](crate::space::MemAttrs).
     pub fn requester(&self) -> RequesterId {
         self.requester
     }
@@ -452,7 +452,7 @@ impl<'a> Peer<'a> {
     /// The route a clock controller takes to its own outputs: `st.rcc`'s
     /// `sysclk = "sysclk"` names an object, and what the device needs is that
     /// object's [`DomainId`] so it can ask
-    /// [`ClockControl`](crate::core::clock::ClockControl) to re-rate it. There
+    /// [`ClockControl`](crate::clock::ClockControl) to re-rate it. There
     /// is no other way to get one — handles are minted by the realizer and a
     /// machine file cannot write one down.
     pub fn domain(&self) -> Option<DomainId> {
@@ -641,7 +641,7 @@ impl Bindings {
 /// The substitution happens before `construct`, so two-phase construction is
 /// untouched: `new(props)` still validates and allocates everything, including
 /// parsing the image, and nothing observable happens until realize. A class
-/// opts in by declaring a [`PropertySpec`](crate::core::PropertySpec) of kind
+/// opts in by declaring a [`PropertySpec`](crate::PropertySpec) of kind
 /// [`ValueKind::Media`]; the realizer looks at nothing else.
 ///
 /// A slot nothing is bound to is an error naming the slot, not a device that
@@ -827,7 +827,7 @@ pub struct RealizeOptions {
     /// board. An SMP machine's cores execute at the same instant; a NES's CPU
     /// and PPU do not, because one drives the oscillator tree and the other is
     /// computed from it. A board is entitled to say which of those it is.
-    pub threading: Option<crate::core::sched::ThreadingMode>,
+    pub threading: Option<crate::sched::ThreadingMode>,
     /// The scheduler quantum this **run** insists on, whatever the machine
     /// file declares.
     ///
@@ -845,7 +845,7 @@ pub struct RealizeOptions {
     /// in real time, how finely their turns interleave is something the
     /// firmware can see (`Resolved::quantum` has the argument). `None`, the
     /// default, lets it.
-    pub quantum: Option<crate::core::clock::GlobalTime>,
+    pub quantum: Option<crate::clock::GlobalTime>,
     /// The bytes bound to the machine's media slots. See [`MediaTable`].
     pub media: MediaTable,
     /// The host objects this build's devices open by name: character ports,
@@ -854,11 +854,11 @@ pub struct RealizeOptions {
     /// Beside [`MediaTable`] and for the same reason — a machine file can hand
     /// a device a *name*, never an object. The difference is direction: media
     /// is bytes the caller supplies, and a host object is a rendezvous either
-    /// end may create. [`core::hosts`](crate::core::hosts) has the argument.
+    /// end may create. [`core::hosts`](crate::hosts) has the argument.
     ///
     /// One table per build is what stops two machines of the same kind sharing
     /// a keyboard. It reaches a device through
-    /// [`Props::host`](crate::core::props::Props::host), and it is still here
+    /// [`Props::host`](crate::props::Props::host), and it is still here
     /// afterwards for the host that wants the other end.
     pub hosts: Arc<HostObjects>,
     /// The record/replay seam to build this machine **onto**, if the caller is
@@ -935,7 +935,7 @@ impl RealizeOptions {
     /// See [`threading`](RealizeOptions::threading). Use it when the run has a
     /// reason of its own; leave it alone to let the board choose.
     #[must_use]
-    pub fn with_threading(mut self, mode: crate::core::sched::ThreadingMode) -> Self {
+    pub fn with_threading(mut self, mode: crate::sched::ThreadingMode) -> Self {
         self.threading = Some(mode);
         self
     }
@@ -944,7 +944,7 @@ impl RealizeOptions {
     ///
     /// See [`quantum`](RealizeOptions::quantum).
     #[must_use]
-    pub fn with_quantum(mut self, quantum: crate::core::clock::GlobalTime) -> Self {
+    pub fn with_quantum(mut self, quantum: crate::clock::GlobalTime) -> Self {
         self.quantum = Some(quantum);
         self
     }
@@ -1164,7 +1164,7 @@ impl<'a> Realizer<'a> {
         // acceleration backends are. A front end that wants a different clock
         // still overrides this with `Machine::set_host_clock` after the build.
         #[cfg(feature = "std")]
-        if sched.config().mode == crate::core::sched::ThreadingMode::Accel {
+        if sched.config().mode == crate::sched::ThreadingMode::Accel {
             sched.set_host_clock(Box::new(crate::host::clock::MonotonicClock::new()));
         }
         let devices = self.register_with_scheduler(&mut sched)?;
@@ -1178,7 +1178,7 @@ impl<'a> Realizer<'a> {
             sweep,
             shape: ::core::mem::take(&mut self.shape),
             deferred: ::core::mem::take(&mut self.deferred),
-            reset_request: crate::core::device::MachineReset::open(&self.machine_objects).ok(),
+            reset_request: crate::device::MachineReset::open(&self.machine_objects).ok(),
         });
         // A machine is born cold, and the sweep that follows a reset is what
         // makes its wire graph consistent (§4.3).
@@ -1509,7 +1509,7 @@ impl<'a> Realizer<'a> {
     /// # Lazily advanced devices (§4.2)
     ///
     /// A class that says [`Device::is_lazy`] is registered on its clock domain
-    /// and handed the [`LazyHandle`](crate::core::sched::LazyHandle) back, so
+    /// and handed the [`LazyHandle`](crate::sched::LazyHandle) back, so
     /// that its own `MemOps::read` can catch it up. The handle rather than a
     /// wrapper around the region, for two reasons: a device knows which of its
     /// registers are sampled and which are not, and a `map` statement may name
@@ -2186,7 +2186,7 @@ impl<'a> Realizer<'a> {
 
 /// The wire ids of the sources a `wire` statement points at `pin`.
 ///
-/// Sorted and deduplicated, so a [`FanIn`](crate::core::wire::FanIn) built from
+/// Sorted and deduplicated, so a [`FanIn`](crate::wire::FanIn) built from
 /// it is identical across runs and two statements naming the same driver twice
 /// collapse — which is what `wire a.out -> b.in` written twice means.
 fn drivers_of(edges: &[(usize, usize)], ids: &[WireId], pin: usize) -> Vec<WireId> {

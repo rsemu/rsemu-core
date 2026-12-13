@@ -33,7 +33,7 @@
 //! | [`trace`] | structured tracing and profiling output: counters a run emits |
 //! | [`spin`] | catching a processor stuck on a load whose value never changes |
 //!
-//! Every module listed above now exists, and [`machine`](crate::machine)
+//! Every module listed above now exists, and [`machine`]
 //! assembles them into a running [`Machine`](crate::machine::Machine). The
 //! seam still open is [`device::RealizeCtx`]: it carries a path, a requester id
 //! and a deferred queue, but not the address spaces, clock domains and wires a
@@ -47,14 +47,6 @@ extern crate alloc;
 
 /// Package version of this crate, for recording the build alongside a snapshot.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
-// moved out of the rsemu monolith and still names `crate::core::…`,
-// `crate::dev::…` and so on; these resolve those paths to the crates that
-// hold them now. Transitional: the paths can be rewritten to the direct form
-// at leisure.
-#[allow(unused_imports)]
-use crate as core;
 
 pub mod machine;
 

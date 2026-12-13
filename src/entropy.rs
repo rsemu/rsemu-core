@@ -6,7 +6,7 @@
 //! A board can carry several random sources — a Coldcard Mk4 has an STM32
 //! `RNG`, an ATECC608 and a DS28C36B — and the question a firmware evaluation
 //! asks is *which* of them the firmware drew its seed from, when, and how much.
-//! [`core::trace`](crate::core::trace) cannot answer it: its counters are
+//! [`core::trace`](crate::trace) cannot answer it: its counters are
 //! process-wide statics, so they cannot tell two generators on one board apart,
 //! and they are not compiled into a default build. Putting a trace on each
 //! device's register window works for one device class at a time and not at
@@ -36,7 +36,7 @@
 //!
 //! # Observation only
 //!
-//! The same rules [`core::trace`](crate::core::trace) states, for the same
+//! The same rules [`core::trace`](crate::trace) states, for the same
 //! reason — a meter must not change what the guest does or when:
 //!
 //! 1. **Not guest-readable.** No register reads a meter back.
@@ -47,7 +47,7 @@
 //! 3. **Never read by device logic.** A device only ever adds to its meter.
 //! 4. **Debug reads do not count.** A debugger's memory window, `peek` and the
 //!    monitor reach a data register with
-//!    [`MemAttrs::debug`](crate::core::space::MemAttrs) set, and that access
+//!    [`MemAttrs::debug`](crate::space::MemAttrs) set, and that access
 //!    must not pop a FIFO (`CLAUDE.md`, "Devices") — so there is no draw to
 //!    count either.
 //!
@@ -58,8 +58,8 @@
 use ::core::any::Any;
 use alloc::sync::Arc;
 
-use crate::core::device::{Export, ExportId};
-use crate::core::sync::{AtomicU64, Ordering};
+use crate::device::{Export, ExportId};
+use crate::sync::{AtomicU64, Ordering};
 
 /// A device's running count of the randomness it has produced.
 ///
@@ -194,7 +194,7 @@ impl EntropyMeter {
     /// This meter as the handle a device publishes for
     /// [`ExportId::ENTROPY_METER`].
     ///
-    /// The one line every publisher's [`Device::export`](crate::core::Device::export)
+    /// The one line every publisher's [`Device::export`](crate::Device::export)
     /// needs, written once.
     #[must_use]
     pub fn export(self: &Arc<Self>) -> Export {

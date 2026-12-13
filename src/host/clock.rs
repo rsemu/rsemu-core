@@ -1,4 +1,4 @@
-//! The host's monotonic clock, as [`core::sched`](crate::core::sched) wants it
+//! The host's monotonic clock, as [`core::sched`](crate::sched) wants it
 //! injected.
 //!
 //! Nothing under `core/`, `cpu/`, `dev/` or `machine/` may read a wall clock
@@ -11,9 +11,9 @@
 //!
 //! # Why it belongs to the rate controller and nothing else
 //!
-//! [`RateController`](crate::core::sched::RateController) is what makes a live
+//! [`RateController`](crate::sched::RateController) is what makes a live
 //! frontend run at human speed: virtual time is paced against this clock, and
-//! [`Scheduler::pace`](crate::core::sched::Scheduler::pace) says how long to
+//! [`Scheduler::pace`](crate::sched::Scheduler::pace) says how long to
 //! wait. A frontend that measured its own elapsed time and slept on that would
 //! be a second, unsynchronised rate controller — and the first thing that would
 //! go wrong is that the two would disagree about how much a stall cost, which
@@ -21,7 +21,7 @@
 
 use std::time::Instant;
 
-use crate::core::sched::HostClock;
+use crate::sched::HostClock;
 
 /// [`Instant`], as a [`HostClock`].
 ///

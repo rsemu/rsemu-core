@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::space::{
+use crate::space::{
     AddressSpace, MemAttrs, MemOps, MemResult, Region, RegionRef, RomWrite, UnassignedPolicy,
 };
 use alloc::vec::Vec;
@@ -253,7 +253,7 @@ fn agree(cache: &mut ReadCache, space: &AddressSpace) {
     ];
     // A fetch is checked for a different permission and must not be
     // answered from a slot a load filled.
-    let fetch = MemAttrs::DEFAULT.with_purpose(crate::core::space::AccessPurpose::FETCH);
+    let fetch = MemAttrs::DEFAULT.with_purpose(crate::space::AccessPurpose::FETCH);
     for attrs in [MemAttrs::DEFAULT, fetch] {
         for base in bases {
             // The page's first bytes, its last ones, and the widths that
@@ -321,7 +321,7 @@ fn the_cache_follows_a_store_a_remap_and_a_bank_switch() {
 #[test]
 fn a_page_is_filled_once_for_fetches_and_loads_and_two_share_a_set() {
     let (space, _) = mixed();
-    let fetch = MemAttrs::DEFAULT.with_purpose(crate::core::space::AccessPurpose::FETCH);
+    let fetch = MemAttrs::DEFAULT.with_purpose(crate::space::AccessPurpose::FETCH);
     let load = MemAttrs::DEFAULT;
     let mut cache = ReadCache::new();
     let same = |cache: &mut ReadCache, addr: u64, attrs: MemAttrs| {

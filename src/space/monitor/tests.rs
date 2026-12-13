@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::space::AddressSpace;
+use crate::space::AddressSpace;
 
 fn space() -> Arc<AddressSpace> {
     Arc::new(AddressSpace::new("mon", 32))
@@ -199,7 +199,7 @@ fn a_bulk_write_breaks_a_reservation_it_only_reaches_its_end_of() {
     // byte: a DMA burst that starts below a reserved granule and runs
     // through it is an observer's store to that granule, and a monitor
     // told only about the first byte would let it past.
-    use crate::core::space::{MemAttrs, RamStore, Region};
+    use crate::space::{MemAttrs, RamStore, Region};
     use alloc::vec;
     let space = space();
     let store = Arc::new(RamStore::new(0x1000));
@@ -223,8 +223,8 @@ fn a_debug_read_of_the_space_does_not_break_a_reservation() {
     // `MemAttrs::debug` must have no side effects, and a cleared
     // reservation is one. The write path is where that is enforced; this
     // pins the direction the enforcement has to take.
-    use crate::core::space::{MemAttrs, RamStore, Region};
-    use crate::core::value::Width;
+    use crate::space::{MemAttrs, RamStore, Region};
+    use crate::value::Width;
     let space = space();
     let store = Arc::new(RamStore::new(0x1000));
     space

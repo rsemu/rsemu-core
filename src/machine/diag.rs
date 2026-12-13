@@ -17,7 +17,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 
-use crate::core::Error;
+use crate::Error;
 use crate::machine::span::{SourceFile, Span};
 
 /// A secondary label attached to a diagnostic.

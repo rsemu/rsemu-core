@@ -60,7 +60,7 @@ use alloc::vec::Vec;
 use super::{
     AddressSpace, EntryKind, FlatTarget, MemAttrs, MemResult, Perms, RamStore, RomStore, SpaceView,
 };
-use crate::core::value::{Endian, Width};
+use crate::value::{Endian, Width};
 use ::core::sync::atomic::Ordering;
 
 /// The memory behind a [`DirectSpan`].

@@ -1,7 +1,7 @@
 use super::*;
 use alloc::string::ToString;
 
-use crate::core::state::ChunkReader;
+use crate::state::ChunkReader;
 
 /// A chip a board carries rather than a board of its own.
 const CHIP: &str = r#"

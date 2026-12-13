@@ -414,7 +414,7 @@ fn unknown_handles_are_errors_not_panics() {
 
 #[test]
 fn clock_errors_convert_into_the_crate_error() {
-    let e: crate::core::Error = ClockError::LcmUnavailable {
+    let e: crate::Error = ClockError::LcmUnavailable {
         domains: alloc::vec!["cpu".to_string(), "ppu".to_string()],
     }
     .into();

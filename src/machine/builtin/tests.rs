@@ -1,6 +1,6 @@
 use super::*;
-use crate::core::props::Value;
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use crate::props::Value;
+use crate::state::{MachineShape, Migrations, StateReader, StateWriter};
 use alloc::string::ToString;
 
 fn ram(size: u64) -> Ram {
@@ -291,11 +291,7 @@ fn window(m: &crate::machine::Machine, at: u64) -> alloc::vec::Vec<u8> {
     (at..at + 0x1000)
         .map(|a| {
             space
-                .read(
-                    a,
-                    crate::core::value::Width::U8,
-                    crate::core::space::MemAttrs::DEFAULT,
-                )
+                .read(a, crate::value::Width::U8, crate::space::MemAttrs::DEFAULT)
                 .unwrap() as u8
         })
         .collect()
@@ -317,8 +313,8 @@ fn a_machine_file_patterns_its_sram_from_the_board_seed() {
     assert_ne!(window(&seeded_board(2), 0), dtcm, "another seed does not");
 
     // A guest store survives a warm reset and not a cold one.
-    let w8 = crate::core::value::Width::U8;
-    let attrs = crate::core::space::MemAttrs::DEFAULT;
+    let w8 = crate::value::Width::U8;
+    let attrs = crate::space::MemAttrs::DEFAULT;
     m.space("bus")
         .unwrap()
         .write(4, w8, u64::from(!dtcm[4]), attrs)

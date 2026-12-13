@@ -1,6 +1,6 @@
 use super::*;
-use crate::core::BusError;
-use crate::core::space::{AccessPurpose, MemOps, Region, RomWrite};
+use crate::BusError;
+use crate::space::{AccessPurpose, MemOps, Region, RomWrite};
 
 const AT: MemAttrs = MemAttrs::DEFAULT;
 
@@ -396,7 +396,7 @@ fn a_seat_is_not_taken_on_memory_the_map_serves() {
 /// the offset is read under the guard at each access, never copied out.
 #[test]
 fn a_seat_on_a_banked_window_follows_every_rebase() {
-    use crate::core::space::RegionRef;
+    use crate::space::RegionRef;
     let bytes: alloc::vec::Vec<u8> = (0..4u8)
         .flat_map(|bank| ::core::iter::repeat_n(bank, 0x100))
         .collect();
@@ -436,7 +436,7 @@ fn a_seat_on_a_banked_window_follows_every_rebase() {
 /// afterwards, and a debug store leaves it alone.
 #[test]
 fn a_store_through_a_seat_breaks_a_reservation_and_a_debug_one_does_not() {
-    use crate::core::space::MonitorSlot;
+    use crate::space::MonitorSlot;
     let (space, devs, _) = seated();
     let slot = MonitorSlot::new(Arc::clone(&space), 4).unwrap();
     let mut cache = AccessCache::new();

@@ -58,12 +58,12 @@ pub enum Error {
     Accel(String),
     /// A processor is spinning on a load whose value never changes, and the
     /// run was asked to stop when that happens
-    /// ([`spin::Detector::set_stops_the_run`](crate::core::spin::Detector::set_stops_the_run)).
+    /// ([`spin::Detector::set_stops_the_run`](crate::spin::Detector::set_stops_the_run)).
     ///
     /// Carries the finding itself rather than a rendered sentence, because the
     /// caller is usually a test and a test wants the program counter as a
     /// number. [`Display`](fmt::Display) renders it the way a person reads it.
-    Spin(crate::core::trace::Event),
+    Spin(crate::trace::Event),
     /// The operation is not implemented in this build yet.
     ///
     /// Distinct from an error: it means "rsemu has not got here", not "you did
@@ -90,7 +90,7 @@ pub enum BusError {
     /// the address is real and that the fault is about *terms*, so it can
     /// resolve it — break the sharing, widen the permission — and reissue.
     /// Conflated with "bad width" there is nothing to act on. See
-    /// [`Perms`](crate::core::space::Perms).
+    /// [`Perms`](crate::space::Perms).
     Protected,
     /// The target is busy; the access may be retried.
     ///

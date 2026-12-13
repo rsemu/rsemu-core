@@ -103,7 +103,7 @@
 //! written at realize time and read on an interrupt) is a leaf-ranked
 //! `core::sync::Mutex`.
 
-use crate::core::sync::Mutex;
+use crate::sync::Mutex;
 use ::core::fmt;
 use ::core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use alloc::boxed::Box;
@@ -561,7 +561,7 @@ pub trait WireSink: Send + Sync {
     /// `None`, the default, is every sink that has not said: a driver asking
     /// must then assume the sink sees each level at the instant it is driven.
     /// The one asker today is a wired SPI master deciding whether its edges
-    /// may be delivered a frame at a time ([`crate::bus::spi`], *Frame-level
+    /// may be delivered a frame at a time ([`rsemu_bus::spi`](https://docs.rs/rsemu-bus/latest/rsemu_bus/spi/), *Frame-level
     /// delivery*) — which it may only when every sink on its nets is one of
     /// the fabric's own slave pins, and `Any` is how it recognises them
     /// without `core` learning what an SPI bus is.
@@ -585,8 +585,8 @@ pub trait WireSink: Send + Sync {
 /// bookkeeping wrong.
 ///
 /// So the acknowledge travels with the net rather than through a device handle:
-/// the driving device offers one with [`Device::int_ack`](crate::core::device::Device::int_ack), the realizer hands
-/// it to every sink on that net with [`Device::attach_int_ack`](crate::core::device::Device::attach_int_ack), and the sink
+/// the driving device offers one with [`Device::int_ack`](crate::device::Device::int_ack), the realizer hands
+/// it to every sink on that net with [`Device::attach_int_ack`](crate::device::Device::attach_int_ack), and the sink
 /// keeps a [`Weak`] reference — the machine owns devices and
 /// a wire merely refers to them (§4.3's weak edge), so a CPU holding its
 /// controller alive would be a cycle nothing could drop.
@@ -890,9 +890,9 @@ impl IntAckHandlers {
 ///
 /// Wired exactly as [`IntAck`] is, and for the same reasons: the controller
 /// offers one on the pin it drives with
-/// [`Device::local_controller`](crate::core::device::Device::local_controller),
+/// [`Device::local_controller`](crate::device::Device::local_controller),
 /// the realizer hands it to every sink on that net with
-/// [`Device::attach_local_controller`](crate::core::device::Device::attach_local_controller),
+/// [`Device::attach_local_controller`](crate::device::Device::attach_local_controller),
 /// and the processor keeps a [`Weak`] reference, because the machine owns
 /// devices and a wire merely refers to them (§4.3's weak edge).
 pub trait LocalController: Send + Sync + fmt::Debug {
@@ -1057,7 +1057,7 @@ impl Default for Notice {
 /// `DRQ` is a wire and carries a level, but the transfer that level asks for
 /// moves *bytes* between the controller and the peripheral, over `DACK` and
 /// `IOR`/`IOW` — and a wire cannot carry a byte. So the peripheral offers this
-/// on its `DRQ` pin with [`Device::dma_peripheral`](crate::core::Device::dma_peripheral), and the controller, which is
+/// on its `DRQ` pin with [`Device::dma_peripheral`](crate::Device::dma_peripheral), and the controller, which is
 /// the sink on that net, is handed it by the realizer.
 ///
 /// The same shape as [`IntAck`] and for the same reason: the interesting half

@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::clock::Rational;
+use crate::clock::Rational;
 
 fn assert_send_sync<T: Send + Sync>() {}
 
@@ -4760,7 +4760,7 @@ fn an_access_reads_the_value_the_device_had_at_that_very_tick() {
 
 #[test]
 fn catch_up_takes_nothing_a_bus_access_may_not_nest_under() {
-    use crate::core::sync::{self, LockRank};
+    use crate::sync::{self, LockRank};
 
     let (mut sched, cpu, ppu) = nes_scheduler();
     let dev = sched.add_lazy_device(ppu, Box::new(Ppu::default()));

@@ -35,7 +35,7 @@
 //! | Changing a medium mid-run | **covered by construction, not by a channel.** `dev::medium::Removable` lets a host swap a disk, disc or card in a machine that has already been built, and the monitor console's `insert`/`eject` are the only callers. They run **between scheduling rounds, with the machine stopped**, so the instant of a swap is the instant the session's previous `run` ended, and a script replayed from the top swaps at the same virtual time every run without anything being logged — `a_swap_at_a_fixed_instant_reaches_one_hash` asserts it. A channel here would carry a *file path*, and re-reading it at replay would recover nothing the row below has not already lost. What is **not** covered is the same thing that row names: which bytes were in the file. A front end that wanted to swap from another thread while the guest runs would be the case that needs a channel, and that is precisely why no such caller exists — `Removable`'s docs say so rather than leaving it to be discovered |
 //! | A debugger writing guest state | **not covered** — `host::gdb` lets a TCP peer set registers and memory mid-run. It is a deliberate power rather than an oversight, but a session debugged and recorded at once is not replayable and nothing says so. `rsemu run --gdb` also pumps the console straight into the port between the debugger's turns, so those keystrokes miss the seam even though the board was sealed |
 //! | Constructor interception | **not covered** — `Bindings::replace` swaps a class for another at build time, which is how `accel` substitutes a KVM core. A build-time door parallel to the host-object table, and the reason an accelerated board is out of scope for replay twice over |
-//! | A frontend pressing a *captured* device | **covered sideways.** `host::input::MouseSink` reaches a concrete `HidMouse` out of a [`Captured`](crate::core::hosts::Captured) table and pushes reports into it. What it pushes is recorded — on `input:vnc`, the frontend's channel — but the capture table itself is a `HostKind::rendezvous` and the seal does not check it, so a *different* host doing the same thing without posting first would not be caught |
+//! | A frontend pressing a *captured* device | **covered sideways.** `host::input::MouseSink` reaches a concrete `HidMouse` out of a [`Captured`](crate::hosts::Captured) table and pushes reports into it. What it pushes is recorded — on `input:vnc`, the frontend's channel — but the capture table itself is a `HostKind::rendezvous` and the seal does not check it, so a *different* host doing the same thing without posting first would not be caught |
 //! | Thread interleaving under `parallel` | **cannot go through here**, which is why replay is deterministic-mode only — see below |
 //!
 //! # The chokepoint is the host-object table, not the device
@@ -43,23 +43,23 @@
 //! The obvious design is a `Device` trait method, and it is the wrong one: a
 //! device that wants to cheat simply does not call it and nothing notices. The
 //! useful observation is that **every door a *device* has onto the host is
-//! [`HostObjects`](crate::core::hosts::HostObjects)** — the doors that are not
+//! [`HostObjects`](crate::hosts::HostObjects)** — the doors that are not
 //! are the frontend's, the debugger's and the embedder's, which the table above
 //! lists and none of which a device can reach:
 //!
 //! * a character port is opened by name through it;
 //! * a pad table is opened by name through it — including the Game Boy's and
 //!   the Master System's, which reached the host through a
-//!   [`Captured`](crate::core::hosts::Captured) table until they were converted
+//!   [`Captured`](crate::hosts::Captured) table until they were converted
 //!   and now open a named `pad:` object like everything else;
 //! * a NIC's port is opened by name through it;
 //! * and even the remaining *capture* users go through it — a host that wants
 //!   a concrete `Arc<NesPpu>` to draw from can only obtain one out of a
 //!   `Captured` table, which is itself a host object under
-//!   [`HostKind::CAPTURE`](crate::core::hosts::HostKind::CAPTURE).
+//!   [`HostKind::CAPTURE`](crate::hosts::HostKind::CAPTURE).
 //!
 //! So enforcement is a property of that table rather than of each device.
-//! [`HostObjects::seal`](crate::core::hosts::HostObjects::seal) puts a recorder
+//! [`HostObjects::seal`](crate::hosts::HostObjects::seal) puts a recorder
 //! in front of it, at *build* time, before the machine has executed an
 //! instruction: every input door the board opened is wired to the recorder, and
 //! one that cannot be — because nothing says where its payloads go — is
@@ -110,10 +110,10 @@
 //! default is the strict one**, so a kind whose author has not thought about
 //! this stops a recorded build instead of quietly missing from the log.
 //!
-//! [`HostKind::new`]: crate::core::hosts::HostKind::new
-//! [`HostKind::door`]: crate::core::hosts::HostKind::door
-//! [`HostKind::rendezvous`]: crate::core::hosts::HostKind::rendezvous
-//! [`HostKind::pulled`]: crate::core::hosts::HostKind::pulled
+//! [`HostKind::new`]: crate::hosts::HostKind::new
+//! [`HostKind::door`]: crate::hosts::HostKind::door
+//! [`HostKind::rendezvous`]: crate::hosts::HostKind::rendezvous
+//! [`HostKind::pulled`]: crate::hosts::HostKind::pulled
 //!
 //! With that, `machine::realize` seals. Given a
 //! [`RealizeOptions::recorder`](crate::machine::RealizeOptions::recorder) it
@@ -152,7 +152,7 @@
 //!
 //! "The round's own" instant is where the machine's timeline stands at that
 //! top — where the last round that executed ended
-//! ([`Scheduler::frontier`](crate::core::sched::Scheduler::frontier)) — and not
+//! ([`Scheduler::frontier`](crate::sched::Scheduler::frontier)) — and not
 //! virtual time, which a round declined at a caller's deadline moves with
 //! nothing executed. Only the first top on each frontier drains.
 //! `Machine::pump_inputs` has the argument; `tests/stm32l4_replay.rs` is the
@@ -181,7 +181,7 @@
 //!
 //! # Replay is deterministic-mode only, and that is structural
 //!
-//! [`ThreadingMode::Parallel`](crate::core::sched::ThreadingMode::Parallel)
+//! [`ThreadingMode::Parallel`](crate::sched::ThreadingMode::Parallel)
 //! joins every job before a round returns, which is a real rendezvous — the
 //! *round boundaries* are reproducible under it. They are not what makes a run
 //! reproducible. Inside a round, two CPU threads interleave their accesses to
@@ -199,7 +199,7 @@
 //!
 //! # There is a second seam, and it is a different shape on purpose
 //!
-//! [`usermode::journal`](crate::usermode::journal) is also called "the
+//! [`usermode::journal`](https://docs.rs/rsemu-usermode/latest/rsemu_usermode/journal/) is also called "the
 //! record/replay seam" in its own documentation, and it is not this one. The
 //! difference is direction, and it is real:
 //!
@@ -259,7 +259,7 @@
 //! boundary and nothing checks that it did. What it gains is the file format,
 //! the shape check, the rewind hook, and the seal.
 //!
-//! [`dev::net::link::ports`](crate::dev::net::link::ports) is the worked
+//! [`dev::net::link::ports`](https://docs.rs/rsemu-dev-platform/latest/rsemu_dev_platform/net/link/ports/) is the worked
 //! example. Its `NetPort` had grown a `Vec<(tick, frame)>` of its own; the log
 //! is gone, the receive path is untouched, and the wiring is three lines:
 //!
@@ -286,11 +286,11 @@
 //! Four things, and only the first two are about this module:
 //!
 //! 1. **Open the host object through
-//!    [`HostObjects`](crate::core::hosts::HostObjects)** — which a device does
+//!    [`HostObjects`](crate::hosts::HostObjects)** — which a device does
 //!    already, through `Props::host`, or it has no way to reach the host at all.
 //! 2. **Ship a `channel()` and a `sink()` beside the `open()`**, in the same
 //!    module, and declare the kind with
-//!    [`HostKind::door`](crate::core::hosts::HostKind::door) so the table can
+//!    [`HostKind::door`](crate::hosts::HostKind::door) so the table can
 //!    reach the `sink()` through the erased handle it holds. This is the step
 //!    that got skipped — `chardev` and the NES pad each had an `open()` and no
 //!    pair, and the section above claimed otherwise about one of them — and it
@@ -320,7 +320,7 @@
 //! and carry the machine's
 //! [`MachineShape`] so a recording replayed
 //! into a different board fails with a
-//! [`ShapeDiff`](crate::core::state::ShapeDiff) rather than by injecting
+//! [`ShapeDiff`](crate::state::ShapeDiff) rather than by injecting
 //! keystrokes into whatever device happens to answer to that name. The reader
 //! never panics, never allocates against a claimed count, and enforces the one
 //! canonical ordering it writes, exactly as the snapshot reader does. `fuzz/`
@@ -419,18 +419,18 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::clock::GlobalTime;
-use crate::core::error::{Error, Result};
-use crate::core::hosts::HostKind;
-use crate::core::state::{MachineShape, Sink, SliceSource, Source};
-use crate::core::sync::{LockRank, Mutex};
+use crate::clock::GlobalTime;
+use crate::error::{Error, Result};
+use crate::hosts::HostKind;
+use crate::state::{MachineShape, Sink, SliceSource, Source};
+use crate::sync::{LockRank, Mutex};
 
 /// Magic at the start of every recording.
 const MAGIC: [u8; 8] = *b"RSEMURPL";
 
 /// The recording container format version.
 ///
-/// Independent of [`FORMAT_VERSION`](crate::core::state::FORMAT_VERSION): a
+/// Independent of [`FORMAT_VERSION`](crate::state::FORMAT_VERSION): a
 /// recording embeds a snapshot's *shape* but none of its chunks, so the two
 /// framings change for different reasons.
 pub const LOG_FORMAT_VERSION: u32 = 1;
@@ -462,7 +462,7 @@ fn log_error(message: String) -> Error {
 /// One stream of non-deterministic input, named the way the host names it.
 ///
 /// A `(kind, name)` pair — the same pair
-/// [`HostObjects`](crate::core::hosts::HostObjects) files objects under, which
+/// [`HostObjects`](crate::hosts::HostObjects) files objects under, which
 /// is what lets the table check a channel against the recorder without either
 /// side knowing what the other's objects are. `chardev:console` is the Apple
 /// 1's keyboard, `pad:player1` is a NES controller, `net:eth0` is a NIC's
@@ -971,7 +971,7 @@ impl Recorder {
     /// public for a caller that wants the list closed sooner.
     ///
     /// Deliberately *not* done by
-    /// [`HostObjects::seal`](crate::core::hosts::HostObjects::seal), which it
+    /// [`HostObjects::seal`](crate::hosts::HostObjects::seal), which it
     /// used to be. A frontend that draws the machine cannot exist until the
     /// machine does, so its channel is registered after the build — and
     /// `machine::realize` seals the table during the build.
@@ -1163,7 +1163,7 @@ impl Recorder {
     /// top that drains the recorder there still to come, which is what a
     /// snapshot taken between two rounds is. One taken after a round that
     /// ended early behind `at` is the other case
-    /// ([`Scheduler::reached`](crate::core::sched::Scheduler::reached)): that
+    /// ([`Scheduler::reached`](crate::sched::Scheduler::reached)): that
     /// round's top drained the recorder at `at` and then executed, so the
     /// events stamped `at` are in the state the snapshot holds, and delivering
     /// them again — or, recording, dropping them from the log — would make

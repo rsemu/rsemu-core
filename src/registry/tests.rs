@@ -1,6 +1,6 @@
 use super::*;
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind};
-use crate::core::props::{Props, Value};
+use crate::device::{Device, DeviceClass, RealizeCtx, ResetKind};
+use crate::props::{Props, Value};
 
 #[derive(Debug)]
 struct Dummy;

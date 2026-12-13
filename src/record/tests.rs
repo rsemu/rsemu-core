@@ -2,8 +2,8 @@
 //! refusals, and the host-object seal.
 
 use super::*;
-use crate::core::hosts::{HostKind, HostObjects};
-use crate::core::state::MachineShape;
+use crate::hosts::{HostKind, HostObjects};
+use crate::state::MachineShape;
 use alloc::vec;
 
 /// A sink that keeps everything, so a test can assert on order as well as

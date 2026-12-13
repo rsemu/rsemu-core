@@ -1,7 +1,7 @@
 use super::*;
-use crate::core::error::BusError;
-use crate::core::space::RamStore;
-use crate::core::sync::{LockRank, Mutex};
+use crate::error::BusError;
+use crate::space::RamStore;
+use crate::sync::{LockRank, Mutex};
 use alloc::vec::Vec;
 
 /// A register file of one word.

@@ -7,7 +7,7 @@
 //! lock that needs a clock nobody wired, a `CYCCNT` that reads zero — and the
 //! bit never sets, so the loop never ends. rsemu already reports the
 //! neighbouring failures: an access to an address nothing is mapped at goes
-//! through [`UnassignedPolicy::LOG`](crate::core::space::UnassignedPolicy), and
+//! through [`UnassignedPolicy::LOG`](crate::space::UnassignedPolicy), and
 //! a machine that cannot advance virtual time at all is refused by
 //! `Machine::run_until`. Neither says anything here, because the address *is*
 //! mapped, something *does* answer, and virtual time advances perfectly well.
@@ -72,7 +72,7 @@
 //! reproduce it.
 //!
 //! **Run-time arming rather than a Cargo feature**, unlike
-//! [`crate::core::trace`]'s counters. The person this exists for is bringing a
+//! [`crate::trace`]'s counters. The person this exists for is bringing a
 //! board up and does not yet know they will need it, so a build they have to
 //! redo is a build they will not have; and `core/` is never feature-gated in
 //! any case. Under two instructions per load is what makes that affordable.
@@ -91,15 +91,15 @@
 //! processor, so even [`ThreadingMode::Parallel`], where two cores genuinely
 //! run at once, produces one order.
 //!
-//! [`ThreadingMode::Parallel`]: crate::core::sched::ThreadingMode
+//! [`ThreadingMode::Parallel`]: crate::sched::ThreadingMode
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::space::{AddressSpace, Mapping, Region, RequesterId};
-use crate::core::sync::{AtomicBool, AtomicU32, LockRank, Mutex, Ordering};
-use crate::core::trace::{Event, EventKind};
+use crate::space::{AddressSpace, Mapping, Region, RequesterId};
+use crate::sync::{AtomicBool, AtomicU32, LockRank, Mutex, Ordering};
+use crate::trace::{Event, EventKind};
 
 /// A streak length that no ordinary loop reaches and a stuck one reaches
 /// quickly.
@@ -138,7 +138,7 @@ const MAX_DEPTH: u32 = 64;
 ///
 /// One per machine, held behind an [`Arc`] that each core keeps beside its
 /// address space — which is the right place for it for the reason
-/// [`Device::export`](crate::core::device::Device::export) gives about handles
+/// [`Device::export`](crate::device::Device::export) gives about handles
 /// generally: it is wiring, not guest state, so it survives a reset and is
 /// never serialized.
 #[derive(Debug)]
@@ -149,7 +149,7 @@ pub struct Detector {
     /// every target `core::sync` supports, `core/` is never feature-gated, and
     /// a threshold above four billion loads is not a threshold anybody wants.
     ///
-    /// [`AtomicU64`]: crate::core::sync::AtomicU64
+    /// [`AtomicU64`]: crate::sync::AtomicU64
     threshold: AtomicU32,
     /// Whether a report should end the run rather than only be recorded.
     stop: AtomicBool,
@@ -217,7 +217,7 @@ impl Detector {
     ///
     /// With this set, `Machine::run_until` and everything built on it stop at
     /// the end of the round a report landed in and return
-    /// [`Error::Spin`](crate::core::Error::Spin). That is what turns a CI test
+    /// [`Error::Spin`](crate::Error::Spin). That is what turns a CI test
     /// that would have hung into one that fails in seconds, naming the loop.
     #[must_use]
     pub fn stops_the_run(&self) -> bool {
@@ -245,7 +245,7 @@ impl Detector {
     /// Everything found so far, stably sorted by processor.
     ///
     /// The sort is what makes this deterministic under
-    /// [`ThreadingMode::Parallel`](crate::core::sched::ThreadingMode): each
+    /// [`ThreadingMode::Parallel`](crate::sched::ThreadingMode): each
     /// core appends its own findings in its own deterministic order, and
     /// grouping by core is the only thing an interleaving could have disturbed.
     #[must_use]

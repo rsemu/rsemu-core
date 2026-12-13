@@ -24,7 +24,7 @@
 //!
 //! A `HostObjects` belongs to **one build**. It hangs off
 //! [`RealizeOptions`](crate::machine::RealizeOptions), reaches a device through
-//! [`Props::host`](crate::core::props::Props::host), and is reachable
+//! [`Props::host`](crate::props::Props::host), and is reachable
 //! afterwards by whoever owns the options. Two builds means two tables means
 //! two of everything, by construction rather than by convention.
 //!
@@ -41,7 +41,7 @@
 //! register access, in exchange for nothing.
 //!
 //! *Announcing yourself* into a table others read is the opposite case and does
-//! belong in realize: see [`dev::riscv::dt`](crate::dev::riscv::dt), which
+//! belong in realize: see [`dev::riscv::dt`](https://docs.rs/rsemu-dev-platform/latest/rsemu_dev_platform/riscv/dt/), which
 //! publishes a device-tree describer from `Device::realize`.
 //!
 //! # The table is also where the record/replay seam is enforced
@@ -50,7 +50,7 @@
 //! every object against a recorder's registered channels is checking every
 //! non-deterministic input a device can take, once, in one place, rather than
 //! trusting each device to declare its own. [`HostObjects::seal`] is that check
-//! and [`core::record`](crate::core::record) argues why it belongs here.
+//! and [`core::record`](crate::record) argues why it belongs here.
 //!
 //! Not every entry is such a door, which is the thing that kept the check
 //! switched off. A PCI fabric, a drive bay and an APIC bus are filed here too,
@@ -78,9 +78,9 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::error::{Error, Result};
-use crate::core::record::{Channel, InputSink, Recorder};
-use crate::core::sync::{LockRank, Mutex};
+use crate::error::{Error, Result};
+use crate::record::{Channel, InputSink, Recorder};
+use crate::sync::{LockRank, Mutex};
 
 /// What sort of host object a name refers to.
 ///
@@ -263,7 +263,7 @@ impl HostKind {
     /// into a machine, but the guest asks for a sector when it wants one rather
     /// than receiving it at an instant. What that needs is an identity check on
     /// the image — `dev::medium`'s `Snapshot::Reference` — not a channel. A
-    /// sealed table passes it, and [`core::record`](crate::core::record)'s
+    /// sealed table passes it, and [`core::record`](crate::record)'s
     /// table of what is covered still lists it as a hole, which it is.
     #[must_use]
     pub const fn pulled(name: &'static str) -> HostKind {
@@ -322,7 +322,7 @@ pub struct HostObjects {
 /// What a table does about host objects the record/replay seam does not know.
 ///
 /// The enforcement `CLAUDE.md`'s determinism rule needs and could not have
-/// before [`record`](crate::core::record) existed. A host object is the only
+/// before [`record`](crate::record) existed. A host object is the only
 /// door from the host into a machine — a character port, a pad, a NIC's port,
 /// and even the [`Captured`] table a host uses to reach a concrete device — so
 /// checking every object against a recorder's registered channels is checking
@@ -498,13 +498,13 @@ impl HostObjects {
     /// are used; `tests/record_replay.rs` has each.
     ///
     /// The recorder is *not* sealed here. Its channel list closes at the first
-    /// [`Recorder::deliver`](crate::core::record::Recorder::deliver), which is
+    /// [`Recorder::deliver`](crate::record::Recorder::deliver), which is
     /// the moment [`Recorder::register`]'s own reason bites — a channel added
     /// after the machine has run would silently have missed everything before
     /// it — and it leaves room for a frontend that can only be built once the
     /// machine it draws exists.
     ///
-    /// [`Recorder::register`]: crate::core::record::Recorder::register
+    /// [`Recorder::register`]: crate::record::Recorder::register
     ///
     /// # Errors
     ///

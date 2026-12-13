@@ -18,7 +18,7 @@
 //! (did you mean `clock`?)" — and this module's job is to attach a span to
 //! them, not to write them again.
 //!
-//! [`core::props`]: crate::core::props
+//! [`core::props`]: crate::props
 //!
 //! # Where the class descriptions come from
 //!
@@ -55,12 +55,12 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::core::props::{Props, Value, ValueKind, check_enum, check_range};
-use crate::core::wire::Pull;
 use crate::machine::builtin::Rail;
 use crate::machine::diag::Diagnostic;
 use crate::machine::resolver::{MapTarget, ObjectId, PropSpans, Resolved, SpaceId};
 use crate::machine::span::Span;
+use crate::props::{Props, Value, ValueKind, check_enum, check_range};
+use crate::wire::Pull;
 
 // ---------------------------------------------------------------------------
 // Class descriptions
@@ -174,7 +174,7 @@ fn parse_index(port: &str, prefix: &str) -> Option<u32> {
 /// The index a banked pin named `port` carries, if it is one of `prefix`'s.
 ///
 /// The counterpart of [`PortSchema::bank`] for a device's own
-/// [`Device::sink`](crate::core::Device::sink): the schema says which
+/// [`Device::sink`](crate::Device::sink): the schema says which
 /// spellings exist and this says what one of them means, so the two cannot
 /// drift apart in how they parse.
 #[must_use]
@@ -558,7 +558,7 @@ pub fn validate(
 /// short — a push-pull stage, or the other rail — or a driver that can never
 /// change what the net is at. Either way the machine file has said something
 /// it did not mean, and saying so here, with both statements pointed at, beats
-/// a [`Wire::contention`](crate::core::wire::Wire::contention) count nobody
+/// a [`Wire::contention`](crate::wire::Wire::contention) count nobody
 /// reads. `wire gnd -> a.in` written twice, or into two pins of one net, is the
 /// same tie and is fine.
 ///
@@ -1019,7 +1019,7 @@ fn check_kind(value: &Value, kind: ValueKind, name: &str) -> Result<(), String> 
         // exactly what a well-formed file has here.
         ValueKind::Media => match value {
             Value::Str(_) | Value::Media(_) => Ok(()),
-            other => Err(crate::core::Error::Property(format!(
+            other => Err(crate::Error::Property(format!(
                 "property `{name}`: expected the name of a media slot, found {} {other}",
                 other.kind()
             ))),

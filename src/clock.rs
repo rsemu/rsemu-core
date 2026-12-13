@@ -69,7 +69,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
+use crate::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
 
 // ---------------------------------------------------------------------------
 // small integer helpers
@@ -514,7 +514,7 @@ impl fmt::Display for ClockError {
 #[cfg(feature = "std")]
 impl std::error::Error for ClockError {}
 
-impl From<ClockError> for crate::core::Error {
+impl From<ClockError> for crate::Error {
     /// Clock failures surface as configuration errors.
     ///
     /// `core::Error` has no `Clock` variant yet — it is `#[non_exhaustive]` and
@@ -522,7 +522,7 @@ impl From<ClockError> for crate::core::Error {
     /// message survives either way, and it is the message that names the
     /// domains.
     fn from(e: ClockError) -> Self {
-        crate::core::Error::Config {
+        crate::Error::Config {
             at: String::from("clock"),
             message: e.to_string(),
         }

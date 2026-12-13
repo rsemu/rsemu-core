@@ -330,8 +330,8 @@
 //! state hash target-dependent.
 
 use super::attrs::MemResult;
-use crate::core::error::{BusError, Error, Result};
-use crate::core::value::{Endian, Width};
+use crate::error::{BusError, Error, Result};
+use crate::value::{Endian, Width};
 use ::core::fmt;
 use ::core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use alloc::format;

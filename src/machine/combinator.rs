@@ -55,14 +55,14 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
-use crate::core::error::{Error, Result};
-use crate::core::props::{Props, ValueKind};
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{LockRank, Mutex};
-use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
+use crate::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
+use crate::error::{Error, Result};
 use crate::machine::realize::{Bindings, Instance};
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
+use crate::props::{Props, ValueKind};
+use crate::state::{ChunkReader, ChunkWriter, Sink, Source};
+use crate::sync::{LockRank, Mutex};
+use crate::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 
 /// The class name for an inverter.
 const NOT_CLASS_NAME: &str = "wire.not";
@@ -612,7 +612,7 @@ pub static EDGE_CLASS: DeviceClass = DeviceClass {
 /// # Errors
 ///
 /// [`Error::Config`] if something already claimed one of the names.
-pub fn register(registry: &mut crate::core::registry::Registry) -> Result<()> {
+pub fn register(registry: &mut crate::registry::Registry) -> Result<()> {
     registry.add(&NOT_CLASS)?;
     registry.add(&AND_CLASS)?;
     registry.add(&OR_CLASS)?;

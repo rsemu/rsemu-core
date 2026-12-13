@@ -70,7 +70,7 @@
 //! notion of a half-executed instruction — it needs the consumer's own record
 //! of what it was in the middle of doing, which is the consumer's to keep.
 
-use crate::core::sched::{Budget, Consumed};
+use crate::sched::{Budget, Consumed};
 
 /// Why a core stopped before its budget ran out.
 ///
@@ -129,7 +129,7 @@ impl ExitReason {
     ///
     /// Reserved for the accel backends. An interpreter never raises it,
     /// because an interpreter reaches
-    /// [`AddressSpace`](crate::core::space::AddressSpace) directly.
+    /// [`AddressSpace`](crate::space::AddressSpace) directly.
     pub const MMIO: ExitReason = ExitReason(5);
 
     /// The guest asked its execution environment to stop — §10's
@@ -362,7 +362,7 @@ pub struct Run {
     /// machine scheduler and by a level-3 run loop without two accounting
     /// schemes.
     ///
-    /// [`Runnable::run`]: crate::core::sched::Runnable::run
+    /// [`Runnable::run`]: crate::sched::Runnable::run
     pub consumed: Consumed,
     /// Why it stopped, or `None` if it simply ran out of budget.
     ///
@@ -419,8 +419,8 @@ impl Run {
 /// [`Device::save`] into a chunk and [`Device::load`] into a fresh core, which
 /// already exists, is already versioned, and is already round-trip tested.
 ///
-/// [`Device::save`]: crate::core::device::Device::save
-/// [`Device::load`]: crate::core::device::Device::load
+/// [`Device::save`]: crate::device::Device::save
+/// [`Device::load`]: crate::device::Device::load
 ///
 /// `Send + Sync + Debug`, and every method takes `&self`, like the rest of the
 /// device-facing surface: a core is shared and holds its state behind interior
@@ -444,7 +444,7 @@ pub trait ExitingCore: Send + Sync + ::core::fmt::Debug {
     /// Consuming less than the budget without exiting is legitimate — the same
     /// contract [`Runnable::run`] has. Consuming *more* is a bug.
     ///
-    /// [`Runnable::run`]: crate::core::sched::Runnable::run
+    /// [`Runnable::run`]: crate::sched::Runnable::run
     fn run_to_exit(&self, budget: Budget) -> Run;
 
     /// Where the core will resume.

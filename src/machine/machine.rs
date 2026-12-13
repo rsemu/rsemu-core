@@ -11,7 +11,7 @@
 //! `std::thread` or the host clock: rate control takes a [`HostClock`]
 //! injected from above the `std` line (invariant 4).
 //!
-//! [`HostClock`]: crate::core::sched::HostClock
+//! [`HostClock`]: crate::sched::HostClock
 //!
 //! # The run loop
 //!
@@ -27,7 +27,7 @@
 //! its own, and every such device is caught up at the boundary. That is the
 //! *scheduled* half of §4.2's sync-on-access; the *sampled* half fires from
 //! inside the device's own `MemOps::read`, through a
-//! [`LazyHandle`](crate::core::sched::LazyHandle) the realizer hands it.
+//! [`LazyHandle`](crate::sched::LazyHandle) the realizer hands it.
 //!
 //! [`Machine::run_for`] is **additive** — a span taken whole and the same span
 //! taken in pieces reach the same state (§11.6) — because that bound, and every
@@ -40,11 +40,11 @@
 //!
 //! Which of §4.2's threading modes runs is a `core::sched` concern and the
 //! loop above is the same either way:
-//! [`Deterministic`](crate::core::sched::ThreadingMode::Deterministic) is the
+//! [`Deterministic`](crate::sched::ThreadingMode::Deterministic) is the
 //! mode §4.2 requires for record/replay and for the regression suite,
-//! [`Parallel`](crate::core::sched::ThreadingMode::Parallel) runs one job per
+//! [`Parallel`](crate::sched::ThreadingMode::Parallel) runs one job per
 //! runnable on the task pool and joins them at the round's boundary, and
-//! [`Accel`](crate::core::sched::ThreadingMode::Accel) is that same round with
+//! [`Accel`](crate::sched::ThreadingMode::Accel) is that same round with
 //! its elapsed time read off the host clock instead.
 //!
 //! *Which* one a machine gets is settled in `realize`, and there are three
@@ -90,22 +90,22 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::clock::{ClockForest, DomainId, GlobalTime, OscillatorId, RateRequest};
-use crate::core::device::{Deferred, Device, DeviceClass, ExportId, ResetKind};
-use crate::core::entropy::EntropyMeter;
-use crate::core::error::{Error, Result};
-use crate::core::nvram::BatteryRam;
-use crate::core::record::{Mode, Recorder};
-use crate::core::sched::{
+use crate::clock::{ClockForest, DomainId, GlobalTime, OscillatorId, RateRequest};
+use crate::device::{Deferred, Device, DeviceClass, ExportId, ResetKind};
+use crate::entropy::EntropyMeter;
+use crate::error::{Error, Result};
+use crate::machine::builtin::Rail;
+use crate::machine::realize::Instance;
+use crate::nvram::BatteryRam;
+use crate::record::{Mode, Recorder};
+use crate::sched::{
     Budget, Consumed, Event, EventId, EventTarget, HostClock, LazyDevice, LazyId, QuantumReport,
     Runnable, RunnableId, Scheduler, SchedulerSnapshot,
 };
-use crate::core::space::{AddressSpace, RequesterId};
-use crate::core::spin::Detector as SpinDetector;
-use crate::core::state::{MachineShape, Migrations, Sink, Source, StateReader, StateWriter};
-use crate::core::wire::{Drive, Wire, WireId};
-use crate::machine::builtin::Rail;
-use crate::machine::realize::Instance;
+use crate::space::{AddressSpace, RequesterId};
+use crate::spin::Detector as SpinDetector;
+use crate::state::{MachineShape, Migrations, Sink, Source, StateReader, StateWriter};
+use crate::wire::{Drive, Wire, WireId};
 
 /// The snapshot chunk holding the oscillator forest's tick counters.
 pub const CLOCK_PATH: &str = "/clock";
@@ -312,7 +312,7 @@ impl Runnable for RunAdapter {
 /// The `&mut` is not wasted. The scheduler takes the box *out* of its slot for
 /// the duration of the call (`core::sched`), so the exclusive borrow is what
 /// makes a device that re-enters its own catch-up get
-/// [`SchedError::LazyDeviceBusy`](crate::core::sched::SchedError::LazyDeviceBusy)
+/// [`SchedError::LazyDeviceBusy`](crate::sched::SchedError::LazyDeviceBusy)
 /// rather than a deadlock.
 pub(crate) struct LazyAdapter {
     inner: Arc<dyn Device>,
@@ -379,7 +379,7 @@ pub struct Machine {
     shape: MachineShape,
     deferred: Deferred,
     /// See [`MachineParts::reset_request`].
-    reset_request: Option<Arc<crate::core::device::MachineReset>>,
+    reset_request: Option<Arc<crate::device::MachineReset>>,
     /// How many resets this machine has carried out because a device asked
     /// ([`Machine::requested_resets`]), and the kind of the last one. An
     /// embedder's bookkeeping, not machine state: in no snapshot, and not in
@@ -434,7 +434,7 @@ pub(crate) struct MachineParts {
     pub(crate) shape: MachineShape,
     pub(crate) deferred: Deferred,
     /// This machine's own reset request, which devices file warm resets on.
-    pub(crate) reset_request: Option<Arc<crate::core::device::MachineReset>>,
+    pub(crate) reset_request: Option<Arc<crate::device::MachineReset>>,
 }
 
 impl Machine {
@@ -508,7 +508,7 @@ impl Machine {
     /// The entropy meter the device at `path` publishes, if there is such a
     /// device and it has a random source.
     ///
-    /// Observation only ([`core::entropy`](crate::core::entropy)): reading it
+    /// Observation only ([`core::entropy`](crate::entropy)): reading it
     /// changes nothing about the run, and it is in no snapshot and not in
     /// [`Machine::state_hash`].
     #[must_use]
@@ -540,7 +540,7 @@ impl Machine {
     /// in declaration order.
     ///
     /// What a front end walks to keep a cartridge's save between runs
-    /// ([`core::nvram`](crate::core::nvram)): read each one when the run ends
+    /// ([`core::nvram`](crate::nvram)): read each one when the run ends
     /// or the contents change, and write the kept bytes back after the build
     /// and before the first instruction. A machine with no battery answers
     /// with an empty list.
@@ -764,7 +764,7 @@ impl Machine {
             }
         }
         // A net that resolves itself has a level of its own — its
-        // [`Pull`](crate::core::wire::Pull) — which no device announces and
+        // [`Pull`](crate::wire::Pull) — which no device announces and
         // which is exactly the level a keypad column or an I²C line idles at
         // while nothing is driving. Announcing drives only move such a net when
         // a driver leaves Hi-Z, so without this the sinks would come up
@@ -799,7 +799,7 @@ impl Machine {
         // registers say" true the moment a caller gets control back.
         self.sched.apply_clock_requests()?;
         self.dispatch(&report)?;
-        crate::core::trace::quantum_report(&report);
+        crate::trace::quantum_report(&report);
         self.take_reset_request();
         Ok(report)
     }
@@ -863,7 +863,7 @@ impl Machine {
     /// How many whole-machine resets a device has asked for and this machine
     /// has carried out — an SoC's reset controller latching a cause, a
     /// supervisor's watchdog, a power controller bringing the supply back
-    /// ([`MachineReset`](crate::core::device::MachineReset)).
+    /// ([`MachineReset`](crate::device::MachineReset)).
     ///
     /// The request is taken at a quantum boundary *inside*
     /// [`run_for`](Machine::run_for), so a caller whose one call spans many
@@ -898,7 +898,7 @@ impl Machine {
     /// was made on and no other, whatever options the two were built from.
     /// `None` only for a machine assembled without the realizer.
     #[must_use]
-    pub fn reset_request(&self) -> Option<&Arc<crate::core::device::MachineReset>> {
+    pub fn reset_request(&self) -> Option<&Arc<crate::device::MachineReset>> {
         self.reset_request.as_ref()
     }
 
@@ -922,7 +922,7 @@ impl Machine {
             // before reading the report when nothing is tracing, and is deleted
             // outright in a build without the `trace` feature, so this loop is
             // unchanged for everybody who is not asking a question.
-            crate::core::trace::quantum_report(&report);
+            crate::trace::quantum_report(&report);
             // The same boundary `run_quantum` honours a board reset at: a run
             // driven by `run_until`/`run_for` -- the CLI's, a frontend's --
             // must reboot when the board says so too.
@@ -973,7 +973,7 @@ impl Machine {
     /// its value changing, and report it (`core::spin`).
     ///
     /// Returns the detector, which is where the findings go and what
-    /// [`Detector::set_stops_the_run`](crate::core::spin::Detector::set_stops_the_run)
+    /// [`Detector::set_stops_the_run`](crate::spin::Detector::set_stops_the_run)
     /// is set on. Arming an already-armed machine changes the threshold and
     /// keeps the same detector, its findings and this run's place in them — so
     /// a caller reaching for this to *adjust* a threshold mid-run neither loses
@@ -1180,7 +1180,7 @@ impl Machine {
     /// see [`Machine::migrations`]). A catalog build carries every step the
     /// classes in this build register, so a save state an earlier build wrote
     /// loads here with nothing for the caller to arrange. That is the point:
-    /// the load path with users on it is `rsemu_load` in `crate::wasm`, behind
+    /// the load path with users on it is `rsemu_load` in `rsemu::wasm`, behind
     /// a button in `web/src/session.js`, and it calls this.
     ///
     /// A chunk already at this build's version costs nothing;
@@ -1349,9 +1349,9 @@ impl Machine {
     /// [`Error::Config`] if the machine is not in a deterministic threading
     /// mode; otherwise as [`Machine::save`].
     ///
-    /// [`ThreadingMode`]: crate::core::sched::ThreadingMode
-    /// [`ThreadingMode::Deterministic`]: crate::core::sched::ThreadingMode::Deterministic
-    /// [`ThreadingMode::Parallel`]: crate::core::sched::ThreadingMode::Parallel
+    /// [`ThreadingMode`]: crate::sched::ThreadingMode
+    /// [`ThreadingMode::Deterministic`]: crate::sched::ThreadingMode::Deterministic
+    /// [`ThreadingMode::Parallel`]: crate::sched::ThreadingMode::Parallel
     pub fn state_hash(&self) -> Result<u64> {
         let mode = self.sched.config().mode;
         if !mode.is_deterministic() {
@@ -1393,7 +1393,7 @@ impl Machine {
     /// stamped with the round's own instant ([`Scheduler::frontier`]), logged
     /// and delivered; in
     /// [`Mode::Replay`] the logged events due at that instant are delivered and
-    /// the host is ignored. [`core::record`](crate::core::record) argues why
+    /// the host is ignored. [`core::record`](crate::record) argues why
     /// delivery has to happen there and nowhere else.
     ///
     /// The machine's [`MachineShape`] is written onto the log, so a recording
@@ -1421,10 +1421,10 @@ impl Machine {
     /// [`Error::Config`] if the machine is not in a deterministic threading
     /// mode.
     ///
-    /// [`Mode::Record`]: crate::core::record::Mode::Record
-    /// [`Mode::Replay`]: crate::core::record::Mode::Replay
-    /// [`ThreadingMode`]: crate::core::sched::ThreadingMode
-    /// [`ThreadingMode::Deterministic`]: crate::core::sched::ThreadingMode::Deterministic
+    /// [`Mode::Record`]: crate::record::Mode::Record
+    /// [`Mode::Replay`]: crate::record::Mode::Replay
+    /// [`ThreadingMode`]: crate::sched::ThreadingMode
+    /// [`ThreadingMode::Deterministic`]: crate::sched::ThreadingMode::Deterministic
     pub fn set_recorder(&mut self, recorder: Arc<Recorder>) -> Result<()> {
         let mode = self.sched.config().mode;
         if !mode.is_deterministic() {
@@ -1526,7 +1526,7 @@ impl Machine {
 
     /// The threading mode this machine runs in (§4.2).
     #[inline]
-    pub fn threading_mode(&self) -> crate::core::sched::ThreadingMode {
+    pub fn threading_mode(&self) -> crate::sched::ThreadingMode {
         self.sched.config().mode
     }
 
@@ -1534,9 +1534,9 @@ impl Machine {
     ///
     /// Clone it to whatever may need the machine quiescent — a host thread
     /// wanting a snapshot, a device that remaps memory from inside its own
-    /// write path. See [`SafePoint`](crate::core::sched::SafePoint).
+    /// write path. See [`SafePoint`](crate::sched::SafePoint).
     #[inline]
-    pub fn safe_point(&self) -> crate::core::sched::SafePoint {
+    pub fn safe_point(&self) -> crate::sched::SafePoint {
         self.sched.safe_point()
     }
 
@@ -1548,9 +1548,9 @@ impl Machine {
     /// needs (§4.7). Under [`ThreadingMode::Deterministic`] it is nearly free
     /// and still correct: there was never anybody else to stop.
     ///
-    /// [`ThreadingMode::Deterministic`]: crate::core::sched::ThreadingMode::Deterministic
+    /// [`ThreadingMode::Deterministic`]: crate::sched::ThreadingMode::Deterministic
     #[must_use = "the world runs again when the guard is dropped"]
-    pub fn stop_the_world(&self) -> crate::core::sched::StopGuard {
+    pub fn stop_the_world(&self) -> crate::sched::StopGuard {
         self.sched.stop_the_world()
     }
 }
@@ -1590,7 +1590,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// the five existed, and a snapshot that ends early reads as one of those.
 ///
 /// The last three are what a clock tree a guest re-rates needs
-/// ([`ClockControl`](crate::core::clock::ClockControl)), and were for a while
+/// ([`ClockControl`](crate::clock::ClockControl)), and were for a while
 /// the three things this chunk did not carry:
 ///
 /// * A domain's **rating** is asked for by a device and kept by the forest,
@@ -1822,7 +1822,7 @@ fn load_clocks<'a>(forest: &mut ClockForest, src: &mut impl Source<'a>) -> Resul
         for _ in 0..src.read_seq_len(24)? {
             let domain = domain_named(src.read_u64()?)?;
             let mul = src.read_u64()?;
-            list.push(crate::core::clock::RateRequest {
+            list.push(crate::clock::RateRequest {
                 domain,
                 mul,
                 div: src.read_u64()?,
@@ -2033,7 +2033,7 @@ fn read_sched<'a>(forest: &ClockForest, src: &mut impl Source<'a>) -> Result<Sav
 /// A *drive*, not a level, since tri-state arrived: "nobody is driving" is not
 /// "everybody is driving low" and a snapshot that flattened the two would bring
 /// a pulled-up net back at the wrong rail. The encoding is
-/// [`Drive::code`](crate::core::wire::Drive::code), whose `0` and `1` are still
+/// [`Drive::code`](crate::wire::Drive::code), whose `0` and `1` are still
 /// `Low` and `High`, so a snapshot written when this byte meant a bare level
 /// still loads. The net's own *resolved* level is not written at all: it is
 /// derived from these (`ROADMAP.md` §4.5).

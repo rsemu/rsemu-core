@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::space::{Mapping as SpaceMapping, RamStore, Region};
+use crate::space::{Mapping as SpaceMapping, RamStore, Region};
 use alloc::format;
 use alloc::vec;
 

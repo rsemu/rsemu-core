@@ -16,7 +16,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::core::Error;
+use crate::Error;
 use crate::machine::ast::{Expr, Stmt};
 use crate::machine::resolver::ResolveOptions;
 use crate::machine::sources::{MemoryLoader, SourceMap};
@@ -523,7 +523,7 @@ fn the_gate_fixture_resolves_through_every_hard_feature() {
             .1
             .props
             .get("size"),
-        Some(&crate::core::props::Value::Size(8 << 20))
+        Some(&crate::props::Value::Size(8 << 20))
     );
     validate(&machine, &ClassTable::new(), &ValidateOptions::new()).expect("valid");
 }
@@ -587,10 +587,7 @@ const DECLARED: &str = r#"machine "declared" {
 fn a_machine_file_can_declare_its_threading_mode() {
     let m = resolve_file("declared.machine", DECLARED, &ResolveOptions::new())
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(
-        m.threading,
-        Some(crate::core::sched::ThreadingMode::Parallel)
-    );
+    assert_eq!(m.threading, Some(crate::sched::ThreadingMode::Parallel));
     assert!(
         m.threading_span.is_some(),
         "the span is kept so a diagnostic can point at it"
@@ -612,7 +609,7 @@ fn threading_deterministic_is_a_thing_a_board_may_say() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         m.threading,
-        Some(crate::core::sched::ThreadingMode::Deterministic)
+        Some(crate::sched::ThreadingMode::Deterministic)
     );
 }
 
@@ -656,10 +653,7 @@ fn two_threading_statements_that_agree_are_fine() {
     );
     let m = resolve_file("declared.machine", &text, &ResolveOptions::new())
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(
-        m.threading,
-        Some(crate::core::sched::ThreadingMode::Parallel)
-    );
+    assert_eq!(m.threading, Some(crate::sched::ThreadingMode::Parallel));
 }
 
 #[test]
@@ -682,7 +676,7 @@ const QUANTUM: &str = r#"machine "quantum" {
 }
 "#;
 
-fn quantum_of(text: &str) -> Option<crate::core::clock::GlobalTime> {
+fn quantum_of(text: &str) -> Option<crate::clock::GlobalTime> {
     resolve_file("quantum.machine", text, &ResolveOptions::new())
         .unwrap_or_else(|e| panic!("{e}"))
         .quantum
@@ -696,7 +690,7 @@ fn quantum_error(text: &str) -> String {
 
 #[test]
 fn a_machine_file_can_declare_its_quantum() {
-    use crate::core::clock::GlobalTime;
+    use crate::clock::GlobalTime;
     assert_eq!(quantum_of(QUANTUM), Some(GlobalTime::from_nanos(20_000)));
     let m = resolve_file("quantum.machine", QUANTUM, &ResolveOptions::new()).unwrap();
     assert!(m.quantum_span.is_some());
@@ -747,7 +741,7 @@ fn two_quantum_statements_that_disagree_are_refused_and_that_agree_are_fine() {
     );
     assert_eq!(
         quantum_of(&same),
-        Some(crate::core::clock::GlobalTime::from_nanos(20_000))
+        Some(crate::clock::GlobalTime::from_nanos(20_000))
     );
 }
 
@@ -763,21 +757,16 @@ fn a_quantum_statement_survives_a_round_trip_through_the_printer() {
 /// order `threading` has.
 #[test]
 fn the_run_overrides_the_boards_quantum_which_overrides_the_fallback() {
-    use crate::core::clock::GlobalTime;
-    use crate::core::sched::DEFAULT_QUANTUM;
+    use crate::clock::GlobalTime;
     use crate::machine::{BuildOptions, build};
+    use crate::sched::DEFAULT_QUANTUM;
     let quiet = QUANTUM.replace("  quantum = 20us\n", "");
     let quantum = |text: &str, options: &BuildOptions| {
-        build(
-            "quantum.machine",
-            text,
-            &crate::core::Registry::new(),
-            options,
-        )
-        .unwrap_or_else(|e| panic!("{e}"))
-        .scheduler()
-        .config()
-        .quantum
+        build("quantum.machine", text, &crate::Registry::new(), options)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .scheduler()
+            .config()
+            .quantum
     };
     let us = |n: u64| GlobalTime::from_nanos(n * 1_000);
 

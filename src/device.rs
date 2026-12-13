@@ -2,9 +2,9 @@
 //!
 //! A device is anything a machine is built from: RAM, a CPU, an interrupt
 //! controller, a whole chipset. `ROADMAP.md` §4.4 fixes the shape; this module
-//! is where the pieces built separately — [`space`](crate::core::space),
-//! [`wire`](crate::core::wire), [`clock`](crate::core::clock),
-//! [`props`](crate::core::props), [`state`](crate::core::state) — meet.
+//! is where the pieces built separately — [`space`](crate::space),
+//! [`wire`](crate::wire), [`clock`](crate::clock),
+//! [`props`](crate::props), [`state`](crate::state) — meet.
 //!
 //! # Two-phase construction
 //!
@@ -34,16 +34,16 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use crate::core::clock::ClockControl;
-use crate::core::error::{Error, Result};
-use crate::core::hosts::HostObjects;
-use crate::core::props::{Props, ValueKind};
-use crate::core::sched::{Budget, Consumed, LazyHandle, LiveCounter, TickCursor};
-use crate::core::space::{RegionRef, RequesterId};
-use crate::core::spin::Detector as SpinDetector;
-use crate::core::state::{ChunkReader, ChunkWriter};
-use crate::core::sync::AtomicU64;
-use crate::core::wire::{DmaPeripheral, IntAck, LocalController, WireId, WireSink, WireSource};
+use crate::clock::ClockControl;
+use crate::error::{Error, Result};
+use crate::hosts::HostObjects;
+use crate::props::{Props, ValueKind};
+use crate::sched::{Budget, Consumed, LazyHandle, LiveCounter, TickCursor};
+use crate::space::{RegionRef, RequesterId};
+use crate::spin::Detector as SpinDetector;
+use crate::state::{ChunkReader, ChunkWriter};
+use crate::sync::AtomicU64;
+use crate::wire::{DmaPeripheral, IntAck, LocalController, WireId, WireSink, WireSource};
 
 /// How deep a reset goes.
 ///
@@ -370,11 +370,11 @@ impl ExportId {
     /// A device's running count of the randomness it has produced: draws,
     /// bytes delivered to the requester and bytes consumed internally.
     /// Transported as [`Export::Opaque`] carrying
-    /// [`EntropyMeter`](crate::core::entropy::EntropyMeter).
+    /// [`EntropyMeter`](crate::entropy::EntropyMeter).
     ///
     /// Published by every device with a random source, and read by a front
     /// end or a test rather than by another device — observation only, under
-    /// the rules [`core::entropy`](crate::core::entropy) states. Twenty is
+    /// the rules [`core::entropy`](crate::entropy) states. Twenty is
     /// the v7-M coprocessor port.
     pub const ENTROPY_METER: ExportId = ExportId(21);
 
@@ -421,15 +421,15 @@ impl ExportId {
     /// A bus bridge a `map` statement can put a region behind (`{ bridge =
     /// "apb1" }`), charging the master of each access that crosses it.
     /// Transported as [`Export::Opaque`] carrying
-    /// [`BridgePort`](crate::core::space::BridgePort), which the machine
+    /// [`BridgePort`](crate::space::BridgePort), which the machine
     /// layer wraps the mapped region with ([`Region::bridged`]).
     ///
-    /// [`Region::bridged`]: crate::core::space::Region::bridged
+    /// [`Region::bridged`]: crate::space::Region::bridged
     pub const BUS_BRIDGE: ExportId = ExportId(27);
 
     /// A device's battery-backed RAM, which a front end keeps between runs —
     /// a cartridge's save. Transported as [`Export::Opaque`] carrying
-    /// [`BatteryRam`](crate::core::nvram::BatteryRam).
+    /// [`BatteryRam`](crate::nvram::BatteryRam).
     ///
     /// Like [`ENTROPY_METER`](ExportId::ENTROPY_METER), read by a front end
     /// rather than by another device, through
@@ -693,7 +693,7 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// This is the **only** seam that carries it. "Halted" is not guest state,
     /// so it is not a register a device can read; it is not a wire, because
     /// nothing inside the machine drives it; and it is not
-    /// [`MemAttrs::debug`](crate::core::space::MemAttrs), which says *this
+    /// [`MemAttrs::debug`](crate::space::MemAttrs), which says *this
     /// access* came from a debugger rather than *the machine is stopped*. A
     /// host that stops the machine says so with
     /// [`Machine::set_debug_halted`](crate::machine::Machine::set_debug_halted),
@@ -797,7 +797,7 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// Defaulted to ignoring both, which is right for everything that is not a
     /// CPU core: only something that issues loads has a streak to watch. A core
     /// that implements it hands the detector to its
-    /// [`spin::Watch`](crate::core::spin::Watch).
+    /// [`spin::Watch`](crate::spin::Watch).
     ///
     /// `cpu` is the index the machine is offering, and **the return value is
     /// what makes that number mean something**: a device that takes the
@@ -819,7 +819,7 @@ pub trait Device: Send + Sync + fmt::Debug {
     }
 
     /// The exceptions and interrupts this device has taken, by vector, for
-    /// the `exc` trace channel ([`crate::core::trace::Exceptions`]).
+    /// the `exc` trace channel ([`crate::trace::Exceptions`]).
     ///
     /// `None` — the default — means *this device does not count exceptions*,
     /// which is everything that is not a processor and any processor that has
@@ -833,7 +833,7 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// [`set_spin_detector`](Device::set_spin_detector) it is about wiring
     /// rather than guest state: never serialized, and not reset by
     /// [`reset`](Device::reset).
-    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+    fn exceptions(&self) -> Option<Vec<crate::trace::ExceptionCount>> {
         None
     }
 
@@ -924,7 +924,7 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// sweep — so a device may be handed **several**, and must keep them all:
     /// two 68000 controllers on different `IPL` pins are two calls, and one
     /// controller driving two pins of the same encoding is two calls naming the
-    /// same object. [`IntAckHandlers`](crate::core::wire::IntAckHandlers) is
+    /// same object. [`IntAckHandlers`](crate::wire::IntAckHandlers) is
     /// that list, ready made.
     fn attach_int_ack(&self, _port: &str, _ack: Weak<dyn IntAck>) {}
 
@@ -985,7 +985,7 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// leads to. An implementation therefore must not set an accessed or dirty
     /// bit, must not fill the core's TLB, must not latch a fault status or a
     /// fault address, and must issue every descriptor read it makes with
-    /// [`MemAttrs::DEBUG`](crate::core::space::MemAttrs::DEBUG) — a page table
+    /// [`MemAttrs::DEBUG`](crate::space::MemAttrs::DEBUG) — a page table
     /// can sit under an MMIO region, and a walk that read it as the guest would
     /// is a debugger changing what it came to look at.
     ///
@@ -1003,7 +1003,7 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// stays the address space's business, which is where a refusal a debugger
     /// should respect actually lives.
     ///
-    /// That is why this takes no [`MemAttrs`](crate::core::space::MemAttrs) and
+    /// That is why this takes no [`MemAttrs`](crate::space::MemAttrs) and
     /// no access kind: there is no answer for them to change.
     fn debug_translate(&self, _va: u64) -> DebugTranslation {
         DebugTranslation::Identity
@@ -1070,15 +1070,15 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// no mode in which "how many times was I called" is a safe quantity to
     /// compute with.
     ///
-    /// [`ThreadingMode::Parallel`]: crate::core::sched::ThreadingMode::Parallel
-    /// [`ThreadingMode::Deterministic`]: crate::core::sched::ThreadingMode::Deterministic
+    /// [`ThreadingMode::Parallel`]: crate::sched::ThreadingMode::Parallel
+    /// [`ThreadingMode::Deterministic`]: crate::sched::ThreadingMode::Deterministic
     fn run(&self, _budget: Budget) -> Consumed {
         Consumed::default()
     }
 
     /// Whether this runnable device has nothing to do until a guest write to
     /// it says otherwise — see
-    /// [`Runnable::idle`](crate::core::sched::Runnable::idle), which is where
+    /// [`Runnable::idle`](crate::sched::Runnable::idle), which is where
     /// the contract is and what this answers for.
     ///
     /// A device that says `true` is not run in the round it was asked in and
@@ -1091,7 +1091,7 @@ pub trait Device: Send + Sync + fmt::Debug {
 
     /// Whether this runnable device is asleep, and for how many of its own
     /// ticks it is certain to stay so unless one of its inputs changes —
-    /// see [`Runnable::parked`](crate::core::sched::Runnable::parked), which
+    /// see [`Runnable::parked`](crate::sched::Runnable::parked), which
     /// is where the contract is and what this answers for.
     ///
     /// Asked only of a device that coupled its cursor
@@ -1139,7 +1139,7 @@ pub trait Device: Send + Sync + fmt::Debug {
     // [`current_tick`](Device::current_tick) and
     // [`next_event_tick`](Device::next_event_tick) are called with the
     // scheduler's slot lock held, at
-    // [`LockRank::LEAF`](crate::core::sync::LockRank::LEAF) — the rank nothing
+    // [`LockRank::LEAF`](crate::sync::LockRank::LEAF) — the rank nothing
     // nests under. **Neither may take a lock**: publish the two numbers into
     // atomics as the device advances. `advance_to` is called with no lock held
     // at all, so it is free to take its own and to reach its own bus.
@@ -1195,9 +1195,9 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// `st.rng` is the case: its next word only sets `SR.DRDY` while its
     /// interrupt is off, so it is no event, and a round need not end at
     /// every word. But a register a device calls steady
-    /// ([`MemOps::steady_read`](crate::core::space::MemOps::steady_read))
+    /// ([`MemOps::steady_read`](crate::space::MemOps::steady_read))
     /// stays so only until this tick, and an idle skip of a loop polling it
-    /// ([`core::idle`](crate::core::idle)) stops short of it, as it stops
+    /// ([`core::idle`](crate::idle)) stops short of it, as it stops
     /// short of an event — `TickCursor::next_device_event`.
     ///
     /// The default is the next event, which is right for every device
@@ -1230,7 +1230,7 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// rather than catch it up every round.
     ///
     /// Saying yes is three promises, which
-    /// [`Scheduler::sync_lazy_devices`](crate::core::sched::Scheduler::sync_lazy_devices)
+    /// [`Scheduler::sync_lazy_devices`](crate::sched::Scheduler::sync_lazy_devices)
     /// spells out: `advance_to` short of the next event changes nothing
     /// outside the device that anything can see without catching it up
     /// first; two catch-ups compose into one; and the next event
@@ -1459,7 +1459,7 @@ impl Deferred {
 ///
 /// It meets the machine through the table private to that one machine
 /// ([`RealizeCtx::machine_objects`]) as a
-/// [rendezvous](crate::core::hosts::HostKind::rendezvous): nothing
+/// [rendezvous](crate::hosts::HostKind::rendezvous): nothing
 /// non-deterministic crosses it, and the boundary it acts at is a function of
 /// virtual time alone. Not the build's host-object table: two machines built
 /// from one set of options share that one, and a reset one of them asked for
@@ -1467,21 +1467,20 @@ impl Deferred {
 #[derive(Debug, Default)]
 pub struct MachineReset {
     /// The deepest reset owed: 0 none, 1 warm, 2 wake.
-    pending: crate::core::sync::AtomicU32,
+    pending: crate::sync::AtomicU32,
     /// Warm resets owed to one chip of the machine rather than all of it,
     /// as instance-path prefixes, in the order they were asked for.
-    scopes: crate::core::sync::Mutex<Vec<String>>,
+    scopes: crate::sync::Mutex<Vec<String>>,
     /// What ends the executing runnable's turn when a request is filed, so
     /// the reset lands at the instruction that asked for it rather than up
     /// to a quantum later. Installed by the machine once it has a scheduler
     /// ([`MachineReset::end_turns_with`]); `None` for a request nobody runs.
-    ender: crate::core::sync::Mutex<Option<crate::core::sched::TurnEnder>>,
+    ender: crate::sync::Mutex<Option<crate::sched::TurnEnder>>,
 }
 
 impl MachineReset {
     /// The kind the request is filed under.
-    pub const KIND: crate::core::hosts::HostKind =
-        crate::core::hosts::HostKind::rendezvous("machine-reset");
+    pub const KIND: crate::hosts::HostKind = crate::hosts::HostKind::rendezvous("machine-reset");
 
     /// The one request filed in `hosts`, creating it on first mention.
     ///
@@ -1504,8 +1503,7 @@ impl MachineReset {
     /// whole part, and none fetches a reset vector before every device,
     /// the boot-mapping ones among them, has been reset.
     pub fn request(&self) {
-        self.pending
-            .fetch_max(1, crate::core::sync::Ordering::AcqRel);
+        self.pending.fetch_max(1, crate::sync::Ordering::AcqRel);
         self.end_turn();
     }
 
@@ -1514,8 +1512,7 @@ impl MachineReset {
     /// off comes back. It outranks a warm request made in the same quantum —
     /// a part that both lost power and was asked to reset has lost power.
     pub fn request_wake(&self) {
-        self.pending
-            .fetch_max(2, crate::core::sync::Ordering::AcqRel);
+        self.pending.fetch_max(2, crate::sync::Ordering::AcqRel);
         self.end_turn();
     }
 
@@ -1548,10 +1545,10 @@ impl MachineReset {
     }
 
     /// Have every request end the turn of the runnable executing when it is
-    /// filed ([`TurnEnder`](crate::core::sched::TurnEnder)), so the
+    /// filed ([`TurnEnder`](crate::sched::TurnEnder)), so the
     /// boundary that takes it is the instant it was asked for. The machine
     /// installs its scheduler's when it is assembled.
-    pub fn end_turns_with(&self, ender: crate::core::sched::TurnEnder) {
+    pub fn end_turns_with(&self, ender: crate::sched::TurnEnder) {
         *self.ender.lock() = Some(ender);
     }
 
@@ -1582,7 +1579,7 @@ impl MachineReset {
 
     /// The reset owed, clearing it. The machine's side.
     pub fn take(&self) -> Option<ResetKind> {
-        match self.pending.swap(0, crate::core::sync::Ordering::AcqRel) {
+        match self.pending.swap(0, crate::sync::Ordering::AcqRel) {
             0 => None,
             1 => Some(ResetKind::Warm),
             _ => Some(ResetKind::Wake),
@@ -1650,7 +1647,7 @@ impl<'a> RealizeCtx<'a> {
     /// The build's host objects.
     ///
     /// The same table `new(props)` acquired ports and pads from
-    /// ([`core::hosts`](crate::core::hosts)), reachable here for the other half
+    /// ([`core::hosts`](crate::hosts)), reachable here for the other half
     /// of the problem: **announcing** yourself into something a sibling will
     /// read. That is an outward action and belongs in this phase, which is why
     /// `dev::riscv::dt` publishes its device-tree describer from here and not
@@ -1662,7 +1659,7 @@ impl<'a> RealizeCtx<'a> {
     /// The table private to the machine being realized: what its devices
     /// share with each other and with nothing outside it — the machine's reset
     /// request, its device-tree publications. The counterpart of
-    /// [`Props::machine_host`](crate::core::props::Props::machine_host).
+    /// [`Props::machine_host`](crate::props::Props::machine_host).
     ///
     /// A context built without one ([`RealizeCtx::new`] alone, as a unit test
     /// does) answers with [`hosts`](RealizeCtx::hosts), so a test holding one

@@ -1,6 +1,6 @@
 //! Headless capture: a stream as a RIFF/WAVE file.
 //!
-//! This is the audio counterpart of [`display::png`](super::super::display::png)
+//! This is the audio counterpart of [`display::png`](https://docs.rs/rsemu-host/latest/rsemu_host/display/png/)
 //! — how CI proves a machine makes a noise without a sound card, how a bug
 //! report gets a recording rather than an adjective, and how a regression can
 //! assert *what* a machine sounded like (`ROADMAP.md` §12).

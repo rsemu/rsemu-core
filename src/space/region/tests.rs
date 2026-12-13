@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::space::{MemAttrs, MemResult};
+use crate::space::{MemAttrs, MemResult};
 use alloc::sync::Arc;
 
 #[derive(Debug, Default)]

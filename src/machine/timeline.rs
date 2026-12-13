@@ -3,7 +3,7 @@
 //!
 //! Rewind is not a separate mechanism. It is
 //! [`Machine::load`](crate::machine::Machine::load) and
-//! [`core::record`](crate::core::record) used together, and this module is the
+//! [`core::record`](crate::record) used together, and this module is the
 //! bookkeeping that makes the pair usable: keep a snapshot every so often,
 //! keep the input log, and to reach an earlier instant restore the newest
 //! snapshot at or before it and replay forward.
@@ -38,7 +38,7 @@
 //! The piece that makes a rewind land where it says it does, and it is
 //! deliberately *not* in the snapshot.
 //! [`Machine::load`](crate::machine::Machine::load) calls
-//! [`Recorder::rewind_to`](crate::core::record::Recorder::rewind_to), which
+//! [`Recorder::rewind_to`](crate::record::Recorder::rewind_to), which
 //! seeks the log to the restored instant by binary search. A cursor kept in the
 //! snapshot would be a second copy of a number the log already implies, and
 //! `CLAUDE.md` is explicit that derived state is rebuilt rather than saved; a
@@ -54,8 +54,8 @@
 //! them differently on purpose:
 //!
 //! * **Queued input the guest has not consumed yet.** Rewindable, and rewound:
-//!   [`Recorder::rewind_to`](crate::core::record::Recorder::rewind_to) calls
-//!   [`InputSink::on_rewind`](crate::core::record::InputSink::on_rewind) on
+//!   [`Recorder::rewind_to`](crate::record::Recorder::rewind_to) calls
+//!   [`InputSink::on_rewind`](crate::record::InputSink::on_rewind) on
 //!   every channel so a port drops what it is holding, and the log re-delivers
 //!   the same bytes on the way forward. Without this the bytes arrive twice.
 //!
@@ -136,7 +136,7 @@
 //! different one ([`Timeline::run_until`]), so rewind is available exactly
 //! where [`Machine::set_recorder`](crate::machine::Machine::set_recorder) is —
 //! and that refuses any machine whose threading mode is not
-//! [`ThreadingMode::Deterministic`](crate::core::sched::ThreadingMode::Deterministic).
+//! [`ThreadingMode::Deterministic`](crate::sched::ThreadingMode::Deterministic).
 //! So:
 //!
 //! * **`deterministic`** — rewindable, whatever the processor count. A
@@ -144,7 +144,7 @@
 //!   the whole machine is one snapshot and one log.
 //! * **`parallel`** — not rewindable, and it cannot be: two CPU threads
 //!   interleave inside a round in an order no input log records
-//!   ([`core::record`](crate::core::record)). `Machine::save` still works —
+//!   ([`core::record`](crate::record)). `Machine::save` still works —
 //!   `tests/parallel_threading.rs` snapshots under `stop_the_world` — so a
 //!   *snapshot* of a parallel machine is a real thing and a *rewind* of one is
 //!   not.
@@ -188,10 +188,10 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::clock::GlobalTime;
-use crate::core::error::{Error, Result};
-use crate::core::record::Recorder;
+use crate::clock::GlobalTime;
+use crate::error::{Error, Result};
 use crate::machine::machine::Machine;
+use crate::record::Recorder;
 
 /// The default interval between snapshots: one virtual second.
 ///
@@ -427,7 +427,7 @@ impl Timeline {
     /// and deliberate: it truncates its log at `at`, so the run forward from
     /// there records a *new* future. That is what an interactive rewind wants —
     /// go back, do something else — and it is why
-    /// [`Recorder::rewind_to`](crate::core::record::Recorder::rewind_to)
+    /// [`Recorder::rewind_to`](crate::record::Recorder::rewind_to)
     /// truncates rather than keeping a branch. rsemu has one timeline, not a
     /// tree of them.
     ///

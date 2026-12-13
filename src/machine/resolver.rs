@@ -117,7 +117,7 @@
 //!   [`core::wire::FanIn`] implements. So two `wire`s naming one destination
 //!   resolve to two edges on one pin, and no combiner is synthesised.
 //!
-//! [`core::wire::FanIn`]: crate::core::wire::FanIn
+//! [`core::wire::FanIn`]: crate::wire::FanIn
 //!
 //! # Bounds
 //!
@@ -133,9 +133,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::core::clock::GlobalTime;
-use crate::core::props::{Duration, Link, Props, Value};
-use crate::core::sched::ThreadingMode;
+use crate::clock::GlobalTime;
 use crate::machine::ast::{
     BinOp, DropStmt, Expr, ForStmt, InstanceStmt, MapStmt, Name, NamePart, ObjectDecl, OscDecl,
     ParamDecl, Path, Property, QuantumStmt, ReplaceStmt, SpaceDecl, Stmt, TemplateDecl,
@@ -147,6 +145,8 @@ use crate::machine::lexer::{NumLit, NumUnit, Radix};
 use crate::machine::rational::Rational;
 use crate::machine::sources::{FileId, IncludeLoader, SourceMap};
 use crate::machine::span::{Span, Spanned};
+use crate::props::{Duration, Link, Props, Value};
+use crate::sched::ThreadingMode;
 
 // ---------------------------------------------------------------------------
 // Options
@@ -162,7 +162,7 @@ pub struct ResolveOptions {
     /// Parameter overrides, as `-p name=text` pairs, in command-line order.
     ///
     /// The text is parsed with
-    /// [`Value::parse_scalar`](crate::core::props::Value::parse_scalar), which
+    /// [`Value::parse_scalar`](crate::props::Value::parse_scalar), which
     /// is the same guesser the CLI would have to use anyway. A name that no
     /// `param` declares is an error, not a silent no-op.
     pub params: Vec<(String, String)>,
@@ -555,7 +555,7 @@ pub struct Resolved {
     ///
     /// # Why a board may say it
     ///
-    /// [`SchedulerConfig::quantum`](crate::core::sched::SchedulerConfig::quantum)
+    /// [`SchedulerConfig::quantum`](crate::sched::SchedulerConfig::quantum)
     /// is how far apart two processors' turns may land, and on most boards
     /// that is a matter of speed only: catch-up makes every access exact
     /// whatever it is. On a board whose chips talk to each other in real
@@ -1144,7 +1144,7 @@ impl<'a> Resolver<'a> {
             if !self.params.contains_key(name) {
                 let known = list(self.param_order.iter().map(String::as_str));
                 let names: Vec<&str> = self.param_order.iter().map(String::as_str).collect();
-                let near = crate::core::props::suggest(name, &names);
+                let near = crate::props::suggest(name, &names);
                 let span = near.and_then(|n| seen.get(n).copied()).unwrap_or(scope);
                 let hint = near.map_or_else(String::new, |n| format!(" (did you mean `{n}`?)"));
                 return Err(Diagnostic::new(
@@ -1784,7 +1784,7 @@ fn edit_target(
     }
     let names = object_names(out);
     let candidates: Vec<&str> = names.iter().map(String::as_str).collect();
-    let hint = crate::core::props::suggest(&text, &candidates)
+    let hint = crate::props::suggest(&text, &candidates)
         .map_or_else(String::new, |n| format!(" (did you mean `{n}`?)"));
     Err(Diagnostic::new(
         target.span,

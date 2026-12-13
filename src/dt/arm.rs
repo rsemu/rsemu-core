@@ -8,7 +8,7 @@
 //! topology. It is published **from `Device::realize`**, not from a
 //! constructor: announcing yourself into a table others read is an outward
 //! action, where *acquiring* a host object is allocation and stays in `new`
-//! ([`core::hosts`](crate::core::hosts)).
+//! ([`core::hosts`](crate::hosts)).
 //!
 //! The same shape as [`dt::riscv`](super::riscv), and a separate table: the
 //! node kinds and the interrupt encoding are each architecture's binding.
@@ -20,11 +20,11 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use crate::core::error::Result;
-use crate::core::hosts::{HostKind, HostObjects};
-use crate::core::space::RegionRef;
-use crate::core::sync::{LockRank, Mutex};
-use crate::core::wire::WireId;
+use crate::error::Result;
+use crate::hosts::{HostKind, HostObjects};
+use crate::space::RegionRef;
+use crate::sync::{LockRank, Mutex};
+use crate::wire::WireId;
 
 /// What sort of node a region becomes, and the fields only that sort has.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +139,7 @@ impl NodeSpec {
 /// A device that has something to say about itself in the device tree.
 ///
 /// Implemented by the shared register block a device hands to
-/// [`Region::io`](crate::core::space::Region::io), so the table can hold a
+/// [`Region::io`](crate::space::Region::io), so the table can hold a
 /// weak reference and prune itself when the machine goes away.
 pub trait DtSource: Send + Sync {
     /// What this device is, as the tree should say it.
@@ -164,7 +164,7 @@ struct Entry {
     /// The key: the identity of the region the device published.
     key: usize,
     /// Kept so a dead entry can be recognised without upgrading the source.
-    region: Weak<crate::core::space::Region>,
+    region: Weak<crate::space::Region>,
     source: Weak<dyn DtSource>,
 }
 
@@ -258,7 +258,7 @@ const TABLE_NAME: &str = "dt";
 ///
 /// # Errors
 ///
-/// [`Error::Config`](crate::core::error::Error::Config) if another kind of host object is already open under this
+/// [`Error::Config`](crate::error::Error::Config) if another kind of host object is already open under this
 /// name, which would be a collision between two host modules.
 pub fn table(hosts: &HostObjects) -> Result<Arc<Publications>> {
     hosts.open(KIND, TABLE_NAME, Publications::new)
@@ -272,12 +272,12 @@ pub fn table(hosts: &HostObjects) -> Result<Arc<Publications>> {
 /// # Errors
 ///
 /// As [`table`].
-pub fn table_for(props: &crate::core::props::Props) -> Result<Arc<Publications>> {
+pub fn table_for(props: &crate::props::Props) -> Result<Arc<Publications>> {
     props.machine_host(KIND, TABLE_NAME, Publications::new)
 }
 
 /// Publish `source` as the description of `region`, in the table filed in
-/// `hosts` — a device passes [`RealizeCtx::machine_objects`](crate::core::RealizeCtx::machine_objects).
+/// `hosts` — a device passes [`RealizeCtx::machine_objects`](crate::RealizeCtx::machine_objects).
 ///
 /// The one line a device adds to its `Device::realize`.
 ///

@@ -13,8 +13,8 @@
 
 use super::attrs::{AccessConstraints, Masters, MemOps, Perms};
 use super::store::{RamStore, RomStore};
-use crate::core::error::Error;
-use crate::core::value::Endian;
+use crate::error::Error;
+use crate::value::Endian;
 use ::core::sync::atomic::{AtomicU64, Ordering};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -49,7 +49,7 @@ pub enum RomWrite {
     /// register does.
     #[default]
     Ignore,
-    /// Raise [`BusError::BadAccess`](crate::core::BusError::BadAccess), for a
+    /// Raise [`BusError::BadAccess`](crate::BusError::BadAccess), for a
     /// bus that reports a write to read-only memory.
     Fault,
 }

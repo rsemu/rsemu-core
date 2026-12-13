@@ -19,12 +19,12 @@
 //!   state a system call moves) is the same at the end as at the start;
 //! * every load read a location whose value cannot change *with the passage
 //!   of time alone* — RAM and ROM, and device registers that say so
-//!   ([`MemOps::steady_read`](crate::core::space::MemOps::steady_read)):
+//!   ([`MemOps::steady_read`](crate::space::MemOps::steady_read)):
 //!   reading them has no side effect, and their value moves only through a
 //!   write on the bus, a scheduler event, or a lazily-advanced device's own
 //!   event;
 //! * every store went to RAM, or to a device register whose write only
-//!   stores ([`MemOps::plain_write`](crate::core::space::MemOps::plain_write))
+//!   stores ([`MemOps::plain_write`](crate::space::MemOps::plain_write))
 //!   — and every location written holds, back at the head, what it held
 //!   when the iteration began: a stack frame pushed and popped, a protection
 //!   region switched off and on around a call. Memory is as it was;
@@ -182,7 +182,7 @@ pub enum StoreKind {
     /// Plain RAM: nothing but a later read sees the write.
     Ram,
     /// A device register whose write only stores the value
-    /// ([`MemOps::plain_write`](crate::core::space::MemOps::plain_write)):
+    /// ([`MemOps::plain_write`](crate::space::MemOps::plain_write)):
     /// a debug read of the same bytes says everything the device holds.
     Register,
     /// Anything else — a write with an effect of its own.
@@ -225,10 +225,10 @@ pub trait Memory {
     /// when that cannot be done.
     fn value(&self, addr: u64, width: u8) -> Option<u64>;
     /// Whether a load of `width` bytes at `addr` is steady now
-    /// ([`MemOps::steady_read`](crate::core::space::MemOps::steady_read)).
+    /// ([`MemOps::steady_read`](crate::space::MemOps::steady_read)).
     fn steady(&self, addr: u64, width: u8) -> bool;
     /// Whether an instruction fetch of `width` bytes at `addr` is steady now
-    /// ([`MemOps::steady_fetch`](crate::core::space::MemOps::steady_fetch)).
+    /// ([`MemOps::steady_fetch`](crate::space::MemOps::steady_fetch)).
     /// [`steady`](Memory::steady)'s answer unless the memory tells a fetch
     /// from a load.
     fn steady_fetch(&self, addr: u64, width: u8) -> bool {

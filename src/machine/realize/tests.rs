@@ -1,16 +1,16 @@
 use super::*;
-use crate::core::clock::GlobalTime;
-use crate::core::device::{DeviceClass, PropertySpec};
-use crate::core::hosts::HostKind;
-use crate::core::props::ValueKind;
-use crate::core::record::{Channel, FnSink, InputSink};
-use crate::core::sched::{Budget, Consumed};
-use crate::core::space::{MemAttrs, MemOps, MemResult, RamStore};
-use crate::core::state::{ChunkReader, ChunkWriter, Migrations, Sink, Source, StateReader};
-use crate::core::sync::Mutex;
-use crate::core::value::Width;
-use crate::core::wire::{Drive, FanIn, Level, Resolve, WireSink};
+use crate::clock::GlobalTime;
+use crate::device::{DeviceClass, PropertySpec};
+use crate::hosts::HostKind;
 use crate::machine::{BuildOptions, build};
+use crate::props::ValueKind;
+use crate::record::{Channel, FnSink, InputSink};
+use crate::sched::{Budget, Consumed};
+use crate::space::{MemAttrs, MemOps, MemResult, RamStore};
+use crate::state::{ChunkReader, ChunkWriter, Migrations, Sink, Source, StateReader};
+use crate::sync::Mutex;
+use crate::value::Width;
+use crate::wire::{Drive, FanIn, Level, Resolve, WireSink};
 use ::core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 // -----------------------------------------------------------------
@@ -126,7 +126,7 @@ impl MemOps for TimerRegs {
         let end = start
             .checked_add(dst.len())
             .filter(|e| *e <= image.len())
-            .ok_or(crate::core::BusError::BadAccess)?;
+            .ok_or(crate::BusError::BadAccess)?;
         dst.copy_from_slice(&image[start..end]);
         Ok(())
     }
@@ -140,7 +140,7 @@ impl MemOps for TimerRegs {
             self.token.store(u32::from_le_bytes(b), Relaxed);
             return Ok(());
         }
-        Err(crate::core::BusError::BadAccess)
+        Err(crate::BusError::BadAccess)
     }
 }
 
@@ -741,8 +741,8 @@ fn toy() -> Machine {
 }
 
 /// One millisecond of virtual time.
-fn a_millisecond() -> crate::core::clock::GlobalTime {
-    crate::core::clock::GlobalTime::from_nanos(1_000_000)
+fn a_millisecond() -> crate::clock::GlobalTime {
+    crate::clock::GlobalTime::from_nanos(1_000_000)
 }
 
 /// Read a byte the way a guest would.
@@ -1112,7 +1112,7 @@ fn a_snapshot_carries_the_scheduler_and_the_events_it_was_holding() {
 
     let saved = machine.save().expect("saves");
     let now = machine.now();
-    assert!(now > crate::core::clock::GlobalTime::ZERO);
+    assert!(now > crate::clock::GlobalTime::ZERO);
 
     let mut restored = toy();
     restored.load(&saved).expect("loads");
@@ -1124,7 +1124,7 @@ fn a_snapshot_carries_the_scheduler_and_the_events_it_was_holding() {
 
     // Run both machines past the deadline. The restored one fires the event
     // it was saved holding, at the same instant, and ends in the same state.
-    let deadline = crate::core::clock::GlobalTime::from_nanos(20_000_000);
+    let deadline = crate::clock::GlobalTime::from_nanos(20_000_000);
     machine.run_until(deadline).expect("runs");
     restored.run_until(deadline).expect("runs");
     assert_eq!(timer_reg(&machine, 0), 1, "the saved machine fired it");
@@ -1506,7 +1506,7 @@ fn a_scheduler_that_cannot_advance_is_reported_rather_than_hanging() {
     )
     .expect("resolves");
     let mut options = RealizeOptions::new();
-    options.scheduler.quantum = crate::core::clock::GlobalTime::ZERO;
+    options.scheduler.quantum = crate::clock::GlobalTime::ZERO;
     let mut machine = realize_with(&resolved, &registry(), &bindings(), &options)
         .expect("a zero quantum is legal to build");
 

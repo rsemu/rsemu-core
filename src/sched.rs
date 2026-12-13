@@ -69,14 +69,14 @@
 //! Sync-on-access has to fire from inside `MemOps::read`, which takes `&self`
 //! and runs with the bus's own lock held, well below the loop that owns the
 //! scheduler. That rules out reaching back for a scheduler-ranked lock:
-//! [`LockRank::SCHED`](crate::core::sync::LockRank::SCHED) is *above*
-//! [`LockRank::BUS`](crate::core::sync::LockRank::BUS), so an access that
+//! [`LockRank::SCHED`](crate::sync::LockRank::SCHED) is *above*
+//! [`LockRank::BUS`](crate::sync::LockRank::BUS), so an access that
 //! acquired one would invert the ladder, and two CPUs doing it on two buses is a
 //! deadlock rather than a style violation.
 //!
 //! That deadlock is no longer hypothetical: under
 //! [`ThreadingMode::Parallel`] two CPUs really are inside their own
-//! [`LockRank::BUS`](crate::core::sync::LockRank::BUS)-ranked session locks at
+//! [`LockRank::BUS`](crate::sync::LockRank::BUS)-ranked session locks at
 //! the same instant, which is the first time the ladder has had to hold against
 //! anything but one thread's own nesting.
 //!
@@ -147,11 +147,11 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use crate::core::clock::{
+use crate::clock::{
     ClockControl, ClockError, ClockForest, DomainId, GlobalTime, OscillatorId, RateRequest,
     Rational, TickLines,
 };
-use crate::core::sync::{
+use crate::sync::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Handle, Mutex,
     Ordering as AtomicOrdering, Pool,
 };
@@ -263,14 +263,14 @@ impl From<ClockError> for SchedError {
     }
 }
 
-impl From<SchedError> for crate::core::Error {
+impl From<SchedError> for crate::Error {
     /// Scheduler failures surface as configuration errors.
     ///
     /// As with [`ClockError`], `core::Error` has no dedicated variant yet; it is
     /// `#[non_exhaustive]` and one belongs there.
     fn from(e: SchedError) -> Self {
         use alloc::string::ToString;
-        crate::core::Error::Config {
+        crate::Error::Config {
             at: String::from("scheduler"),
             message: e.to_string(),
         }
@@ -902,7 +902,7 @@ impl Consumed {
 /// position, but does not ask it to stop: a stop reaches that core at the end
 /// of its budget, which is legitimate and a latency matter only. A core
 /// opts in by implementing
-/// [`Device::attach_cursor`](crate::core::device::Device::attach_cursor) — the
+/// [`Device::attach_cursor`](crate::device::Device::attach_cursor) — the
 /// hook is already called for every runnable device — and asking
 /// [`TickCursor::exit_requested`] where it would stop anyway.
 ///
@@ -1181,7 +1181,7 @@ struct CursorInner {
     /// view is still the one installed ([`LazyLink::accessor_tick`]).
     views: AtomicU64,
     /// The requester id this runnable's accesses carry
-    /// ([`MemAttrs::requester`](crate::core::space::MemAttrs)), or zero for
+    /// ([`MemAttrs::requester`](crate::space::MemAttrs)), or zero for
     /// none, which is what lets a device answering an access find the view of
     /// the runnable that made it. See [`Scheduler::bind_requester`].
     requester: AtomicU32,
@@ -1237,7 +1237,7 @@ struct CursorInner {
     /// ([`TickCursor::pace_against_peers`]).
     paces: AtomicBool,
     /// The host thread this runnable is executing on, as
-    /// [`thread_token`](crate::core::sync::thread_token) names it, for the
+    /// [`thread_token`](crate::sync::thread_token) names it, for the
     /// length of one `run` call of a dispatched round; zero otherwise. What
     /// lets a device reached from inside that call say whose instruction
     /// reached it ([`Readers::on_this_thread`]) when several runnables are
@@ -1518,7 +1518,7 @@ impl TickCursor {
     fn on_thread(&self) {
         self.inner
             .host
-            .store(crate::core::sync::thread_token(), AtomicOrdering::Release);
+            .store(crate::sync::thread_token(), AtomicOrdering::Release);
     }
 
     /// The `run` call [`TickCursor::on_thread`] began has returned.
@@ -1685,7 +1685,7 @@ impl TickCursor {
     /// or `u64::MAX` when none has one — recomputed from the devices as they
     /// stand, not the deadline cached when the call began: an event a device
     /// took on during the call (a frame a write started) is in it. A
-    /// runnable skipping ahead ([`core::idle`](crate::core::idle)) stops
+    /// runnable skipping ahead ([`core::idle`](crate::idle)) stops
     /// short of it.
     ///
     /// "Event" here includes a change a device keeps from the scheduler
@@ -3125,7 +3125,7 @@ impl Readers {
         if index != NOBODY_EXECUTING {
             return cursors.get(index).cloned();
         }
-        let token = crate::core::sync::thread_token();
+        let token = crate::sync::thread_token();
         cursors.iter().find(|c| c.runs_on(token)).cloned()
     }
 
@@ -3195,7 +3195,7 @@ pub trait Runnable: Send + Sync {
     /// What it does not promise is *isolation*: under
     /// [`ThreadingMode::Parallel`] this runs while other runnables are running
     /// and while guest accesses to the same device are in flight. See
-    /// [`Device::run`](crate::core::device::Device::run) for what that means
+    /// [`Device::run`](crate::device::Device::run) for what that means
     /// for a device that is a runnable.
     fn run(&mut self, budget: Budget) -> Consumed;
 
@@ -3305,7 +3305,7 @@ pub trait LazyDevice: Send + Sync {
     /// to by itself, which bounds an idle skip
     /// ([`TickCursor::next_device_event`]) and not a round.
     ///
-    /// See [`crate::core::device::Device::next_read_change_tick`], which is
+    /// See [`crate::device::Device::next_read_change_tick`], which is
     /// where this is documented and where a device declares it. The default
     /// is the next event.
     fn next_read_change_tick(&self) -> Option<u64> {
@@ -3313,20 +3313,20 @@ pub trait LazyDevice: Send + Sync {
     }
 
     /// The device itself, where it can be asked
-    /// [`Device::next_read_change_tick`](crate::core::device::Device::next_read_change_tick)
+    /// [`Device::next_read_change_tick`](crate::device::Device::next_read_change_tick)
     /// without this slot's lock — which that method, taking no lock and
     /// reading the device's own lock-free state, allows. What an idle skip's
     /// question ([`TickCursor::next_device_event`]) asks of every device, so
     /// that it costs a call each rather than a lock each. `None`, the
     /// default, keeps the question under the lock.
-    fn peek(&self) -> Option<Arc<dyn crate::core::device::Device>> {
+    fn peek(&self) -> Option<Arc<dyn crate::device::Device>> {
         None
     }
 
     /// Whether this device must be caught up on every tick of the runnable that
     /// is executing, rather than only at its own next event.
     ///
-    /// See [`crate::core::device::Device::sampled_every_cycle`], which is where
+    /// See [`crate::device::Device::sampled_every_cycle`], which is where
     /// this is documented and where a device declares it.
     fn sampled_every_cycle(&self) -> bool {
         false
@@ -3335,7 +3335,7 @@ pub trait LazyDevice: Send + Sync {
     /// Whether a round's close may leave this device where it stands when
     /// nothing has reached it during the round and no event of its own is
     /// due — see [`Scheduler::sync_lazy_devices`], which states the contract,
-    /// and [`crate::core::device::Device::quiet_between_events`], which is
+    /// and [`crate::device::Device::quiet_between_events`], which is
     /// where a device declares it.
     ///
     /// Default false: such a device is caught up at every round's close, as
@@ -3349,7 +3349,7 @@ pub trait LazyDevice: Send + Sync {
 ///
 /// A debug access must not change anything — not a FIFO, not a status bit, and
 /// not the clock (`ROADMAP.md` §15, invariant 5). Mapping
-/// [`MemAttrs::debug`](crate::core::space::MemAttrs) onto this is the access
+/// [`MemAttrs::debug`](crate::space::MemAttrs) onto this is the access
 /// path's job: the scheduler takes the distinction directly rather than
 /// depending on the address space, so that `core::sched` stays independent of
 /// `core::space`.
@@ -3854,7 +3854,7 @@ impl LazyState {
         if self.lives.is_empty() {
             return None;
         }
-        let token = crate::core::sync::thread_token();
+        let token = crate::sync::thread_token();
         self.lives.iter().find(|live| live.cursor.runs_on(token))
     }
 
@@ -3931,7 +3931,7 @@ const QUIET_MIN: u64 = 16;
 ///
 /// Behind an `Arc` so a [`LazyHandle`] can reach it from an access path that has
 /// no route back to the scheduler, and behind a [`Mutex`] at the default
-/// [`LockRank::LEAF`](crate::core::sync::LockRank::LEAF) because **nothing is
+/// [`LockRank::LEAF`](crate::sync::LockRank::LEAF) because **nothing is
 /// ever acquired while it is held**: catch-up takes the device *out* of the
 /// slot, drops the guard, and only then calls
 /// [`LazyDevice::advance_to`] — which is free to touch its own bus, its own
@@ -4011,7 +4011,7 @@ struct LazySlot {
     /// it empties `state.device`, and this is not under that lock. Every
     /// lazily-advanced device outlived its machine while it was strong
     /// (`tests/machine_teardown.rs`).
-    peek: Option<Weak<dyn crate::core::device::Device>>,
+    peek: Option<Weak<dyn crate::device::Device>>,
     sampled: bool,
     /// A copy of the live view's numbers ([`Live`]), written with it under
     /// the lock, for [`LazySlot::read_change_deadline`] to convert a peeked
@@ -4615,7 +4615,7 @@ impl LazySlot {
 ///
 /// A lazily-advanced device catches itself up before every guest access
 /// ([`LazyHandle::sync`]), and it is handed its handle after it is built
-/// ([`Device::attach_lazy`](crate::core::device::Device::attach_lazy)), so the
+/// ([`Device::attach_lazy`](crate::device::Device::attach_lazy)), so the
 /// handle lives in a `Mutex<Option<LazyHandle>>` and each access pays for
 /// that lock, a reference count up and down, the slot's own lock and a
 /// virtual call to ask the device where it stands — and then, because the
@@ -4681,7 +4681,7 @@ impl LazySlot {
 /// in the middle of a round ends the round at its event. `settle` does
 /// nothing unless a `sync` is owed one, so it goes at the end of the access
 /// whichever way the access went, and it must be given exactly what the
-/// device's [`next_event_tick`](crate::core::device::Device::next_event_tick)
+/// device's [`next_event_tick`](crate::device::Device::next_event_tick)
 /// answers. A catch-up that is not an access with an end — a wire's sink —
 /// is [`LazyLink::sync_marked`], which is the handle's own `sync`.
 ///
@@ -4790,13 +4790,13 @@ impl LazyLink {
     /// advance it lazily.
     #[must_use]
     pub fn new() -> LazyLink {
-        LazyLink::with_rank(crate::core::sync::LockRank::LEAF)
+        LazyLink::with_rank(crate::sync::LockRank::LEAF)
     }
 
     /// The same, keeping the handle under a lock of `rank` — for a device
     /// that takes the handle out while it holds another leaf.
     #[must_use]
-    pub fn with_rank(rank: crate::core::sync::LockRank) -> LazyLink {
+    pub fn with_rank(rank: crate::sync::LockRank) -> LazyLink {
         LazyLink {
             handle: Mutex::with_rank(rank, None),
             gate: Arc::new(LazyGate::default()),
@@ -4805,7 +4805,7 @@ impl LazyLink {
     }
 
     /// Keep `handle`, and let its slot tell this link what it knows. What
-    /// [`Device::attach_lazy`](crate::core::device::Device::attach_lazy)
+    /// [`Device::attach_lazy`](crate::device::Device::attach_lazy)
     /// calls.
     pub fn attach(&self, handle: LazyHandle) {
         self.gate.owed.store(0, AtomicOrdering::Relaxed);
@@ -4832,7 +4832,7 @@ impl LazyLink {
     /// slot by [`LazyLink::attach`].
     ///
     /// Takes the link's lock when the word changes, so call it with no lock
-    /// of rank [`LockRank::LEAF`](crate::core::sync::LockRank::LEAF) or
+    /// of rank [`LockRank::LEAF`](crate::sync::LockRank::LEAF) or
     /// above held (the link's rank, if it was made
     /// [`LazyLink::with_rank`]). Calls that can race must be ordered by the
     /// device, as one under its own state lock is.
@@ -4858,7 +4858,7 @@ impl LazyLink {
     /// Bring the device up to date before a guest access:
     /// [`LazyHandle::sync`] with [`AccessKind::Guest`], skipped when it is
     /// known to advance nothing. `tick` is where the device stands, its
-    /// [`current_tick`](crate::core::device::Device::current_tick).
+    /// [`current_tick`](crate::device::Device::current_tick).
     ///
     /// A refusal — catch-up for this device already running further up the
     /// stack — is dropped, as every caller of the handle dropped it: the
@@ -4964,7 +4964,7 @@ impl LazyLink {
     /// When the device is behind, `coast` is handed the tick a catch-up
     /// would bring it to ([`LazyLink::target`]). It either puts the device
     /// on **exactly** that tick, in exactly the state
-    /// [`advance_to`](crate::core::device::Device::advance_to) would have
+    /// [`advance_to`](crate::device::Device::advance_to) would have
     /// left it in, and returns `true` — or changes nothing and returns
     /// `false`, and the device is caught up through its slot as
     /// [`LazyLink::sync`] always did it. A device declines whenever
@@ -5037,7 +5037,7 @@ impl LazyLink {
     /// same refusal.
     ///
     /// `requester` is the raw value of
-    /// [`MemAttrs::requester`](crate::core::space::MemAttrs). Call it with no
+    /// [`MemAttrs::requester`](crate::space::MemAttrs). Call it with no
     /// lock of the device's held.
     #[inline]
     #[must_use]
@@ -5117,7 +5117,7 @@ impl LazyLink {
     /// there if the event is new ([`TickCursor::settle`]).
     ///
     /// `event` is the device's
-    /// [`next_event_tick`](crate::core::device::Device::next_event_tick), as
+    /// [`next_event_tick`](crate::device::Device::next_event_tick), as
     /// it stands once the access is done.
     ///
     /// Does nothing unless a [`LazyLink::sync`] is owed one, so it may be
@@ -5162,8 +5162,8 @@ impl LazyLink {
 ///
 /// # Lock order
 ///
-/// [`LockRank::SCHED`](crate::core::sync::LockRank::SCHED) sits **above**
-/// [`LockRank::BUS`](crate::core::sync::LockRank::BUS): a bus access that
+/// [`LockRank::SCHED`](crate::sync::LockRank::SCHED) sits **above**
+/// [`LockRank::BUS`](crate::sync::LockRank::BUS): a bus access that
 /// reached back for a scheduler-ranked lock would invert the ladder, and two
 /// CPUs doing it on different buses is a textbook deadlock. So nothing on this
 /// path takes one. The only lock involved is the slot's own leaf, held across a
@@ -5286,7 +5286,7 @@ impl LazyHandle {
     /// frame long interleave a processor and a DMA controller differently,
     /// and the guest can tell. A device that may let an instant pass without
     /// an event — because nothing could see it — asks this from
-    /// [`next_event_tick`](crate::core::device::Device::next_event_tick) and
+    /// [`next_event_tick`](crate::device::Device::next_event_tick) and
     /// keeps every instant an event while it is true. Set before a round's
     /// target is planned, from the same answer the round then runs with, so
     /// the two cannot disagree; false in the dispatched modes, which plan
@@ -5426,7 +5426,7 @@ impl LazyHandle {
     /// for it.
     ///
     /// A device calls this from
-    /// [`Device::attach_lazy`](crate::core::device::Device::attach_lazy) when it
+    /// [`Device::attach_lazy`](crate::device::Device::attach_lazy) when it
     /// has a register whose value is a pure function of time — a free-running
     /// counter — and wants it read where the reader stands rather than where
     /// the device was last caught up to. Opt-in rather than universal because
@@ -5472,7 +5472,7 @@ impl LazyHandle {
     /// their runnables are in flight together.
     ///
     /// Asked at realize, from
-    /// [`Device::attach_lazy`](crate::core::device::Device::attach_lazy), so
+    /// [`Device::attach_lazy`](crate::device::Device::attach_lazy), so
     /// a machine rebuilt to take a snapshot orders its turns exactly as the
     /// saved one did; the order is in no snapshot.
     pub fn trail(&self) {
@@ -5536,7 +5536,7 @@ impl LazyHandle {
     /// why it never runs backwards from one round to the next.
     ///
     /// `requester` is the raw value of
-    /// [`MemAttrs::requester`](crate::core::space::MemAttrs): this module stays
+    /// [`MemAttrs::requester`](crate::space::MemAttrs): this module stays
     /// independent of `core::space`, as [`AccessKind`] does. Zero — an
     /// anonymous access — finds nobody.
     pub fn reader_tick(&self, requester: u32) -> u64 {
@@ -5703,7 +5703,7 @@ impl LazyHandle {
 /// # The cell
 ///
 /// [`LiveCounter::cell`] is the same number at the device's own tick, in the
-/// shape [`Export::Cell`](crate::core::device::Export::Cell) consumers already
+/// shape [`Export::Cell`](crate::device::Export::Cell) consumers already
 /// sample. A consumer that holds only the cell sees exactly what it saw before
 /// this type existed.
 ///
@@ -5740,7 +5740,7 @@ impl LiveCounter {
         Arc::clone(&self.cell)
     }
 
-    /// The same cell, borrowed — for [`Export::cell`](crate::core::device::Export::cell).
+    /// The same cell, borrowed — for [`Export::cell`](crate::device::Export::cell).
     pub(crate) fn cell_ref(&self) -> &Arc<AtomicU64> {
         &self.cell
     }
@@ -6833,7 +6833,7 @@ impl Scheduler {
     ///
     /// The machine layer allocates one per object and calls this when it
     /// registers a runnable; `requester` is the raw value of
-    /// [`MemAttrs::requester`](crate::core::space::MemAttrs). Zero unbinds.
+    /// [`MemAttrs::requester`](crate::space::MemAttrs). Zero unbinds.
     ///
     /// # Errors
     ///

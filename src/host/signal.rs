@@ -20,7 +20,7 @@
 //! | `SIGINT` (2) | Ctrl-C on a cooked terminal, or `kill -INT` | stop at the next slice boundary and flush |
 //! | `SIGTERM` (15) | `kill`, a supervisor, `systemctl stop` | the same |
 //! | `SIGHUP` (1) | the controlling terminal went away | the same: nobody is watching the console any more, but the disk still matters |
-//! | [`Signal::PREEMPT`] (36) | **this process's own timer**, armed by [`accel`](crate::accel) | nothing: the delivery *is* the effect, because it makes an in-flight `KVM_RUN` return `EINTR` |
+//! | [`Signal::PREEMPT`] (36) | **this process's own timer**, armed by [`accel`](https://docs.rs/rsemu-accel/latest/rsemu_accel/) | nothing: the delivery *is* the effect, because it makes an in-flight `KVM_RUN` return `EINTR` |
 //!
 //! The fourth is not a shutdown and is armed separately, by [`arm_preempt`].
 //! It is the one signal rsemu *sends*, and it is here rather than in `accel/`
@@ -41,7 +41,7 @@
 //! reaches a slice boundary is still escapable without `SIGKILL`.
 //!
 //! Ctrl-C on a **raw** terminal never reaches this: the kernel stops turning
-//! that keystroke into a signal, and [`Terminal`](super::terminal::Terminal)
+//! that keystroke into a signal, and [`Terminal`](https://docs.rs/rsemu-host/latest/rsemu_host/terminal/struct.Terminal.html)
 //! consumes the `0x03` byte itself. The two mechanisms cover disjoint cases
 //! and the run loops consult both.
 //!
@@ -62,10 +62,10 @@
 //! one stop mechanism.
 //!
 //! What the run loop does when [`caught`] answers `Some` is
-//! [`SafePoint::request`](crate::core::sched::SafePoint::request) — §4.7's own
+//! [`SafePoint::request`](crate::sched::SafePoint::request) — §4.7's own
 //! call, made from the main path with the machine between slices. The signal
 //! *requests* a stop through the existing mechanism; it never performs one.
-//! Reaching the machine's [`SafePoint`](crate::core::sched::SafePoint) from
+//! Reaching the machine's [`SafePoint`](crate::sched::SafePoint) from
 //! inside the handler would mean loading an `Arc` out of a `OnceLock` in
 //! async-signal context, which is precisely what the handler rule forbids, and
 //! it would buy a stop that arrives one slice sooner.
@@ -83,7 +83,7 @@
 //!
 //! `CLAUDE.md`: *"OS interaction is by raw syscall (the `purestd` pattern), not
 //! via `libc`"*. `std` exposes no signal handling at all, and unlike raw
-//! terminal mode — which [`terminal`](super::terminal) reaches by running
+//! terminal mode — which [`terminal`](https://docs.rs/rsemu-host/latest/rsemu_host/terminal/) reaches by running
 //! `stty`, because terminal settings belong to a device another program can
 //! act on — a signal disposition is *this process's own* state and no external
 //! program can set it. There is no pure-`std` route, so this is
@@ -241,7 +241,7 @@ static PREEMPTIONS: ::core::sync::atomic::AtomicU64 = ::core::sync::atomic::Atom
 /// # Why a disposition is needed for a signal nobody wants to handle
 ///
 /// This one exists to be *delivered*, not to be acted on:
-/// [`accel`](crate::accel) bounds how long a vCPU stays inside `KVM_RUN` by
+/// [`accel`](https://docs.rs/rsemu-accel/latest/rsemu_accel/) bounds how long a vCPU stays inside `KVM_RUN` by
 /// asking the kernel to send it to the running thread, and the kernel's
 /// delivery is what makes `KVM_RUN` return `EINTR`. A signal with its
 /// **default** disposition would not do that — every real-time signal defaults

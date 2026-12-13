@@ -30,12 +30,12 @@ fn publishing_the_same_ranges_bumps_nothing() {
     assert_eq!(space.generation(), g + 2);
 }
 
-use crate::core::BusError;
-use crate::core::space::{
+use crate::BusError;
+use crate::space::{
     AccessCache, MemAttrs, MemOps, MemResult, RamStore, ReadCache, Region, RegionRef,
 };
-use crate::core::sync::AtomicU64;
-use crate::core::value::Width;
+use crate::sync::AtomicU64;
+use crate::value::Width;
 
 /// A filter that forwards everything and counts what it was asked: the
 /// smallest thing that keeps the contract.
@@ -59,8 +59,8 @@ impl MemOps for Counting {
         down.write_bytes(offset, src, attrs)
     }
 
-    fn constraints(&self) -> crate::core::space::AccessConstraints {
-        crate::core::space::AccessConstraints::ANY
+    fn constraints(&self) -> crate::space::AccessConstraints {
+        crate::space::AccessConstraints::ANY
     }
 
     fn transparency(&self) -> Option<Arc<Transparency>> {
@@ -121,7 +121,7 @@ fn a_cache_reads_through_a_clear_passage_and_not_otherwise() {
     assert_eq!(mem.read(0x1010, Width::U8, MemAttrs::DEBUG), Ok(0xa5));
     // Not for a fetch, which the range does not grant.
     let fetch = MemAttrs {
-        purpose: crate::core::space::AccessPurpose::FETCH,
+        purpose: crate::space::AccessPurpose::FETCH,
         ..MemAttrs::DEFAULT
     };
     assert_eq!(cache.fetch(&up, at, Width::U8, fetch), Ok(0xa5));
@@ -220,8 +220,8 @@ impl MemOps for Window {
         down.write_bytes(offset + self.base.load(Ordering::Relaxed), src, attrs)
     }
 
-    fn constraints(&self) -> crate::core::space::AccessConstraints {
-        crate::core::space::AccessConstraints::ANY
+    fn constraints(&self) -> crate::space::AccessConstraints {
+        crate::space::AccessConstraints::ANY
     }
 
     fn transparency(&self) -> Option<Arc<Transparency>> {

@@ -27,11 +27,11 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::error::Result;
-use crate::core::hosts::{Captured, HostKind, HostObjects};
-use crate::core::props::Props;
-use crate::core::trace::Table;
+use crate::error::Result;
+use crate::hosts::{Captured, HostKind, HostObjects};
 use crate::machine::{BuildOptions, Instance, Machine};
+use crate::props::Props;
+use crate::trace::Table;
 
 /// The `HostKind` slot the captured processors live in.
 ///
@@ -86,7 +86,7 @@ impl TraceHook {
 ///
 /// # Errors
 ///
-/// [`Error::Config`](crate::core::Error::Config) if something else has already
+/// [`Error::Config`](crate::Error::Config) if something else has already
 /// claimed this build's capture table under `class`.
 pub fn capture<T, F>(options: &mut BuildOptions, class: &'static str, make: F) -> Result<()>
 where

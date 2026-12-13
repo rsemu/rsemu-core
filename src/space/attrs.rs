@@ -1,8 +1,8 @@
 //! Access attributes, region-level access constraints, and the [`MemOps`]
 //! trait every I/O region is driven through (`ROADMAP.md` §4.1).
 
-use crate::core::error::BusError;
-use crate::core::value::{Endian, Width};
+use crate::error::BusError;
+use crate::value::{Endian, Width};
 use ::core::fmt;
 
 /// The result of a guest access.
@@ -37,7 +37,7 @@ pub type MemResult<T = ()> = ::core::result::Result<T, BusError>;
 /// decode is in front of it.
 ///
 /// [`Mapping::with_perms`]: super::Mapping::with_perms
-/// [`usermode::Prot`]: crate::usermode::Prot
+/// [`usermode::Prot`]: https://docs.rs/rsemu-usermode/latest/rsemu_usermode/struct.Prot.html
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Perms(pub u8);
@@ -965,7 +965,7 @@ pub trait MemOps: fmt::Debug + Send + Sync {
     /// lazily-advanced device's own event — never with the mere passage of
     /// time between those (a free-running counter is not steady).
     ///
-    /// What [`core::idle`](crate::core::idle) asks before it lets a
+    /// What [`core::idle`](crate::idle) asks before it lets a
     /// processor's poll loop be skipped: a loop whose loads are all steady,
     /// and that leaves its registers as it found them, does the same thing
     /// every iteration until the next event. `false` — the default — keeps
@@ -987,7 +987,7 @@ pub trait MemOps: fmt::Debug + Send + Sync {
     /// `steady_read`'s answer, which is right for every region that does not
     /// tell the two apart.
     ///
-    /// [`core::idle`](crate::core::idle) asks this of every fetch while it
+    /// [`core::idle`](crate::idle) asks this of every fetch while it
     /// records an iteration, and of the loop's **head** alone before it lets
     /// a kept confirmation stand. So an implementation whose answer can
     /// change other than through a write on the bus — a filter whose state
@@ -1007,7 +1007,7 @@ pub trait MemOps: fmt::Debug + Send + Sync {
     /// it stands. So writes that leave the register reading what it read
     /// before have changed nothing.
     ///
-    /// What [`core::idle`](crate::core::idle) asks of a poll loop's stores to
+    /// What [`core::idle`](crate::idle) asks of a poll loop's stores to
     /// a device: a loop that writes a configuration register and puts it back
     /// every iteration (a kernel switching its protection on and off around
     /// a system call) is as idle as one that never wrote it. `false` — the

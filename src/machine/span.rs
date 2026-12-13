@@ -163,7 +163,7 @@ impl<'a> SourceFile<'a> {
     }
 
     /// `name:line:col` for an offset — the location half of an
-    /// [`Error::Config`](crate::core::Error::Config).
+    /// [`Error::Config`](crate::Error::Config).
     pub fn position(&self, offset: u32) -> String {
         let loc = self.location(offset);
         let mut s = String::from(self.name);

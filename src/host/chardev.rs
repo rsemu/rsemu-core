@@ -25,7 +25,7 @@
 //!   *device's* (an Apple 1 keyboard is upper-case with bit 7 strapped high),
 //!   and never this layer's.
 //!
-//! [`terminal`]: super::terminal
+//! [`terminal`]: https://docs.rs/rsemu-host/latest/rsemu_host/terminal/
 //!
 //! # Ports are opened by name
 //!
@@ -43,7 +43,7 @@
 //!
 //! [`ports`] used to be a process-wide `static`, which meant two machines built
 //! in one process with the same port name shared a keyboard. It is now a view
-//! onto the build's own [`HostObjects`](crate::core::hosts::HostObjects), which
+//! onto the build's own [`HostObjects`](crate::hosts::HostObjects), which
 //! `RealizeOptions` carries beside its `MediaTable`: the `port` property means
 //! exactly what it always meant, and the "give ports distinct names per
 //! machine" caveat is gone, because distinct machines have distinct tables.
@@ -117,7 +117,7 @@ pub trait CharDevice: Send + Sync + fmt::Debug {
     /// Whether a byte is waiting for the guest, if the backend can say
     /// without taking it. `None` — the default — for a backend that cannot
     /// (a terminal): a device asked whether a read would take one then has
-    /// to assume it might ([`MemOps::steady_read`](crate::core::space::MemOps::steady_read)).
+    /// to assume it might ([`MemOps::steady_read`](crate::space::MemOps::steady_read)).
     fn input_pending(&self) -> Option<bool> {
         None
     }
@@ -163,12 +163,12 @@ pub const PORT_CAPACITY: usize = 64 * 1024;
 /// between the process's stdin/stdout and one of these, so nothing in the
 /// scheduler ever performs a system call.
 ///
-/// [`Terminal::pump`]: super::terminal::Terminal::pump
+/// [`Terminal::pump`]: https://docs.rs/rsemu-host/latest/rsemu_host/terminal/struct.Terminal.html#method.pump
 pub struct CharPort {
-    state: crate::core::sync::Mutex<PortState>,
+    state: crate::sync::Mutex<PortState>,
     /// Who [`CharPort::feed`] tells first ([`CharDevice::listen`]). Its own
     /// leaf, never held across a call to one of them.
-    listeners: crate::core::sync::Mutex<Vec<Weak<dyn InputListener>>>,
+    listeners: crate::sync::Mutex<Vec<Weak<dyn InputListener>>>,
 }
 
 /// The two queues. Separate struct so one lock covers both, which keeps
@@ -210,8 +210,8 @@ impl CharPort {
         CharPort {
             // A leaf: nothing is ever locked while this one is held, so it
             // nests under a device's own state lock and under the bus.
-            state: crate::core::sync::Mutex::new(PortState::default()),
-            listeners: crate::core::sync::Mutex::new(Vec::new()),
+            state: crate::sync::Mutex::new(PortState::default()),
+            listeners: crate::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -330,7 +330,7 @@ impl CharDevice for CharPort {
 ///
 /// See the module docs for why a *name* is the only thing that can travel from
 /// a machine description into a device constructor, and
-/// [`core::hosts`](crate::core::hosts) for the table this is a view onto.
+/// [`core::hosts`](crate::hosts) for the table this is a view onto.
 pub mod ports {
     use super::CharPort;
     use alloc::string::String;
@@ -339,10 +339,10 @@ pub mod ports {
 
     use ::core::any::Any;
 
-    use crate::core::error::Result;
-    use crate::core::hosts::{HostKind, HostObjects};
-    use crate::core::props::Props;
-    use crate::core::record::{Channel, FnSink, InputSink};
+    use crate::error::Result;
+    use crate::hosts::{HostKind, HostObjects};
+    use crate::props::Props;
+    use crate::record::{Channel, FnSink, InputSink};
 
     /// The kind a character port is filed under in a build's
     /// [`HostObjects`].
@@ -350,7 +350,7 @@ pub mod ports {
     /// A [door](HostKind::door): what a person types at a console is
     /// non-deterministic input, and this is the object it crosses at. The
     /// factory is what lets
-    /// [`HostObjects::seal`](crate::core::hosts::HostObjects::seal) wire a
+    /// [`HostObjects::seal`](crate::hosts::HostObjects::seal) wire a
     /// console to a recorder without the caller having to know the port's name
     /// — which is exactly what `rsemu run … --record-input` cannot know, since
     /// the name comes out of the machine file.
@@ -363,7 +363,7 @@ pub mod ports {
     ///
     /// # Errors
     ///
-    /// [`crate::core::Error::Config`] if another kind of host object is already open
+    /// [`crate::Error::Config`] if another kind of host object is already open
     /// under that name, which is a collision between two host modules rather
     /// than anything a machine file can cause.
     pub fn open(hosts: &HostObjects, name: &str) -> Result<Arc<CharPort>> {
@@ -374,7 +374,7 @@ pub mod ports {
     /// for, creating it on first mention.
     ///
     /// The **device** side, called from `new(props)` — acquiring a host object
-    /// is allocation, and [`core::hosts`](crate::core::hosts) argues why. A
+    /// is allocation, and [`core::hosts`](crate::hosts) argues why. A
     /// `Props` that belongs to no build gets a private one, so a device a unit
     /// test constructed directly still works and simply meets nobody.
     ///
@@ -414,7 +414,7 @@ pub mod ports {
     /// `chardev:console`, which is the same `(kind, name)` pair the host-object
     /// table files the port under — so a board whose console has no channel is
     /// named by this string when
-    /// [`HostObjects::seal`](crate::core::hosts::HostObjects::seal) refuses it.
+    /// [`HostObjects::seal`](crate::hosts::HostObjects::seal) refuses it.
     #[must_use]
     pub fn channel(name: &str) -> Channel {
         Channel::new(KIND, name)
@@ -422,7 +422,7 @@ pub mod ports {
 
     /// The [`InputSink`] that feeds a recorded payload to `port`.
     ///
-    /// The whole adapter between [`core::record`](crate::core::record) and this
+    /// The whole adapter between [`core::record`](crate::record) and this
     /// module, and the ten lines whose absence meant the CLI's own console was
     /// unrecorded while a test that wrote these two closures by hand recorded
     /// one fine (`core::record`, "what a *new* device has to do").

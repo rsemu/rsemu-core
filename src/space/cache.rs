@@ -56,7 +56,7 @@
 //! derived cache in the tree already has (`ROADMAP.md` §15, invariant 3), and
 //! it is weaker than the guard's in one way worth stating: while a
 //! [`TopologyGuard`](super::TopologyGuard) is *open*, [`AddressSpace::read`]
-//! answers [`BusError::Retry`](crate::core::BusError::Retry) and a cache whose
+//! answers [`BusError::Retry`](crate::BusError::Retry) and a cache whose
 //! generation still matches answers from the map as it stood. A retopology is
 //! made at a safe point, with the CPUs it could race stopped, so no guest can
 //! observe the difference; a caller that needs the guard's exclusion — a
@@ -149,7 +149,7 @@ use super::flat::{Buckets, Spanned};
 use super::{
     AddressSpace, FlatEntry, FlatTarget, FlatView, MemAttrs, MemResult, Perms, RamStore, RomStore,
 };
-use crate::core::value::{Endian, Width};
+use crate::value::{Endian, Width};
 
 /// The memory behind one [`Span`].
 #[derive(Debug, Clone)]

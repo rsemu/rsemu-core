@@ -71,7 +71,7 @@
 //!
 //! Counters collected *from* a machine rather than pushed into a static — the
 //! per-CPU translation statistics, the per-domain tick totals — have no such
-//! problem, and [`crate::host::trace`] gathers those straight off the
+//! problem, and [`rsemu_host::trace`](https://docs.rs/rsemu-host/latest/rsemu_host/trace/) gathers those straight off the
 //! [`Machine`](crate::machine::Machine) — the per-CPU ones through each core
 //! family's [`cpu::TraceHook`].
 
@@ -80,7 +80,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 #[cfg(feature = "trace")]
-use crate::core::sync::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::{AtomicU32, AtomicU64, Ordering};
 
 // ---------------------------------------------------------------------------
 // Channels
@@ -136,7 +136,7 @@ impl Channel {
     ///
     /// Counted by each core into its own [`Exceptions`] at the one function
     /// every engine funnels a taken exception through, and read off the
-    /// machine through [`Device::exceptions`](crate::core::device::Device::exceptions)
+    /// machine through [`Device::exceptions`](crate::device::Device::exceptions)
     /// when the run ends — so, like `cpu`, it is attributed to an instance
     /// path, and unlike `cpu` it needs no constructor interception to reach
     /// the core.
@@ -252,7 +252,7 @@ impl Counter {
     /// The base of the *reason* each round ended: slot `ENDED + n` counts the
     /// rounds that reported `Ended(n)`.
     ///
-    /// Five wide today ([`Ended::COUNT`](crate::core::sched::Ended::COUNT)) in
+    /// Five wide today ([`Ended::COUNT`](crate::sched::Ended::COUNT)) in
     /// a window of eight, so a sixth reason needs no slot arithmetic anywhere.
     /// The rows sum to `sched.quanta` exactly: every round ends for exactly one
     /// reason.
@@ -346,7 +346,7 @@ pub fn any() -> bool {
 ///
 /// A build without the `trace` feature counts nothing and says nothing; the
 /// layer that has to *refuse* rather than ignore is the command line, and
-/// [`crate::host::trace`] is where that refusal lives.
+/// [`rsemu_host::trace`](https://docs.rs/rsemu-host/latest/rsemu_host/trace/) is where that refusal lives.
 pub fn enable(ch: Channel) {
     #[cfg(feature = "trace")]
     {
@@ -469,7 +469,7 @@ pub fn get(c: Counter) -> u64 {
 ///
 /// A process with more MMIO regions than this counts its first `MMIO_REGIONS`
 /// and reports the rest as one overflow header line rather than silently
-/// folding them into region zero; [`crate::host::trace`] is what writes that
+/// folding them into region zero; [`rsemu_host::trace`](https://docs.rs/rsemu-host/latest/rsemu_host/trace/) is what writes that
 /// line. The largest board in the tree interns a few dozen.
 pub const MMIO_REGIONS: usize = 256;
 
@@ -483,18 +483,17 @@ static MMIO_COUNTERS: [AtomicU64; MMIO_REGIONS * 2] = {
 
 /// The names behind the ids, and the identity each id was handed out for.
 ///
-/// [`Global`](crate::core::sync::Global) rather than a `Mutex`, per
+/// [`Global`](crate::sync::Global) rather than a `Mutex`, per
 /// `core::sync`'s rule for a table that lives in a `static`, at
-/// [`LockRank::LEAF`](crate::core::sync::LockRank::LEAF): it is taken at
+/// [`LockRank::LEAF`](crate::sync::LockRank::LEAF): it is taken at
 /// *flatten* time, underneath the topology write that is rebuilding the view,
 /// and never on an access path.
 #[cfg(feature = "trace")]
-static MMIO_NAMES: crate::core::sync::Global<MmioNames> =
-    crate::core::sync::Global::new(MmioNames {
-        names: Vec::new(),
-        by_key: BTreeMap::new(),
-        dropped: 0,
-    });
+static MMIO_NAMES: crate::sync::Global<MmioNames> = crate::sync::Global::new(MmioNames {
+    names: Vec::new(),
+    by_key: BTreeMap::new(),
+    dropped: 0,
+});
 
 /// The interning table [`mmio_intern`] keeps.
 #[cfg(feature = "trace")]
@@ -636,7 +635,7 @@ pub fn mmio_get(id: u16, write: bool) -> u64 {
 /// is a `Device` with an instance path, and "which processor took the page
 /// faults" is most of what anyone asks of this channel. So the counters live in
 /// the core, and the collector reads them off the machine through
-/// [`Device::exceptions`](crate::core::device::Device::exceptions) exactly as
+/// [`Device::exceptions`](crate::device::Device::exceptions) exactly as
 /// it reads tick totals off the clock tree. Two machines in one process, or
 /// two tests in one test binary, therefore never see each other's counts.
 ///
@@ -801,13 +800,13 @@ impl Exceptions {
 /// mask would count some of its exceptions and not others. The counter core's
 /// own tests hold this, and so does [`counting_exceptions`].
 ///
-/// [`LockRank::UNCHECKED`](crate::core::sync::LockRank::UNCHECKED) rather than
+/// [`LockRank::UNCHECKED`](crate::sync::LockRank::UNCHECKED) rather than
 /// the `LEAF` a `static` usually takes: a core's test holds it for the whole of
 /// a run, underneath every lock the machine takes, which no rank but "outside
 /// the ladder" describes.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) static TEST_SERIAL: crate::core::sync::Global<()> =
-    crate::core::sync::Global::with_rank(crate::core::sync::LockRank::UNCHECKED, ());
+pub(crate) static TEST_SERIAL: crate::sync::Global<()> =
+    crate::sync::Global::with_rank(crate::sync::LockRank::UNCHECKED, ());
 
 /// Held by a test that asserts what a core's [`Exceptions`] counted: `exc` is
 /// on, and nothing else in the process can switch it off, until it drops.
@@ -818,7 +817,7 @@ pub(crate) static TEST_SERIAL: crate::core::sync::Global<()> =
 #[doc(hidden)]
 #[allow(dead_code)] // the cores' tests are its callers; a build with no core has none
 pub struct CountingExceptions {
-    _serial: crate::core::sync::GlobalGuard<'static, ()>,
+    _serial: crate::sync::GlobalGuard<'static, ()>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -896,15 +895,15 @@ pub fn quantum(span_ns: u64, budgets: u64, ticks: u64, events: u64) {
 ///
 /// **This is the whole of the scheduler hook**, and the one line another file
 /// is asked to add:
-/// `crate::core::trace::quantum_report(&report);` immediately after a round's
+/// `crate::trace::quantum_report(&report);` immediately after a round's
 /// events have been dispatched. It is written against
-/// [`QuantumReport`](crate::core::sched::QuantumReport) rather than against
+/// [`QuantumReport`](crate::sched::QuantumReport) rather than against
 /// four numbers so that the call site is a line rather than a paragraph, and it
 /// returns before touching the report at all when the channel is off — so a
 /// build with the feature compiled in and `sched` disabled pays one relaxed
 /// load, and a build without the feature pays nothing whatever.
 #[inline]
-pub fn quantum_report(report: &crate::core::sched::QuantumReport) {
+pub fn quantum_report(report: &crate::sched::QuantumReport) {
     if !on(Channel::SCHED) {
         return;
     }
@@ -988,7 +987,7 @@ impl Table {
     /// Every row, in sorted order.
     ///
     /// So that a collector can total up rows it did not write — which is how
-    /// [`crate::host::trace`] sums per-core counters into machine-wide ones
+    /// [`rsemu_host::trace`](https://docs.rs/rsemu-host/latest/rsemu_host/trace/) sums per-core counters into machine-wide ones
     /// without a second accumulator that could disagree with the table.
     pub fn rows(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
         self.rows
@@ -1116,7 +1115,7 @@ impl EventKind {
 
     /// A processor is spinning on a load whose value does not change. The
     /// first producer, and what this shape was drawn around
-    /// ([`crate::core::spin`]).
+    /// ([`crate::spin`]).
     pub const SPIN: EventKind = EventKind(1);
 
     /// A short name, for a message and for a log line. `None` for a kind this
@@ -1158,7 +1157,7 @@ impl ::core::fmt::Display for EventKind {
 /// which instruction, which address, what value, how many times, and what the
 /// address turned out to be — chosen as the *intersection* of what such a
 /// diagnostic reports rather than the union of what one of them might want.
-/// [`crate::core::spin`] is the first producer and [`EventKind`] is open so it
+/// [`crate::spin`] is the first producer and [`EventKind`] is open so it
 /// is not the last.
 ///
 /// # Where these are collected
@@ -1178,7 +1177,7 @@ pub struct Event {
     /// Which processor: the index the machine gave it when it handed out the
     /// diagnostic, counting only the devices that could report, in declaration
     /// order. See
-    /// [`Device::set_spin_detector`](crate::core::device::Device::set_spin_detector)
+    /// [`Device::set_spin_detector`](crate::device::Device::set_spin_detector)
     /// for why that rather than the requester id.
     pub cpu: u32,
     /// The address of the instruction responsible.

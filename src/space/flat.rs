@@ -88,8 +88,8 @@
 use super::attrs::{AccessConstraints, Masters, MemAttrs, MemOps, MemResult, Perms};
 use super::region::{AliasId, CombinePolicy, Mapping, RegionKind, RegionRef, RomWrite};
 use super::store::{RamStore, RomStore};
-use crate::core::error::{BusError, Error};
-use crate::core::value::{Endian, Width};
+use crate::error::{BusError, Error};
+use crate::value::{Endian, Width};
 use ::core::sync::atomic::{AtomicU64, Ordering};
 use alloc::collections::BTreeMap;
 use alloc::string::ToString;
@@ -104,7 +104,7 @@ use alloc::vec::Vec;
 pub(super) const MAX_DEPTH: u32 = 64;
 
 /// Which MMIO aperture a flat leaf dispatches to, as a dense index into the
-/// per-region counters of [`crate::core::trace`].
+/// per-region counters of [`crate::trace`].
 ///
 /// The identity the dispatch site never had. [`MemOps`] is a trait object and
 /// the human-readable name lives on a [`Region`](super::Region) one layer up,
@@ -118,7 +118,7 @@ pub(super) const MAX_DEPTH: u32 = 64;
 /// `docs/testing/tracing.md` has the measurement, including the callgrind
 /// numbers showing the RAM read and store paths unmoved to the instruction.
 ///
-/// Ids are handed out by [`crate::core::trace::mmio_intern`] in the order a
+/// Ids are handed out by [`crate::trace::mmio_intern`] in the order a
 /// flatten meets apertures, which is mapping order in the description, so two
 /// flattenings of one tree agree and a trace of a deterministic run is
 /// reproducible. Two mappings of the same [`MemOps`] — a mirror, an aperture
@@ -130,7 +130,7 @@ pub struct RegionId(pub u16);
 
 impl RegionId {
     /// The id an MMIO leaf gets when the process has interned more apertures
-    /// than [`crate::core::trace::MMIO_REGIONS`] — and the id every leaf has in
+    /// than [`crate::trace::MMIO_REGIONS`] — and the id every leaf has in
     /// a build without the `trace` feature, which interns nothing.
     ///
     /// It is out of range of the counter array by construction, so a hook on
@@ -376,7 +376,7 @@ impl FlatLeaf {
                 // tracing. `docs/testing/tracing.md` records the numbers and
                 // what it means for a row: a monitor that polls a device
                 // aperture is in the count with the guest.
-                crate::core::trace::mmio(id.0, false);
+                crate::trace::mmio(id.0, false);
                 ops.read(off, dst, attrs)
             }
         }
@@ -408,7 +408,7 @@ impl FlatLeaf {
             // The buffer is materialised here, where the call that fills it
             // dwarfs it.
             FlatTarget::Io(ops, id) => {
-                crate::core::trace::mmio(id.0, false);
+                crate::trace::mmio(id.0, false);
                 let n = width.bytes() as usize;
                 let mut buf = [0u8; 8];
                 ops.read(off, &mut buf[..n], attrs)?;
@@ -437,7 +437,7 @@ impl FlatLeaf {
                 RomWrite::Fault => Err(BusError::BadAccess),
             },
             FlatTarget::Io(ops, id) => {
-                crate::core::trace::mmio(id.0, true);
+                crate::trace::mmio(id.0, true);
                 ops.write(off, src, attrs)
             }
         }
@@ -470,7 +470,7 @@ impl FlatLeaf {
             // device access is not width-bounded. Materialise them here, where
             // the call that follows dwarfs the buffer.
             FlatTarget::Io(ops, id) => {
-                crate::core::trace::mmio(id.0, true);
+                crate::trace::mmio(id.0, true);
                 let buf = Bytes::of(value, self.constraints.endian);
                 ops.write(off, buf.of_width(width), attrs)
             }
@@ -493,7 +493,7 @@ impl FlatLeaf {
             return Err(BusError::Protected);
         }
         self.constraints.check_here(off, width, attrs)?;
-        crate::core::trace::mmio(id.0, false);
+        crate::trace::mmio(id.0, false);
         let n = width.bytes() as usize;
         let mut buf = [0u8; 8];
         ops.read(off, &mut buf[..n], attrs)?;
@@ -517,7 +517,7 @@ impl FlatLeaf {
             return Err(BusError::Protected);
         }
         self.constraints.check_here(off, width, attrs)?;
-        crate::core::trace::mmio(id.0, true);
+        crate::trace::mmio(id.0, true);
         let buf = Bytes::of(value, self.constraints.endian);
         ops.write(off, buf.of_width(width), attrs)
     }
@@ -1660,7 +1660,7 @@ impl FlatView {
 /// leaves exist. Two mappings of one device therefore share an id, which is
 /// what a reader wants: a mirrored aperture is not a second chip.
 ///
-/// The ids themselves come from [`crate::core::trace::mmio_intern`], which is
+/// The ids themselves come from [`crate::trace::mmio_intern`], which is
 /// process-wide rather than per-view, and deliberately: a flat view is derived
 /// state that a retopology throws away, so a count kept per view would be reset
 /// by a guest storing to a BAR, and two address spaces on one machine — an x86
@@ -1694,10 +1694,7 @@ impl IoIds {
             RegionKind::Io(ops) => {
                 let key = Self::key(ops);
                 if let alloc::collections::btree_map::Entry::Vacant(slot) = self.by_ops.entry(key) {
-                    slot.insert(RegionId(crate::core::trace::mmio_intern(
-                        key,
-                        region.name(),
-                    )));
+                    slot.insert(RegionId(crate::trace::mmio_intern(key, region.name())));
                 }
             }
             RegionKind::Alias(alias) => self.collect_region(alias.target(), depth + 1),

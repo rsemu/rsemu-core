@@ -187,7 +187,7 @@ fn export_ids_name_themselves_for_an_error_message() {
 #[test]
 fn realize_errors_name_the_instance() {
     let mut q = Deferred::new();
-    let ctx_hosts = crate::core::HostObjects::new();
+    let ctx_hosts = crate::HostObjects::new();
     let ctx = RealizeCtx::new("pci.0.nvme", RequesterId(7), &mut q, &ctx_hosts);
     assert_eq!(ctx.path(), "pci.0.nvme");
     assert_eq!(ctx.requester(), RequesterId(7));
@@ -201,7 +201,7 @@ fn a_context_can_defer_during_realize() {
     let ran = Arc::new(AtomicU32::new(0));
     let mut q = Deferred::new();
     {
-        let ctx_hosts = crate::core::HostObjects::new();
+        let ctx_hosts = crate::HostObjects::new();
         let mut ctx = RealizeCtx::new("cpu", RequesterId::ANONYMOUS, &mut q, &ctx_hosts);
         let r = Arc::clone(&ran);
         ctx.defer(move || {

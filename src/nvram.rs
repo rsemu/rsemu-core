@@ -5,7 +5,7 @@
 //! A cartridge with a battery over its RAM — a SNES game's SRAM, an NES
 //! board's `$6000` work RAM, a Game Boy MBC's external RAM — keeps the player's
 //! save through a power cycle. The device models that already: its
-//! [`reset`](crate::core::Device::reset) leaves the cells alone when the board
+//! [`reset`](crate::Device::reset) leaves the cells alone when the board
 //! has a battery. What it cannot model is the *next visit*: a new process, a
 //! new browser tab, builds a new device with zeroed cells. Carrying the cells
 //! across is the front end's job, the same way carrying a disk image is, and a
@@ -71,9 +71,9 @@ use ::core::fmt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{Export, ExportId};
-use crate::core::error::{Error, Result};
-use crate::core::space::RamStore;
+use crate::device::{Export, ExportId};
+use crate::error::{Error, Result};
+use crate::space::RamStore;
 
 /// Battery-kept state that is not RAM, saved after it. The
 /// [module documentation](self#state-beside-the-ram-the-trailer) has the
@@ -251,7 +251,7 @@ impl BatteryRam {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::sync::AtomicU64;
+    use crate::sync::AtomicU64;
 
     #[test]
     fn reads_and_writes_the_store_it_was_given() {
@@ -276,7 +276,7 @@ mod tests {
 
     /// Four bytes that must start with `T`, or be all zeroes.
     #[derive(Debug, Default)]
-    struct Tail(crate::core::sync::Mutex<[u8; 4]>);
+    struct Tail(crate::sync::Mutex<[u8; 4]>);
 
     impl BatteryTrailer for Tail {
         fn size(&self) -> u64 {

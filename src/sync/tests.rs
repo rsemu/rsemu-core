@@ -223,7 +223,7 @@ macro_rules! backend_suite {
             use alloc::sync::Arc;
             use alloc::vec::Vec;
             use $backend as sync;
-            use $crate::core::sync::{LockRank, held_rank, violates_lock_order};
+            use $crate::sync::{LockRank, held_rank, violates_lock_order};
 
             #[test]
             fn a_guard_is_exclusive_and_releases_on_drop() {
@@ -434,12 +434,12 @@ macro_rules! backend_suite {
     };
 }
 
-backend_suite!(single_backend, crate::core::sync::single);
+backend_suite!(single_backend, crate::sync::single);
 #[cfg(all(
     feature = "std",
     any(not(target_family = "wasm"), feature = "wasm-threads")
 ))]
-backend_suite!(native_std_backend, crate::core::sync::native_std);
+backend_suite!(native_std_backend, crate::sync::native_std);
 
 /// The §4.7 requirement, in miniature: the same workload, the same answer,
 /// under both backends in the same binary.

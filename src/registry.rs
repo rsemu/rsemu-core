@@ -23,9 +23,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass};
-use crate::core::error::{Error, Result};
-use crate::core::props::Props;
+use crate::device::{Device, DeviceClass};
+use crate::error::{Error, Result};
+use crate::props::Props;
 
 /// The set of device classes this build can instantiate.
 ///

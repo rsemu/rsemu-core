@@ -1,8 +1,8 @@
 //! Device classes the description language ships with.
 //!
-//! Almost every device is a feature-gated model under [`dev`](crate::dev) or
-//! [`cpu`](crate::cpu). A handful are not, because they are not models of
-//! anything: `ram` is a block of bytes with an address, and every machine in
+//! CPU and device crates provide feature-gated models. The framework
+//! provides the classes needed by every machine description. For example,
+//! `ram` is a block of bytes with an address, and every machine in
 //! every catalog needs one. `ROADMAP.md` §5's own worked example opens with
 //! `object wram "ram" { size = 2K }`, so a build that can parse that example
 //! and then cannot realize it has a hole in it.
@@ -34,16 +34,16 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
-use crate::core::error::{Error, Result};
-use crate::core::props::{Props, ValueKind};
-use crate::core::rand::{derive_seed, draw};
-use crate::core::registry::Registry;
-use crate::core::space::{RamStore, Region, RegionRef, RomStore, RomWrite};
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU64, Ordering};
+use crate::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::error::{Error, Result};
 use crate::machine::realize::{BindCtx, Bindings, Instance};
 use crate::machine::validate::{ClassSchema, PropSchema};
+use crate::props::{Props, ValueKind};
+use crate::rand::{derive_seed, draw};
+use crate::registry::Registry;
+use crate::space::{RamStore, Region, RegionRef, RomStore, RomWrite};
+use crate::state::{ChunkReader, ChunkWriter, Sink, Source};
+use crate::sync::{AtomicU64, Ordering};
 
 /// The class name a machine file writes.
 const RAM_CLASS_NAME: &str = "ram";
@@ -81,9 +81,9 @@ const POWER_ON_VALUES: &[&str] = &["zero", "pattern"];
 /// # Power-on content
 ///
 /// `power-on = "zero"` (the default) clears it. `power-on = "pattern"` fills
-/// it instead with a SplitMix64 stream ([`crate::core::rand::draw`]) seeded
+/// it instead with a SplitMix64 stream ([`crate::rand::draw`]) seeded
 /// from `seed` mixed with the instance path
-/// ([`crate::core::rand::derive_seed`]), so a run replays exactly and two
+/// ([`crate::rand::derive_seed`]), so a run replays exactly and two
 /// objects on one board hold different bytes. That is the hardware-faithful
 /// choice for an SRAM: a cell's power-up state is not defined (RM0433 gives
 /// the STM32H7's SRAMs no reset value, and its RAMECC chapter has software
@@ -266,7 +266,7 @@ impl Rom {
         let size = r.require_size("size")?;
         let image = r
             .optional_media("image")?
-            .map(crate::core::props::Media::to_bytes);
+            .map(crate::props::Media::to_bytes);
         let fill = r.or_range("fill", 0u64, 0..=0xff)? as u8;
         r.finish()?;
         if size == 0 {
@@ -544,9 +544,9 @@ pub fn clock_schema() -> ClassSchema {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rail {
-    /// Ground: [`Drive::Low`](crate::core::wire::Drive::Low), for ever.
+    /// Ground: [`Drive::Low`](crate::wire::Drive::Low), for ever.
     Gnd,
-    /// The supply: [`Drive::High`](crate::core::wire::Drive::High), for ever.
+    /// The supply: [`Drive::High`](crate::wire::Drive::High), for ever.
     Vcc,
 }
 
@@ -572,10 +572,10 @@ impl Rail {
     /// What it presents on every net it is wired to: a strong drive, because a
     /// rail is the strongest thing on a board and a pull resistor loses to it.
     #[must_use]
-    pub const fn drive(self) -> crate::core::wire::Drive {
+    pub const fn drive(self) -> crate::wire::Drive {
         match self {
-            Rail::Gnd => crate::core::wire::Drive::Low,
-            Rail::Vcc => crate::core::wire::Drive::High,
+            Rail::Gnd => crate::wire::Drive::Low,
+            Rail::Vcc => crate::wire::Drive::High,
         }
     }
 

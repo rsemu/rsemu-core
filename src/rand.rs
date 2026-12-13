@@ -4,7 +4,7 @@
 //!
 //! `CLAUDE.md` says any non-deterministic input crossing into the machine goes
 //! through the record/replay seam or it is a determinism bug, and
-//! [`core::record`](crate::core::record)'s own table answers the entropy row
+//! [`core::record`](crate::record)'s own table answers the entropy row
 //! with *"already deterministic: `virtio-rng` is a seeded SplitMix64"*. That
 //! is the right answer — a seed is not an input arriving at an instant, it is
 //! part of the machine's **initial state**, so it is configuration rather than
@@ -37,8 +37,8 @@
 //! Number Generators* (OOPSLA 2014), §4. A published algorithm, with good
 //! enough statistical properties for this and no claim to be more.
 
-use crate::core::error::Result;
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use crate::error::Result;
+use crate::state::{ChunkReader, ChunkWriter, Sink, Source};
 
 /// SplitMix64's golden-ratio increment.
 const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -63,7 +63,7 @@ const fn mix(z: u64) -> u64 {
 /// A board declares **one** number — `param seed = 1`, handed to every device
 /// that needs it — and each instance still gets a stream of its own, because
 /// the instance path goes into the mix. That path is the snapshot chunk key
-/// ([`RealizeCtx::path`](crate::core::device::RealizeCtx::path)), so it is
+/// ([`RealizeCtx::path`](crate::device::RealizeCtx::path)), so it is
 /// stable for the life of the machine and a restored snapshot derives the same
 /// number.
 ///

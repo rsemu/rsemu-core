@@ -206,7 +206,7 @@ fn every_sink_is_send_and_sync() {
 #[test]
 fn a_pad_port_sink_holds_a_level() {
     #[derive(Debug, Default)]
-    struct Seen(crate::core::sync::Mutex<alloc::vec::Vec<(usize, u16)>>);
+    struct Seen(crate::sync::Mutex<alloc::vec::Vec<(usize, u16)>>);
     impl PadPort for Seen {
         fn set(&self, port: usize, mask: u16) {
             self.0.lock().push((port, mask));
@@ -232,5 +232,5 @@ fn a_pad_port_sink_holds_a_level() {
     assert_eq!(sink.held(), buttons::B);
 
     let hook = PadHook::new("seen", |_| None);
-    assert!(take_pad(&[hook], &crate::core::HostObjects::new()).is_none());
+    assert!(take_pad(&[hook], &crate::HostObjects::new()).is_none());
 }

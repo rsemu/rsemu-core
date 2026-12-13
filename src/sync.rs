@@ -207,7 +207,7 @@
 //!   [`Mutex::lock`] returns the guard and ignores poisoning.
 
 // Paths to the standard `core` are written `::core::` throughout: this module
-// *is* `crate::core::sync`, and the leading `::` removes any doubt about which
+// *is* `crate::sync`, and the leading `::` removes any doubt about which
 // `core` a reader is looking at.
 use ::core::fmt;
 use ::core::marker::PhantomData;
@@ -233,7 +233,7 @@ pub use ::core::sync::atomic::{AtomicI64, AtomicU64};
 /// Which concurrency backend this build selected.
 ///
 /// Exposed because "which rsemu is this?" is a real question with a
-/// build-specific answer (see [`crate::build_info`]), and because the
+/// build-specific answer (see [`rsemu::build_info`](https://docs.rs/rsemu/latest/rsemu/fn.build_info.html)), and because the
 /// cross-backend equivalence check of `ROADMAP.md` §4.7 has to name what it
 /// compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -364,7 +364,7 @@ impl LockRank {
     /// exists: only a CPU takes one, and only at an instruction boundary,
     /// before it has issued any access. That is the invariant that makes this
     /// a rank rather than a cycle, and
-    /// [`AddressSpace::bus_lock`](crate::core::space::AddressSpace::bus_lock)
+    /// [`AddressSpace::bus_lock`](crate::space::AddressSpace::bus_lock)
     /// states it where it is upheld.
     ///
     /// The access path's own topology guard is *below* this and is taken
@@ -750,7 +750,7 @@ mod rank_track {
 ///
 /// This module is public in every build, not only where it is selected, so the
 /// equivalence tests can run both backends in one binary. Outside those tests,
-/// use the re-exports at the top of [`crate::core::sync`] and let the `cfg`
+/// use the re-exports at the top of [`crate::sync`] and let the `cfg`
 /// choose.
 // Crate-private, deliberately. Nothing outside this crate should be picking a
 // backend by hand: the selected one is re-exported publicly below, so nothing
@@ -1469,7 +1469,7 @@ pub mod native_std {
     /// A mutual-exclusion lock.
     ///
     /// Poisoning is dropped on the floor; see the module documentation of
-    /// [`crate::core::sync`]. A panic while a device lock is held leaves the
+    /// [`crate::sync`]. A panic while a device lock is held leaves the
     /// device in whatever state it reached, exactly as it does under `single`.
     ///
     /// # What an uncontended acquisition costs
@@ -1583,7 +1583,7 @@ pub mod native_std {
     /// holds a lock for long enough to starve anybody.
     #[cfg(target_vendor = "apple")]
     mod raw {
-        use crate::core::sync::{LockRank, single};
+        use crate::sync::{LockRank, single};
         use ::core::ops::{Deref, DerefMut};
         use ::core::sync::atomic::{AtomicU32, Ordering};
         use std::sync::{Condvar, PoisonError};

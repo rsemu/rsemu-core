@@ -126,8 +126,8 @@ use alloc::vec::Vec;
 use super::cache::QuickMap;
 use super::flat::FlatLeaf;
 use super::{AddressSpace, Perms};
-use crate::core::sync::Mutex;
-use crate::core::value::{Endian, Width};
+use crate::sync::Mutex;
+use crate::value::{Endian, Width};
 
 /// One range a filter lets through untouched, in the filter's own offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

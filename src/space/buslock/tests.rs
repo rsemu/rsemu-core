@@ -1,8 +1,8 @@
 use alloc::sync::Arc;
 
 use super::*;
-use crate::core::space::{AddressSpace, MemAttrs, MonitorSlot, RamStore, Region};
-use crate::core::value::Width;
+use crate::space::{AddressSpace, MemAttrs, MonitorSlot, RamStore, Region};
+use crate::value::Width;
 
 fn space() -> Arc<AddressSpace> {
     let space = Arc::new(AddressSpace::new("bus", 32));
@@ -91,7 +91,7 @@ fn a_locked_write_still_breaks_a_sibling_reservation() {
 #[cfg(debug_assertions)]
 #[test]
 fn the_rank_sits_above_bus_and_below_every_fabric() {
-    use crate::core::sync::{held_rank, violates_lock_order};
+    use crate::sync::{held_rank, violates_lock_order};
 
     let lock = BusLock::new();
     // A CPU's session mutex, which is what a core is holding when it takes

@@ -79,9 +79,9 @@
 //!
 //! * [`wav`] captures a stream as a RIFF/WAVE file — headless, dependency-free
 //!   and byte-comparable, so a regression can assert what a machine *sounded*
-//!   like the same way [`png`](super::display::png) asserts what it looked
+//!   like the same way [`png`](https://docs.rs/rsemu-host/latest/rsemu_host/display/png/) asserts what it looked
 //!   like.
-//! * [`crate::wasm`] hands the queue's address to a page, which feeds it to
+//! * [`rsemu::wasm`](https://docs.rs/rsemu/latest/rsemu/wasm/) hands the queue's address to a page, which feeds it to
 //!   WebAudio; `web/` is that page. **This is where a person actually hears
 //!   it.**
 //!
@@ -149,9 +149,9 @@ use ::core::fmt;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::core::clock::GlobalTime;
-use crate::core::error::Result;
-use crate::core::hosts::HostObjects;
+use crate::clock::GlobalTime;
+use crate::error::Result;
+use crate::hosts::HostObjects;
 use crate::machine::{BuildOptions, Machine};
 
 use resample::Resampler;

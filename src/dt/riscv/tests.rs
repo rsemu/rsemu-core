@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::space::{MemOps, RamStore, Region};
+use crate::space::{MemOps, RamStore, Region};
 
 /// A describer with nothing behind it, for the table's own tests.
 #[derive(Debug)]
@@ -16,20 +16,20 @@ impl MemOps for Fake {
         &self,
         _offset: u64,
         _dst: &mut [u8],
-        _attrs: crate::core::space::MemAttrs,
-    ) -> crate::core::space::MemResult {
+        _attrs: crate::space::MemAttrs,
+    ) -> crate::space::MemResult {
         Ok(())
     }
     fn write(
         &self,
         _offset: u64,
         _src: &[u8],
-        _attrs: crate::core::space::MemAttrs,
-    ) -> crate::core::space::MemResult {
+        _attrs: crate::space::MemAttrs,
+    ) -> crate::space::MemResult {
         Ok(())
     }
-    fn constraints(&self) -> crate::core::space::AccessConstraints {
-        crate::core::space::AccessConstraints::IO
+    fn constraints(&self) -> crate::space::AccessConstraints {
+        crate::space::AccessConstraints::IO
     }
 }
 
@@ -81,13 +81,13 @@ fn an_entry_dies_with_its_device() {
 
 #[test]
 fn a_builds_table_is_opened_once_and_shared() {
-    let hosts = crate::core::HostObjects::new();
+    let hosts = crate::HostObjects::new();
     let a = table(&hosts).expect("a fresh table");
     let b = table(&hosts).expect("the same one");
     assert!(Arc::ptr_eq(&a, &b));
     assert!(a.is_empty());
 
-    let elsewhere = crate::core::HostObjects::new();
+    let elsewhere = crate::HostObjects::new();
     assert!(!Arc::ptr_eq(
         &a,
         &table(&elsewhere).expect("another build's")

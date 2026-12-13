@@ -7,8 +7,8 @@
 //! and it is the thing that says whether this design works.
 
 use super::*;
-use crate::core::device::Deferred;
-use crate::core::sync;
+use crate::device::Deferred;
+use crate::sync;
 use ::core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
@@ -2954,7 +2954,7 @@ fn a_debug_burst_reaches_no_hook_on_either_side() {
 /// did not.
 #[test]
 fn a_store_the_host_cannot_back_is_an_error_not_an_abort() {
-    use crate::core::error::Error;
+    use crate::error::Error;
     // Every one of these is a number a property can carry. The first two do
     // not fit `usize` once the alignment slack is added; the third fits and is
     // refused by the allocator (it is past `isize::MAX`, which no allocation

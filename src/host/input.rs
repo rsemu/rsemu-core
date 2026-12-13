@@ -4,7 +4,7 @@
 //! A frontend learns about a keystroke whenever the human makes one, which is
 //! wall-clock time and therefore not something a machine may observe. So
 //! nothing here reads a clock and nothing here holds a socket: an event is
-//! **posted to [`core::record`](crate::core::record)**, which delivers it at
+//! **posted to [`core::record`](crate::record)**, which delivers it at
 //! the top of a scheduling round and logs it against that round's instant.
 //! Replaying the recording re-delivers it there — which is the whole of
 //! `CLAUDE.md`'s "any non-deterministic input crossing into the machine goes
@@ -35,7 +35,7 @@
 //! ```
 //!
 //! Until this module's own log was deleted, the middle column was a private
-//! `Vec<(instant, event)>` here, and [`vnc`](super::vnc) listed the five things
+//! `Vec<(instant, event)>` here, and [`vnc`](https://docs.rs/rsemu-host/latest/rsemu_host/vnc/) listed the five things
 //! the general seam had to offer before it could go. It offers them, and this
 //! is what is left: the event *vocabulary*, the sinks that put an event into a
 //! device, and a twelve-byte encoding for one record — the payload the channel
@@ -49,8 +49,8 @@
 //! *device* to open here: a frontend is not part of the machine, and the
 //! objects its events end up in (a `CharPort`, a `nes::Pad`) are host objects
 //! of their own with their own names. So this channel is not covered by
-//! [`HostObjects::seal`](crate::core::hosts::HostObjects::seal); what covers it
-//! is that [`Recorder::post`](crate::core::record::Recorder::post) refuses an
+//! [`HostObjects::seal`](crate::hosts::HostObjects::seal); what covers it
+//! is that [`Recorder::post`](crate::record::Recorder::post) refuses an
 //! unregistered channel, so a frontend that forgot to register gets an error
 //! rather than an unrecorded run.
 //!
@@ -77,10 +77,10 @@ use alloc::vec::Vec;
 
 use ::core::sync::atomic::{AtomicU16, Ordering};
 
-use crate::core::error::Result;
-use crate::core::hosts::{HostKind, HostObjects};
-use crate::core::record::{Channel, InputSink as RecordSink};
-use crate::core::sync::{LockRank, Mutex};
+use crate::error::Result;
+use crate::hosts::{HostKind, HostObjects};
+use crate::record::{Channel, InputSink as RecordSink};
+use crate::sync::{LockRank, Mutex};
 
 use crate::host::chardev::CharPort;
 use crate::machine::BuildOptions;
@@ -239,7 +239,7 @@ impl InputEvent {
     /// Fixed width on purpose: a payload holding several events is then a plain
     /// array of records, so two keys seen in one poll can be posted together
     /// and arrive together. Little-endian, like every other byte format in the
-    /// tree. The *instant* is not in here — [`core::record`](crate::core::record)
+    /// tree. The *instant* is not in here — [`core::record`](crate::record)
     /// stamps it, in `GlobalTime`'s raw 2⁻⁶⁴-second units, which is what keeps
     /// a replay from landing a fraction of a nanosecond away from where it was
     /// recorded.
@@ -324,7 +324,7 @@ pub fn deliver_all(sinks: &[Box<dyn InputSink>], event: InputEvent) {
 /// something nobody has thought about, and a sealed table should say so instead
 /// of wiring it to a sink that does not fit.
 ///
-/// [`HostKind::door`]: crate::core::hosts::HostKind::door
+/// [`HostKind::door`]: crate::hosts::HostKind::door
 pub const KIND: HostKind = HostKind::new("input");
 
 /// The stream name a frontend gets when it asks for nothing better.
@@ -421,7 +421,7 @@ impl RecordSink for Feed {
     }
 }
 
-/// The [`InputSink`](crate::core::record::InputSink) a recorder registers for
+/// The [`InputSink`](crate::record::InputSink) a recorder registers for
 /// an input stream.
 ///
 /// The whole adapter between `core::record` and this module, and it is a cast:
@@ -440,7 +440,7 @@ pub fn sink(feed: &Arc<Feed>) -> Arc<dyn RecordSink> {
 /// Set 2 rather than set 1 because set 2 is what the keyboard itself sends: an
 /// 8042 receives set 2 on the wire and translates to set 1 on the way to port
 /// 0x60 only when its command byte says to
-/// ([`TRANSLATE`](crate::dev::pc::kbc::TRANSLATE)). Feeding the port set 1 would
+/// ([`TRANSLATE`](https://docs.rs/rsemu-dev-pc/latest/rsemu_dev_pc/kbc/constant.TRANSLATE.html)). Feeding the port set 1 would
 /// be modelling a keyboard that does not exist, and would break the moment a
 /// guest turned translation off — which OS/2 and several DOS extenders do.
 ///
@@ -711,7 +711,7 @@ impl KeyMap {
 /// have typed at the wrong end of the wire.
 pub struct KeyboardSink {
     port: Arc<CharPort>,
-    map: crate::core::sync::Mutex<KeyMap>,
+    map: crate::sync::Mutex<KeyMap>,
 }
 
 impl fmt::Debug for KeyboardSink {
@@ -728,7 +728,7 @@ impl KeyboardSink {
     pub fn new(port: Arc<CharPort>) -> KeyboardSink {
         KeyboardSink {
             port,
-            map: crate::core::sync::Mutex::new(KeyMap::new()),
+            map: crate::sync::Mutex::new(KeyMap::new()),
         }
     }
 }

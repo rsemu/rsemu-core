@@ -74,7 +74,7 @@ fn two_instance_paths_under_one_board_seed_do_not_share_a_stream() {
 
 #[test]
 fn the_position_survives_a_round_trip_and_the_seed_is_not_in_it() {
-    use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+    use crate::state::{MachineShape, Migrations, StateReader, StateWriter};
 
     let mut saved = Stream::new(5);
     for _ in 0..3 {

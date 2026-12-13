@@ -4,7 +4,7 @@
 //! normal rather than exotic (`ROADMAP.md` §4.1), so byte order is carried
 //! explicitly at every boundary instead of being assumed from the host.
 
-use crate::core::error::BusError;
+use crate::error::BusError;
 
 /// The width of a single guest access.
 ///
