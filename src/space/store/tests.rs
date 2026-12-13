@@ -130,6 +130,11 @@ fn a_value_access_off_the_end_is_refused_and_stores_nothing() {
                 Err(BusError::BadAccess),
                 "{width:?} at {offset:#x}"
             );
+            assert_eq!(
+                ram.update_value(offset, width, Endian::Little, |_| panic!("out of bounds")),
+                Err(BusError::BadAccess),
+                "{width:?} at {offset:#x}"
+            );
         }
     }
     assert!(bytes_of(&ram).iter().all(|&b| b == 0));

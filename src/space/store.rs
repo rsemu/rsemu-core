@@ -1511,7 +1511,11 @@ impl RamStore {
                 rmw!(w, u64)
             }
             #[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
-            Width::U64 => return Ok(None),
+            Width::U64 => {
+                // Only an in-bounds update can fall back to two word accesses.
+                cells.first_chunk::<8>().ok_or(BusError::BadAccess)?;
+                return Ok(None);
+            }
         };
         self.mark_stored(offset, width.bytes());
         Ok(Some(old))
