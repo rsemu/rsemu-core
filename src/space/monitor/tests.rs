@@ -32,6 +32,26 @@ fn a_store_outside_the_granule_leaves_it_alone() {
 }
 
 #[test]
+fn shared_mode_survives_releasing_all_slots() {
+    let m = ExclusiveMonitor::new();
+    assert!(!m.is_shared());
+    let first = m.register(3).unwrap();
+    m.reserve(first, 0x1000);
+    assert!(!m.is_shared());
+    m.release(first);
+    let next = m.register(4).unwrap();
+    assert!(!m.is_shared(), "a single recycled slot still runs alone");
+
+    let other = m.register(3).unwrap();
+    assert_eq!(m.outstanding(), 0);
+    assert!(m.is_shared());
+    m.release(next);
+    m.release(other);
+    assert!(!m.has_registrations());
+    assert!(m.is_shared());
+}
+
+#[test]
 fn the_granule_is_the_reserving_cores_own_width() {
     // Two participants with different granules in one table, which is what
     // the packed shift is for.

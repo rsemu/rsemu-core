@@ -416,6 +416,19 @@ impl ExclusiveMonitor {
             .any(|word| word.load(Ordering::Acquire) != 0)
     }
 
+    /// Whether this monitor has entered shared operation.
+    ///
+    /// A second simultaneous registration switches the monitor to guarded
+    /// RAM writes. It stays in that mode even after all slots are released.
+    /// A native engine must check this when offering direct memory accesses
+    /// for a new run, since a cached mapping can outlive that transition.
+    /// A false result says nothing about writers outside this monitor.
+    #[inline]
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        self.outstanding.load(Ordering::Acquire) & SHARED != 0
+    }
+
     /// Give a slot back. The reservation it held, if any, is dropped.
     pub fn release(&self, id: MonitorId) {
         self.clear(id);
