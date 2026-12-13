@@ -65,32 +65,22 @@
 //!
 //! # What it costs on the store path
 //!
-//! [`ExclusiveMonitor::note_store`] is called from `SpaceView::write_span` and
-//! from `SpaceView::write`'s single-entry fast path, which between them every
-//! guest store, every DMA burst and every ROM load funnels through, so its
-//! cost is paid by every board whether or not that board has ever executed an
-//! exclusive. It is **one acquire load of one `u64`** in the case that matters
-//! — no reservation outstanding anywhere in the space, which is the state a
-//! machine is in for all but a few instructions around each acquire/release
-//! pair. Only when that count is non-zero does it look at the slots, and then
-//! it walks the *set bits*, so the work is proportional to the number of
-//! outstanding reservations rather than to the size of the table.
+//! With one registered CPU or none and no outstanding reservation, the
+//! monitor checks one word before and after each store. When a reservation
+//! is live, a short guard in that word orders notification against the
+//! final reservation check and the RAM commit. Only live slots are visited.
 //!
-//! It is called **twice per store**, once on each side of the transfer, for
-//! the reason the next section gives, so the bill is two of those loads. That
-//! is not a figure of speech about how cheap it is: interleaved, pinned, best
-//! of five on an idle host, `AddressSpace::write` of one, two, four and eight
-//! bytes into RAM measured 11.9/11.9/11.9/12.3 ns with the second call and
-//! 12.0/12.1/12.1/12.5 ns without it — a difference inside the run-to-run
-//! spread. Under callgrind, where nothing is inside any spread, a four-byte
-//! store is **277 → 278** host instructions.
+//! Register CPUs before starting the workers. As soon as two CPUs have
+//! slots here, each single value store to resolved RAM holds the guard
+//! through its write, even if the reservation count was zero. This covers
+//! a store that began before the load-exclusive and might otherwise
+//! overwrite one element during a paired commit. The space keeps this
+//! mode after a CPU detaches. It works with mixed granule sizes.
 //!
-//! When a reservation is live, a short guard in the summary word orders
-//! notification against the final reservation check and the RAM commit.
-//! There is no lock acquisition under this guard. The code inside is
-//! limited to the slot table and the one or two resolved RAM elements.
-//! Topology lookup, translation, device access and external callbacks
-//! happen outside it. Unreserved stores still check one word and return.
+//! The guard covers only the slot table and at most two resolved RAM
+//! elements. Topology lookup, translation, device access and external
+//! callbacks happen outside it. Bursts and device writes still use
+//! [`ExclusiveMonitor::note_store`] on both sides of the transfer.
 //!
 //! # What x86 needs, and why it is not this
 //!
@@ -178,8 +168,10 @@
 //!
 //! A store's bytes and the clear that follows them are separate events.
 //! A burst or device transfer that started *before* a reservation can
-//! still be in flight during a store-conditional. The monitor cannot hold
-//! a guard over device calls, which can issue further bus accesses.
+//! still be in flight during a store-conditional. The same applies to an
+//! unregistered writer racing a lone CPU before the space has ever had a
+//! second registration. The monitor cannot hold a guard over device
+//! calls, which can issue further bus accesses.
 //!
 //! `core::space::tests` pins both halves deterministically rather than racing
 //! for them, because a device at the head of a burst's span can be made to
@@ -288,9 +280,9 @@ impl MonitorId {
 pub struct ExclusiveMonitor {
     /// How many bits are set across `live`.
     ///
-    /// Redundant with `live`, and the whole reason the store path is one load:
-    /// a machine with no reservation outstanding reads this, sees zero, and
-    /// touches nothing else.
+    /// The two high bits hold the commit guard and the shared flag. A
+    /// single CPU with no outstanding reservation sees zero and touches
+    /// nothing else.
     ///
     /// **First field, and the reason the slot table is the only boxed part.**
     /// An [`AddressSpace`] holds the monitor inline, so this word sits in the
@@ -313,9 +305,13 @@ pub struct ExclusiveMonitor {
 /// Serialize notification with the final reservation check and the actual
 /// RAM write. Keep the flag in the count's unused top bit so an unreserved
 /// store still needs just one load. There are at most MONITOR_SLOTS claims.
-const COMMIT: u64 = 1 << 63;
+const COMMIT: u64 = 1 << 62;
+// Set before a second registered CPU starts. Keep the flag when CPUs
+// detach, so a writer can never observe a transition back to unchecked
+// stores. The low bits continue to count only live reservations.
+const SHARED: u64 = 1 << 63;
 
-struct CommitGuard<'a>(&'a AtomicU64);
+pub(super) struct CommitGuard<'a>(&'a AtomicU64);
 
 impl Drop for CommitGuard<'_> {
     fn drop(&mut self) {
@@ -393,6 +389,9 @@ impl ExclusiveMonitor {
                         // already clears it; doing it again here costs nothing
                         // and makes the invariant local to this function.
                         self.clear(id);
+                        if w != 0 || seen != 0 {
+                            self.outstanding.fetch_or(SHARED, Ordering::Release);
+                        }
                         return Some(id);
                     }
                     Err(now) => seen = now,
@@ -443,6 +442,40 @@ impl ExclusiveMonitor {
                 return CommitGuard(&self.outstanding);
             }
             ::core::hint::spin_loop();
+        }
+    }
+
+    /// A single value write to resolved RAM. No device callbacks here.
+    /// Once two CPUs share a monitor, start and finish under the same
+    /// guard as a reservation. Otherwise a sibling store could start
+    /// *before* the reservation, pause between notifications, then land
+    /// between the comparison and either write of a paired exclusive.
+    #[inline(always)]
+    pub(super) fn begin_ram_store(&self, addr: u64, len: u64) -> Option<CommitGuard<'_>> {
+        let state = self.outstanding.load(Ordering::Acquire);
+        if state & SHARED != 0 {
+            return Some(self.guard_ram_store(addr, len));
+        }
+        if state != 0 {
+            self.note_store(addr, len);
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn guard_ram_store(&self, addr: u64, len: u64) -> CommitGuard<'_> {
+        let guard = self.commit_guard();
+        if self.outstanding() != 0 {
+            self.break_covering(addr, len);
+        }
+        guard
+    }
+
+    /// An unguarded write still needs its trailing notification.
+    #[inline(always)]
+    pub(super) fn end_ram_store(&self, guard: Option<CommitGuard<'_>>, addr: u64, len: u64) {
+        if guard.is_none() {
+            self.note_store(addr, len);
         }
     }
 
@@ -529,7 +562,7 @@ impl ExclusiveMonitor {
     /// included, which is what both architectures require and is also why the
     /// caller does not have to say who it is.
     ///
-    /// Called **twice** per store, on each side of the transfer: the module
+    /// Called on each side of an unguarded transfer. The module
     /// documentation's "The transfer is the window" says which architectural
     /// rule each call keeps and why one of them cannot do both jobs. Clearing
     /// twice is idempotent, so a caller that can only manage one call is
@@ -542,7 +575,7 @@ impl ExclusiveMonitor {
     pub fn note_store(&self, addr: u64, bytes: u64) {
         // The whole hot path, on every board, in the state a machine is in
         // almost all of the time.
-        if self.outstanding.load(Ordering::Acquire) == 0 {
+        if self.outstanding.load(Ordering::Acquire) & !SHARED == 0 {
             return;
         }
         let _guard = self.commit_guard();
@@ -579,11 +612,10 @@ impl ExclusiveMonitor {
 
     /// How many reservations are outstanding across the whole space.
     ///
-    /// A statistic, for tests and for the monitor command; nothing in the
-    /// emulation path reads it except the store fast path's own zero check.
+    /// Excludes the shared flag and commit guard in the summary word.
     #[must_use]
     pub fn outstanding(&self) -> u64 {
-        self.outstanding.load(Ordering::Relaxed) & !COMMIT
+        self.outstanding.load(Ordering::Relaxed) & !(COMMIT | SHARED)
     }
 }
 

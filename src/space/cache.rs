@@ -29,7 +29,7 @@
 //!
 //! An access through the cache is **the access the space would have made**:
 //! the same value, the same error, the same bytes stored, the same dirty page,
-//! the same call to the exclusive monitor on both sides of a store and — for a
+//! the same interaction with the exclusive monitor and — for a
 //! [`MemAttrs::debug`] store — the same absence of one. That holds because the
 //! map contains only what [`FlatEntry::quick_load`] and
 //! [`FlatEntry::quick_store`] already answer without consulting anything but
@@ -117,7 +117,7 @@
 //! Still the access the space would have made: it is the space that makes
 //! it, with the attributes it was given — the permission, the region's own
 //! rules, the counting hook, the device's method under the topology guard,
-//! the monitor on both sides of a store. [`Seat`] says why one that has
+//! the monitor bracketing a store. [`Seat`] says why one that has
 //! outlived its topology changes none of that.
 //!
 //! # No `unsafe`
@@ -1254,7 +1254,7 @@ impl AccessCache {
     /// [`AddressSpace::write`](super::AddressSpace::write), made straight
     /// into the store where `addr` is plain RAM.
     ///
-    /// The exclusive monitor hears of it on both sides, as it does from the
+    /// The exclusive monitor brackets the store as it does in the
     /// space, and a [`MemAttrs::debug`](super::MemAttrs::debug) store tells
     /// it nothing, as there. What the caller owes any *other* observer of its
     /// stores — a translation cache to invalidate — it owes exactly as it did
@@ -1296,9 +1296,9 @@ impl AccessCache {
         if attrs.debug {
             return store.write_value(off, width, value, last.endian);
         }
-        space.monitor().note_store(addr, total);
+        let guard = space.monitor().begin_ram_store(addr, total);
         let res = store.write_value(off, width, value, last.endian);
-        space.monitor().note_store(addr, total);
+        space.monitor().end_ram_store(guard, addr, total);
         res
     }
 

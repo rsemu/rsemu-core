@@ -11,9 +11,9 @@
 //! store-conditional pair, and everything cheap about it comes from the pair
 //! being *optimistic*: a reservation answers "has anyone written since I
 //! claimed it", both architectures license it to fail spuriously, and the
-//! guest's own retry loop absorbs the failure. That licence is what buys a
-//! lock-free table consulted by one acquire load on every store in the
-//! machine.
+//! guest's own retry loop absorbs the failure. The monitor guards short
+//! RAM commits and, on spaces shared by registered CPUs, ordinary RAM
+//! value stores too.
 //!
 //! x86 has no pair. `LOCK CMPXCHG`, `LOCK XADD` and the implicitly locked
 //! `XCHG` with a memory operand (*Intel SDM* volume 2, `XCHG`) are

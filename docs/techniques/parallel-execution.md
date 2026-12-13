@@ -522,10 +522,14 @@ break it.
 
 `SpaceView::store_exclusive_ram` and `store_exclusive_pair_ram` recheck
 the physical reservation under the same guard as store notification.
-A notifying store to the reserved granule either clears the slot before
-the check or waits until the commit has finished. This also covers
-same-value stores and A → B → A changes. Translation, mapping checks and
-device callbacks all run outside the guard.
+Register CPUs before starting workers. Once two CPUs have registered,
+ordinary RAM value stores through the space or its access cache hold
+that guard while moving the bytes. A store to the reserved granule
+either clears the slot before the check or waits until the commit
+finishes. Even a store that starts before the load-exclusive cannot
+land in the middle of its commit. This covers same-value stores and
+A → B → A changes. Translation, mapping checks and device callbacks
+all run outside the guard.
 
 Both halves of a pair must resolve to one naturally aligned writable
 RAM mapping. The commit compares both elements before storing either.
@@ -537,13 +541,15 @@ covers scalar accesses and slice reads up to 16 bytes. A scalar reader
 takes its usual path until the first paired update on that backing store.
 Separate guest load instructions remain separate observations.
 
-The monitor's unreserved store path still checks one word. On an x86-64
-host, Callgrind on the STM32 cases in `space_access` with `ram-wide`
-measured 75 → 79 host instructions for an access-cache RAM load and
-106 → 107 for a store before any paired update. Direct address-space
-stores stayed at 219. These are instruction counts, measured against
-0.2.5 with opt-level 2 and 32 codegen units. RAM that has seen a paired
-update also pays for access validation.
+With one CPU and no live reservation the monitor still checks one word
+before and after each store. On an x86-64 host, Callgrind on the STM32
+cases in `space_access` with `ram-wide` measured 75 → 79 host instructions
+for an access-cache RAM load and 106 → 116 for a store before any paired
+update. Direct address-space stores went from 219 to 224. These counts
+compare against 0.2.5 with opt-level 2 and 32 codegen units. After a
+paired update, RAM reads also pay for sequence validation. The second
+registration adds per-space serialization to plain RAM value stores,
+which remains active after a CPU detaches.
 
 A byte is a single host atomic in every build. With `ram-wide`, naturally
 aligned two- and four-byte accesses are single host operations too. Eight
@@ -755,11 +761,11 @@ cargo test --release --no-default-features --features std,cpu-riscv,cpu-arm-a64 
   ordinary stores that notify the same space at the same physical
   granule. Direct host-pointer accesses, inlined stores that notify only
   after writing, a second space or a different physical alias can bypass
-  the leading notification. A transfer already in progress when the load
-  claimed its reservation may also have passed that notification.
-  Comparing the data catches a changed word, but cannot detect every
-  same-value write through those paths. MMIO, split mappings and larger
-  bursts have no paired RAM guarantee.
+  the leading notification. Before a second CPU registers, a store by an
+  unregistered writer may already be in progress when the load claims
+  its reservation. Comparing the data catches a changed word but cannot
+  detect every same-value write through those paths. MMIO, split mappings
+  and byte bursts have no paired RAM guarantee.
 * **The ordering measurements above are from x86-64.** A64 `LDAR` and
   `STLR` issue host fences. The frontend's `aarch64 (weak memory)` job
   runs the litmus tests with overlap required. Inspect the counts because

@@ -560,3 +560,37 @@ fn a_same_value_store_after_the_final_check_lands_after_the_commit() {
     assert_eq!(ram.read_value(0, Width::U32, Endian::Little), Ok(0));
     assert_eq!(space.monitor().outstanding(), 0);
 }
+
+#[test]
+fn an_atomic_update_declines_a_mapping_with_a_separate_write_target() {
+    use crate::space::Mapping;
+
+    let space = Arc::new(space());
+    let read = Arc::new(RamStore::new(PAGE));
+    let write = Arc::new(RamStore::new(PAGE));
+    {
+        let mut map = space.topology();
+        map.map(Region::ram("read", read.clone()), 0).unwrap();
+        map.map_with(
+            Mapping::new(Arc::new(Region::ram("write", write.clone())), 0)
+                .with_priority(1)
+                .with_perms(Perms::WRITE),
+        )
+        .unwrap();
+    }
+    let slot = MonitorSlot::new(space.clone(), 4).unwrap();
+    slot.reserve(0);
+    let _bus = space.bus_lock().acquire();
+    let view = space.view();
+    let entry = view.flat_view().entry(view.locate(0).unwrap()).unwrap();
+    assert!(entry.write_to().is_some());
+    assert_eq!(view.update_ram(0, Width::U8, |_| 1), None);
+    assert_eq!(view.store_exclusive_ram(&slot, 0, Width::U8, 0, 1), None);
+    assert_eq!(
+        view.store_exclusive_pair_ram(&slot, 0, Width::U32, [0, 0], [1, 1]),
+        None
+    );
+    assert!(slot.holds());
+    assert_eq!(read.read_u8(0), Ok(0));
+    assert_eq!(write.read_u8(0), Ok(0));
+}

@@ -428,7 +428,7 @@ impl SpaceView<'_> {
         let end = addr.checked_add(len)?;
         let index = self.locate(addr)?;
         let entry = self.flat_view().entry(index)?;
-        if entry.start() > addr || entry.end() < end {
+        if entry.start() > addr || entry.end() < end || entry.write_to().is_some() {
             return None;
         }
         let EntryKind::Single(leaf) = entry.kind() else {

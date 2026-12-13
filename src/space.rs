@@ -1191,8 +1191,8 @@ impl AddressSpace {
 
     /// [`write`](AddressSpace::write) from a remembered entry, as
     /// [`read_in`](AddressSpace::read_in) is `read` from one, and under the
-    /// same checks. The exclusive monitor hears of the store on both sides,
-    /// and of a debug store not at all, exactly as from `write`.
+    /// same checks. The exclusive monitor brackets ordinary stores
+    /// and skips debug accesses exactly as in `write`.
     #[inline(never)]
     fn write_in(
         &self,
@@ -2093,9 +2093,12 @@ impl Access<'_> {
             let Some((store, off, endian)) = e.quick_store(rel, width) else {
                 return self.write_entry(e, addr, width, value, attrs);
             };
-            self.note_store(addr, total, attrs);
+            if attrs.debug {
+                return store.write_value(off, width, value, endian);
+            }
+            let guard = self.space.monitor.begin_ram_store(addr, total);
             let res = store.write_value(off, width, value, endian);
-            self.note_store(addr, total, attrs);
+            self.space.monitor.end_ram_store(guard, addr, total);
             return res;
         }
         self.write_straddling(None, addr, width, value, attrs)
@@ -2103,9 +2106,8 @@ impl Access<'_> {
 
     /// Tell the exclusive monitor of a store of `total` bytes at `addr` —
     /// unless it is a debug access, which tells it nothing. Called on
-    /// **both** sides of every value store that lands whole in one entry,
-    /// for the reasons [`write_span`](Access::write_span) states at length,
-    /// and the one place such a store decides whether the monitor hears.
+    /// **both** sides of an unguarded value store, for the reasons
+    /// [`write_span`](Access::write_span) states at length.
     #[inline(always)]
     fn note_store(self, addr: u64, total: u64, attrs: MemAttrs) {
         if !attrs.debug {
@@ -2153,9 +2155,12 @@ impl Access<'_> {
         let Some((store, off, endian)) = e.quick_store(rel, width) else {
             return self.write_general(e, addr, width, value, attrs);
         };
-        self.note_store(addr, width.bytes(), attrs);
+        if attrs.debug {
+            return store.write_value(off, width, value, endian);
+        }
+        let guard = self.space.monitor.begin_ram_store(addr, width.bytes());
         let res = store.write_value(off, width, value, endian);
-        self.note_store(addr, width.bytes(), attrs);
+        self.space.monitor.end_ram_store(guard, addr, width.bytes());
         res
     }
 
@@ -2220,6 +2225,16 @@ impl Access<'_> {
         let rel = addr.wrapping_sub(e.start());
         let total = width.bytes();
         if e.write_run_len(rel) >= total {
+            if !attrs.debug
+                && let EntryKind::Single(leaf) = e.kind()
+                && e.write_to().is_none()
+                && matches!(leaf.target(), FlatTarget::Ram(_))
+            {
+                let guard = self.space.monitor.begin_ram_store(addr, total);
+                let res = e.write_value(rel, width, value, attrs);
+                self.space.monitor.end_ram_store(guard, addr, total);
+                return res;
+            }
             self.note_store(addr, total, attrs);
             let res = e.write_value(rel, width, value, attrs);
             self.note_store(addr, total, attrs);
@@ -2365,12 +2380,8 @@ impl Access<'_> {
         // while it was in flight, which is not spurious and not optional.
         // `monitor`'s "the transfer is the window" has the interleaving.
         //
-        // What is left after this is one residual with two faces — a plain
-        // store takes no lock and asks no question, so it can land inside
-        // another master's atomic — and it is written down once, with the
-        // manuals, the measured rate and the measured price of closing it, in
-        // `docs/techniques/memory-models.md`, "Not kept: a plain store against
-        // another master's atomic".
+        // This path can call a device, so it cannot guard the whole
+        // transfer as we do for a single RAM value in a shared space.
         self.space.monitor.note_store(addr, total);
         res
     }

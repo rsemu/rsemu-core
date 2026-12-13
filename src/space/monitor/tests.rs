@@ -242,3 +242,32 @@ fn a_debug_read_of_the_space_does_not_break_a_reservation() {
         .expect("the write lands");
     assert!(!slot.holds(), "an ordinary one is");
 }
+
+#[test]
+fn a_second_cpu_guards_plain_ram_stores_even_before_a_reservation() {
+    for (first, second) in [(3, 4), (4, 3)] {
+        let space = space();
+        let monitor = space.monitor();
+        let first = MonitorSlot::new(space.clone(), first).unwrap();
+        let guarded = || {
+            let guard = monitor.begin_ram_store(8, 4);
+            let held = monitor.outstanding.load(Ordering::Relaxed) & COMMIT != 0;
+            monitor.end_ram_store(guard, 8, 4);
+            held
+        };
+        assert!(!guarded(), "one core keeps the unreserved store path");
+        let second = MonitorSlot::new(space.clone(), second).unwrap();
+        assert!(guarded(), "even a store that starts before LR is ordered");
+        assert_eq!(monitor.outstanding(), 0);
+
+        first.reserve(0);
+        second.reserve(0);
+        assert!(guarded());
+        for slot in [&first, &second] {
+            assert_eq!(slot.holds(), slot.id.granule() == 8);
+        }
+        assert_eq!(monitor.outstanding(), 1);
+        drop(second);
+        assert!(guarded(), "detachment never weakens the ordering");
+    }
+}
