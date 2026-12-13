@@ -3771,6 +3771,11 @@ struct RunnableSlot {
     inner: Option<Box<dyn Runnable>>,
     /// The runnable's live position, if it publishes one.
     cursor: TickCursor,
+    /// Cursor handles returned by this runnable's deterministic turn. Keep
+    /// them here, outside the lazy slots, so that disarming still breaks
+    /// the reference from a slot back to the cursor watching that slot.
+    /// At most one handle per slot, with no clock or event data cached.
+    spare_cursors: Vec<TickCursor>,
 }
 
 impl fmt::Debug for RunnableSlot {
@@ -4506,14 +4511,15 @@ impl LazySlot {
     }
 
     /// Drop it again, so a sync between quanta uses the published position.
-    fn disarm(&self) {
+    fn disarm(&self) -> Option<TickCursor> {
         let mut state = self.state.lock();
         self.copy_live(None);
-        state.live = None;
+        let live = state.live.take();
         // Cleared in place: a board that arms them arms them every round.
         state.lives.clear();
         state.dispatched = false;
         state.stale();
+        live.map(|view| view.cursor)
     }
 
     /// A dispatched round begins, and nothing is armed for this device yet
@@ -6726,6 +6732,7 @@ impl Scheduler {
             domain,
             inner: Some(runnable),
             cursor,
+            spare_cursors: Vec::new(),
         });
         self.tree_slots = None;
         self.clock_epoch = self.clock_epoch.wrapping_add(1);
@@ -7583,7 +7590,7 @@ impl Scheduler {
                 signaller = Some(index);
             }
             self.spare_read = cursor.set_view(None);
-            self.disarm_live_cursors(&cursor, armed);
+            self.disarm_live_cursors(index, armed);
             self.runnables[index].inner = Some(runnable);
             if used.ticks > allowed {
                 return Err(SchedError::BudgetExceeded {
@@ -9038,6 +9045,7 @@ impl Scheduler {
         let now = cursor.get();
         let mut next = u64::MAX;
         let mut marks = ::core::mem::take(&mut self.turn.armed);
+        let mut spares = ::core::mem::take(&mut self.runnables[index].spare_cursors);
         for (j, (slot, ratio)) in self.lazy.iter().zip(self.ratios_of(index)).enumerate() {
             // A slot that is not armed is still asked, as `watch` asks it.
             let unarmed = |next: &mut u64| {
@@ -9074,7 +9082,7 @@ impl Scheduler {
                 (base_cursor, base_tick)
             };
             let live = Live {
-                cursor: cursor.clone(),
+                cursor: spares.pop().unwrap_or_else(|| cursor.clone()),
                 base_cursor: from,
                 base_tick,
                 ratio,
@@ -9088,6 +9096,7 @@ impl Scheduler {
             armed = true;
         }
         self.turn.armed = marks;
+        self.runnables[index].spare_cursors = spares;
         self.turn.unseen = unsee;
         cursor.watch_until(self.lazy_snapshot.clone(), next);
         armed
@@ -9423,15 +9432,21 @@ impl Scheduler {
     /// armed nothing there is nothing to drop, and a board whose runnables
     /// share one crystal does not take every slot's lock once per runnable
     /// per round to store the `None` already there.
-    fn disarm_live_cursors(&mut self, cursor: &TickCursor, armed: bool) {
-        cursor.watch(None);
+    fn disarm_live_cursors(&mut self, index: usize, armed: bool) {
+        let runnable = &mut self.runnables[index];
+        runnable.cursor.watch(None);
         // The turn is over, and so is what was recorded of it.
         self.turn.known = false;
         if !armed {
             return;
         }
+        // Reuse this runnable's handles on its next turn. Otherwise each
+        // slot increments and decrements the same Arc on every round.
         for slot in &self.lazy {
-            slot.disarm();
+            if let Some(cursor) = slot.disarm() {
+                debug_assert!(Arc::ptr_eq(&cursor.inner, &runnable.cursor.inner));
+                runnable.spare_cursors.push(cursor);
+            }
         }
     }
 

@@ -6208,3 +6208,27 @@ fn inverse_mod_inverts() {
         }
     }
 }
+
+#[test]
+fn reusable_cursors_stay_with_their_runnable_and_leave_no_live_view() {
+    let (mut sched, hart, rtc) = two_crystal_scheduler();
+    sched.add_runnable(hart, Box::new(Cpu::default()));
+    sched.add_runnable(rtc, Box::new(Cpu::default()));
+    // Exercise reuse and growth of both pools. Every slot can be reached
+    // from either runnable, each with its own cursor and frequency.
+    for count in 1..=3 {
+        sched.add_lazy_device(rtc, Box::new(Ppu::default()));
+        for _ in 0..3 {
+            sched.run_quantum().unwrap();
+            for runnable in &sched.runnables {
+                assert_eq!(runnable.spare_cursors.len(), count);
+                for cursor in &runnable.spare_cursors {
+                    assert!(Arc::ptr_eq(&cursor.inner, &runnable.cursor.inner));
+                }
+            }
+            for slot in &sched.lazy {
+                assert!(slot.state.lock().live.is_none());
+            }
+        }
+    }
+}
