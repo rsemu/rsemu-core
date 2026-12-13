@@ -469,3 +469,27 @@ fn a_wide_load_racing_byte_stores_sees_only_stored_bytes() {
     });
     assert_eq!(strange, 0, "a byte nobody stored");
 }
+
+#[test]
+fn paired_exclusives_keep_address_order_in_both_byte_orders() {
+    for endian in ENDIANS {
+        for width in [Width::U32, Width::U64] {
+            let ram = RamStore::new(16);
+            let first = [0x0123_4567, 0x89ab_cdef];
+            let second = [0xaabb_ccdd, 0x1020_3040];
+            assert_eq!(
+                ram.store_exclusive_pair(0, width, endian, [0; 2], first),
+                Ok(true)
+            );
+            assert_eq!(
+                ram.store_exclusive_pair(0, width, endian, first, second),
+                Ok(true)
+            );
+            let expected = second
+                .into_iter()
+                .flat_map(|value| spelled(value, width, endian))
+                .collect::<Vec<_>>();
+            assert_eq!(&bytes_of(&ram)[..expected.len()], expected);
+        }
+    }
+}

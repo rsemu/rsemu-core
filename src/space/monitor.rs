@@ -85,13 +85,12 @@
 //! spread. Under callgrind, where nothing is inside any spread, a four-byte
 //! store is **277 → 278** host instructions.
 //!
-//! No lock, at any rank. The store path is reached with the core's own
-//! `BUS`-ranked execution lock held and the space's topology lock taken for
-//! reading inside it — the second of those is legal only because it is a
-//! *try*-lock, which `core::sync` records without checking the order. A
-//! blocking lock added here would have to rank above `BUS`, and it would
-//! serialise every store in the machine to buy something the guest asks for a
-//! few instructions in every million.
+//! When a reservation is live, a short guard in the summary word orders
+//! notification against the final reservation check and the RAM commit.
+//! There is no lock acquisition under this guard. The code inside is
+//! limited to the slot table and the one or two resolved RAM elements.
+//! Topology lookup, translation, device access and external callbacks
+//! happen outside it. Unreserved stores still check one word and return.
 //!
 //! # What x86 needs, and why it is not this
 //!
@@ -178,10 +177,9 @@
 //! ## What is left
 //!
 //! A store's bytes and the clear that follows them are separate events.
-//! A store-conditional can observe a live reservation after the bytes have
-//! changed, or a plain store can land after the monitor check but before
-//! the write. This object reports claims and invalidations. It cannot
-//! serialize the data accesses themselves.
+//! A burst or device transfer that started *before* a reservation can
+//! still be in flight during a store-conditional. The monitor cannot hold
+//! a guard over device calls, which can issue further bus accesses.
 //!
 //! `core::space::tests` pins both halves deterministically rather than racing
 //! for them, because a device at the head of a burst's span can be made to
@@ -199,11 +197,14 @@
 //! why the CPU still needs this monitor when the RAM store supports a
 //! host compare-exchange.
 //!
-//! Conversely, on supported widths a compare-exchange against the value
-//! read by the load-reserved instruction catches a changed word even if
-//! the monitor check missed the store. A same-value store or a complete
-//! A -> B -> A cycle between the final check and the compare-exchange can
-//! still go undetected. See `docs/techniques/parallel-execution.md`.
+//! [`SpaceView::store_exclusive_ram`](super::SpaceView::store_exclusive_ram)
+//! and [`SpaceView::store_exclusive_pair_ram`](super::SpaceView::store_exclusive_pair_ram)
+//! recheck the claim under the notification guard. A same-value store or
+//! A → B → A sequence through this space's ordinary store path must either
+//! invalidate the claim or wait for the commit. The CPU still supplies
+//! the expected values to catch a changed word when the monitor has missed
+//! a store. Writes through host pointers, another space or an alias at a
+//! different physical address can bypass the relevant notifications.
 //!
 //! Without `ram-wide`, a multi-byte load-reserved racing a plain store
 //! can itself tear. The loaded value is visible in the guest register
@@ -232,7 +233,7 @@ use ::core::sync::atomic::{AtomicU64, Ordering};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
-use super::AddressSpace;
+use super::{AddressSpace, MemResult};
 
 /// How many participants one space's monitor can watch at once.
 ///
@@ -309,13 +310,26 @@ pub struct ExclusiveMonitor {
     slots: Box<[AtomicU64; MONITOR_SLOTS]>,
 }
 
+/// Serialize notification with the final reservation check and the actual
+/// RAM write. Keep the flag in the count's unused top bit so an unreserved
+/// store still needs just one load. There are at most MONITOR_SLOTS claims.
+const COMMIT: u64 = 1 << 63;
+
+struct CommitGuard<'a>(&'a AtomicU64);
+
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_and(!COMMIT, Ordering::Release);
+    }
+}
+
 impl fmt::Debug for ExclusiveMonitor {
     /// The slot array is 256 entries and printing it would bury every `{:?}`
     /// of an [`AddressSpace`]; what a reader wants is how many reservations
     /// are outstanding.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExclusiveMonitor")
-            .field("outstanding", &self.outstanding.load(Ordering::Relaxed))
+            .field("outstanding", &self.outstanding())
             .finish_non_exhaustive()
     }
 }
@@ -410,11 +424,63 @@ impl ExclusiveMonitor {
         self.claimed[w].fetch_and(!bit, Ordering::AcqRel);
     }
 
+    /// Only held around the bounded slot walk and at most two RAM words.
+    /// No MMIO, caller callbacks or lock acquisition under this guard.
+    fn commit_guard(&self) -> CommitGuard<'_> {
+        loop {
+            let count = self.outstanding.load(Ordering::Relaxed);
+            if count & COMMIT == 0
+                && self
+                    .outstanding
+                    .compare_exchange_weak(
+                        count,
+                        count | COMMIT,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                return CommitGuard(&self.outstanding);
+            }
+            ::core::hint::spin_loop();
+        }
+    }
+
+    /// The caller has resolved the entire transfer to plain RAM in this
+    /// space. A notifying store either breaks the claim before this test
+    /// or cannot start moving its bytes until the write has finished.
+    pub(super) fn commit_ram(
+        &self,
+        slot: &MonitorSlot,
+        addr: u64,
+        len: u64,
+        store: impl FnOnce() -> MemResult<bool>,
+    ) -> MemResult<bool> {
+        let _guard = self.commit_guard();
+        let id = slot.id;
+        if !::core::ptr::eq(self, slot.space.monitor()) || !self.holds(id) {
+            return Ok(false);
+        }
+        let mask = id.granule() - 1;
+        let reserved = self.slots[id.index()].load(Ordering::Relaxed) & !mask;
+        if addr & !mask != reserved || len > id.granule() - (addr & mask) {
+            return Ok(false);
+        }
+        let result = store();
+        if matches!(result, Ok(true)) {
+            self.break_covering(addr, len);
+        } else {
+            self.clear(id);
+        }
+        result
+    }
+
     /// Record that `id`'s core has reserved the granule containing
     /// guest-physical `addr`.
     ///
     /// Replaces whatever that slot held: a core has one reservation.
     pub fn reserve(&self, id: MonitorId, addr: u64) {
+        let _guard = self.commit_guard();
         let (w, bit) = split(id.slot);
         // Dropped *first*, so that a concurrent `note_store` cannot read the
         // new slot value under the old reservation's live bit and clear a
@@ -426,8 +492,11 @@ impl ExclusiveMonitor {
         self.slots[id.slot as usize].store((addr & !mask) | code, Ordering::Relaxed);
         // Release: the slot value has to be visible to anyone who sees the
         // bit, or a store would consult a stale granule.
-        if self.live[w].fetch_or(bit, Ordering::Release) & bit == 0 {
-            self.outstanding.fetch_add(1, Ordering::Release);
+        // Count the claim before making it live. A concurrent clear
+        // must never subtract from a count which does not yet include it.
+        self.outstanding.fetch_add(1, Ordering::Release);
+        if self.live[w].fetch_or(bit, Ordering::Release) & bit != 0 {
+            self.outstanding.fetch_sub(1, Ordering::Release);
         }
     }
 
@@ -476,6 +545,7 @@ impl ExclusiveMonitor {
         if self.outstanding.load(Ordering::Acquire) == 0 {
             return;
         }
+        let _guard = self.commit_guard();
         self.break_covering(addr, bytes);
     }
 
@@ -513,7 +583,7 @@ impl ExclusiveMonitor {
     /// emulation path reads it except the store fast path's own zero check.
     #[must_use]
     pub fn outstanding(&self) -> u64 {
-        self.outstanding.load(Ordering::Relaxed)
+        self.outstanding.load(Ordering::Relaxed) & !COMMIT
     }
 }
 

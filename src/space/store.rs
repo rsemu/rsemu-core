@@ -970,6 +970,9 @@ pub struct RamStore {
     /// it. Computed once in [`with_page_bits`](RamStore::with_page_bits),
     /// which had it already.
     pages: u64,
+    /// Even between paired stores and odd while two halves are being
+    /// committed. Per backing store so cached spans and aliases agree.
+    pair_sequence: AtomicU64,
 }
 
 /// `n` zeroed atomics, or `None` if the allocator will not hand them over.
@@ -1108,6 +1111,7 @@ impl RamStore {
             page_bits,
             len,
             pages,
+            pair_sequence: AtomicU64::new(0),
         })
     }
 
@@ -1177,6 +1181,7 @@ impl RamStore {
             // No page is tracked, so `page_count` says so and `mark_dirty`
             // stops at its first test.
             pages: 0,
+            pair_sequence: AtomicU64::new(0),
         }
     }
 
@@ -1259,12 +1264,102 @@ impl RamStore {
         self.cells.get(self.base + at..).ok_or(BusError::BadAccess)
     }
 
+    /// A paired store changes the sequence before and after writing its
+    /// two elements. The cells themselves are atomic. The acquire fence
+    /// pairs with the writer's release fence through any cell whose new
+    /// value we read, so validation cannot miss the odd publication.
+    #[inline(always)]
+    fn read_consistent<T>(&self, mut read: impl FnMut() -> T) -> T {
+        loop {
+            let before = self.pair_sequence.load(Ordering::Acquire);
+            if before & 1 == 0 {
+                let value = read();
+                ::core::sync::atomic::fence(Ordering::Acquire);
+                if self.pair_sequence.load(Ordering::Relaxed) == before {
+                    return value;
+                }
+            }
+            ::core::hint::spin_loop();
+        }
+    }
+
+    /// The exclusive monitor serializes notifying writers. Keep the two
+    /// direct RAM writes indivisible to readers, including cached readers
+    /// that do not go through the monitor. Never call a device under this
+    /// guard. A competing pair on an alias through another space may fail
+    /// spuriously, as any store-exclusive may.
+    pub(super) fn store_exclusive_pair(
+        &self,
+        offset: u64,
+        width: Width,
+        endian: Endian,
+        expected: [u64; 2],
+        new: [u64; 2],
+    ) -> MemResult<bool> {
+        let bytes = width.bytes();
+        self.range(offset, 2 * bytes)?;
+        let seq = self.pair_sequence.load(Ordering::Relaxed);
+        if seq & 1 != 0
+            || self
+                .pair_sequence
+                .compare_exchange(
+                    seq,
+                    seq.wrapping_add(1),
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+        {
+            return Ok(false);
+        }
+        ::core::sync::atomic::fence(Ordering::Release);
+        let result = (|| {
+            if self.read_raw(offset, width, endian)? != expected[0]
+                || self.read_raw(offset + bytes, width, endian)? != expected[1]
+            {
+                return Ok(false);
+            }
+            // A pair of words fits one 64-bit host compare-exchange on
+            // wide RAM. A concurrent scalar doubleword load sees one
+            // complete pair even on the first transition to paired RAM.
+            if width == Width::U32 {
+                let pack = |[a, b]: [u64; 2]| {
+                    let (lo, hi) = match endian {
+                        Endian::Little => (a, b),
+                        Endian::Big => (b, a),
+                    };
+                    (lo & 0xffff_ffff) | (hi << 32)
+                };
+                let prior = pack(expected);
+                if let Some(old) = self.update_value(offset, Width::U64, endian, |cur| {
+                    if cur == prior { pack(new) } else { cur }
+                })? {
+                    return Ok(old == prior);
+                }
+            }
+            self.write_value(offset, width, new[0], endian)?;
+            self.write_value(offset + bytes, width, new[1], endian)?;
+            Ok(true)
+        })();
+        self.pair_sequence
+            .store(seq.wrapping_add(2), Ordering::Release);
+        result
+    }
+
     /// Copy `dst.len()` bytes from `offset` into `dst`.
     ///
     /// Never has a side effect, so [`MemAttrs::debug`](super::MemAttrs::debug)
     /// needs no special case here.
     #[inline]
     pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> MemResult {
+        if dst.len() <= 16 {
+            self.read_consistent(|| self.read_slice(offset, dst))
+        } else {
+            self.read_slice(offset, dst)
+        }
+    }
+
+    fn read_slice(&self, offset: u64, dst: &mut [u8]) -> MemResult {
         let base = self.range(offset, dst.len() as u64)?;
         // Sliced once, rather than indexed per byte: the indexed form
         // re-checked the bound on every iteration, though `range` has already
@@ -1326,7 +1421,10 @@ impl RamStore {
     #[inline]
     pub fn read_u8(&self, offset: u64) -> MemResult<u8> {
         let cell = self.tail(offset)?.first().ok_or(BusError::BadAccess)?;
-        Ok(cell.load(Ordering::Relaxed))
+        if self.pair_sequence.load(Ordering::Relaxed) == 0 {
+            return Ok(cell.load(Ordering::Relaxed));
+        }
+        Ok(self.read_consistent(|| cell.load(Ordering::Relaxed)))
     }
 
     /// Write one byte, marking its page dirty.
@@ -1353,6 +1451,20 @@ impl RamStore {
     /// use two four-byte loads. The fallback assembles the value from bytes.
     #[inline(always)]
     pub fn read_value(&self, offset: u64, width: Width, endian: Endian) -> MemResult<u64> {
+        // Zero is the initial state. Keep the common case (no guest
+        // has ever issued a pair to this RAM) out of the retry loop.
+        if self.pair_sequence.load(Ordering::Relaxed) == 0 {
+            return self.read_raw(offset, width, endian);
+        }
+        self.read_paired(offset, width, endian)
+    }
+
+    fn read_paired(&self, offset: u64, width: Width, endian: Endian) -> MemResult<u64> {
+        self.read_consistent(|| self.read_raw(offset, width, endian))
+    }
+
+    #[inline(always)]
+    fn read_raw(&self, offset: u64, width: Width, endian: Endian) -> MemResult<u64> {
         let cells = self.tail(offset)?;
         // One arm per width, so each is a constant trip count and every shift
         // below is an immediate.

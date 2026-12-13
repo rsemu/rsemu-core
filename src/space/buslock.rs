@@ -176,8 +176,8 @@
 //! MMIO cannot be retried this way because replay can repeat side effects.
 //!
 //! A compare-exchange alone cannot detect every invalidated reservation.
-//! A store of the same value or a change followed by a change back can
-//! escape detection after the final monitor check. See
+//! The exclusive RAM operations therefore guard the final check and write
+//! against store notification, even if a store restores the old value. See
 //! `docs/techniques/parallel-execution.md` for the remaining limits and
 //! `rsemu-ir/docs/techniques/memory-models.md` for the original measurements.
 //!

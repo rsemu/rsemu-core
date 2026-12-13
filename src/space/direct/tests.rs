@@ -422,3 +422,141 @@ fn a_cloned_or_cleared_cache_is_empty_and_still_right() {
     assert!(cache.slots.is_empty());
     agree(&mut cache, &space);
 }
+
+fn exclusive_space() -> (Arc<AddressSpace>, Arc<RamStore>, MonitorSlot) {
+    let space = Arc::new(space());
+    let ram = Arc::new(RamStore::new(PAGE));
+    {
+        let mut map = space.topology();
+        map.map(Region::ram("ram", ram.clone()), 0).unwrap();
+        map.map(Region::io("device", PAGE, Arc::new(Dev)), PAGE)
+            .unwrap();
+    }
+    let slot = MonitorSlot::new(space.clone(), 4).unwrap();
+    (space, ram, slot)
+}
+
+#[test]
+fn an_exclusive_commit_rechecks_the_slot_even_if_the_value_matches() {
+    let (space, ram, slot) = exclusive_space();
+    let sibling = MonitorSlot::new(space.clone(), 4).unwrap();
+    for width in [Width::U8, Width::U16, Width::U32, Width::U64] {
+        for first in [0, 5] {
+            slot.reserve(0);
+            assert!(slot.holds());
+            // A successful speculative check in the CPU followed by a
+            // same-value store or A -> B -> A before the actual commit.
+            space.write(0, width, first, MemAttrs::DEFAULT).unwrap();
+            if first != 0 {
+                space.write(0, width, 0, MemAttrs::DEFAULT).unwrap();
+            }
+            let _bus = space.bus_lock().acquire();
+            assert_eq!(
+                space.view().store_exclusive_ram(&slot, 0, width, 0, 9),
+                Some(Ok(false))
+            );
+            assert_eq!(ram.read_u8(0), Ok(0));
+        }
+        slot.reserve(0);
+        sibling.reserve(8);
+        let _bus = space.bus_lock().acquire();
+        assert_eq!(
+            space.view().store_exclusive_ram(&slot, 0, width, 0, 9),
+            Some(Ok(true))
+        );
+        assert!(!slot.holds() && !sibling.holds());
+        assert_eq!(ram.read_u8(0), Ok(9));
+        ram.write_u8(0, 0).unwrap();
+    }
+}
+
+#[test]
+fn a_pair_checks_both_elements_and_its_entire_mapping_before_storing() {
+    let (space, ram, slot) = exclusive_space();
+    let other = Arc::new(AddressSpace::new("other", 32));
+    let foreign = MonitorSlot::new(other, 4).unwrap();
+    let _bus = space.bus_lock().acquire();
+    let view = space.view();
+    for width in [Width::U32, Width::U64] {
+        let pair = |slot, addr, old| view.store_exclusive_pair_ram(slot, addr, width, old, [3, 4]);
+        foreign.reserve(0);
+        slot.reserve(0);
+        assert_eq!(pair(&foreign, 0, [0, 0]), Some(Ok(false)));
+        assert_eq!(pair(&slot, 16, [0, 0]), Some(Ok(false)));
+        assert_eq!(pair(&slot, 1, [0, 0]), None);
+        assert_eq!(pair(&slot, PAGE, [0, 0]), None);
+        assert_eq!(pair(&slot, PAGE - width.bytes(), [0, 0]), None);
+        for old in [[0, 1], [1, 0]] {
+            slot.reserve(0);
+            assert_eq!(pair(&slot, 0, old), Some(Ok(false)));
+            assert!(!slot.holds());
+            assert_eq!(ram.dirty_page_count(), 0);
+        }
+        slot.reserve(0);
+        assert_eq!(pair(&slot, 0, [0, 0]), Some(Ok(true)));
+        assert!(!slot.holds());
+        assert_eq!(ram.read_value(0, width, Endian::Little), Ok(3));
+        assert_eq!(ram.read_value(width.bytes(), width, Endian::Little), Ok(4));
+        assert_eq!(ram.dirty_page_count(), 1);
+        ram.fill(0, 16, 0).unwrap();
+        ram.clear_dirty();
+    }
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[test]
+fn a_reader_never_observes_a_partially_committed_pair() {
+    const N: usize = 50_000;
+    let (space, ram, slot) = exclusive_space();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..N {
+                let mut buf = [0; 16];
+                ram.read_at(0, &mut buf).unwrap();
+                assert!(buf == [0; 16] || buf == [0xff; 16]);
+            }
+        });
+        start.wait();
+        let mut old = 0;
+        for _ in 0..N {
+            let _bus = space.bus_lock().acquire();
+            slot.reserve(0);
+            assert_eq!(
+                space
+                    .view()
+                    .store_exclusive_pair_ram(&slot, 0, Width::U64, [old; 2], [!old; 2],),
+                Some(Ok(true))
+            );
+            old = !old;
+        }
+    });
+}
+
+/// Release a waiting plain writer after the monitor's final check. Its
+/// leading notification must wait for this commit. Recording the order by
+/// the final value also covers the case where the plain store writes zero,
+/// the value the load-exclusive saw.
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[test]
+fn a_same_value_store_after_the_final_check_lands_after_the_commit() {
+    let (space, ram, slot) = exclusive_space();
+    let start = std::sync::Barrier::new(2);
+    slot.reserve(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            space.write(0, Width::U32, 0, MemAttrs::DEFAULT).unwrap();
+        });
+        let monitor = space.monitor();
+        let result = monitor.commit_ram(&slot, 0, 4, || {
+            start.wait();
+            ram.write_value(0, Width::U32, 1, Endian::Little)?;
+            Ok(true)
+        });
+        assert_eq!(result, Ok(true));
+    });
+    assert_eq!(ram.read_value(0, Width::U32, Endian::Little), Ok(0));
+    assert_eq!(space.monitor().outstanding(), 0);
+}

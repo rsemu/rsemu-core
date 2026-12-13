@@ -58,7 +58,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::{
-    AddressSpace, EntryKind, FlatTarget, MemAttrs, MemResult, Perms, RamStore, RomStore, SpaceView,
+    AddressSpace, EntryKind, FlatTarget, MemAttrs, MemResult, MonitorSlot, Perms, RamStore,
+    RomStore, SpaceView,
 };
 use crate::value::{Endian, Width};
 use ::core::sync::atomic::Ordering;
@@ -418,6 +419,107 @@ impl SpaceView<'_> {
         perms.contains(need).then_some(span)
     }
 
+    /// Resolve a writable plain RAM span. The span can contain two
+    /// elements, so validate the access constraints at the element width.
+    fn writable_ram(&self, addr: u64, width: Width, len: u64) -> Option<(&RamStore, u64, Endian)> {
+        let end = addr.checked_add(len)?;
+        let index = self.locate(addr)?;
+        let entry = self.flat_view().entry(index)?;
+        if entry.start() > addr || entry.end() < end {
+            return None;
+        }
+        let EntryKind::Single(leaf) = entry.kind() else {
+            return None;
+        };
+        let FlatTarget::Ram(store) = leaf.target() else {
+            return None;
+        };
+        let c = leaf.constraints();
+        let offset = leaf.offset_of(addr - entry.start());
+        // The checks a write through the space makes of this access
+        // (`FlatLeaf::write_value`), for any master: one it would refuse is
+        // the slow path's to refuse.
+        let fits = c.any_master()
+            && (c.min.bytes()..=c.max.bytes()).contains(&width.bytes())
+            && (!c.natural_alignment || offset.is_multiple_of(width.bytes()));
+        if leaf.is_rebasable() || !fits || !leaf.perms().contains(Perms::WRITE) {
+            return None;
+        }
+        if let Some(period) = leaf.period()
+            && offset.checked_add(len).is_none_or(|end| end > period)
+        {
+            return None;
+        }
+        Some((store, offset, c.endian))
+    }
+
+    /// Commit a single store-conditional or store-exclusive after checking
+    /// the physical reservation under the same guard as store notification.
+    /// The caller holds the bus lock. The value compared is the unextended
+    /// value read by the matching load-exclusive. A completed store of the
+    /// same value still invalidates the reservation.
+    ///
+    /// Returns `None` for non-RAM and inaccessible or misaligned spans.
+    /// The caller performs the device access and clears its reservation in
+    /// that case. A supported attempt consumes the matching claim.
+    #[must_use]
+    pub fn store_exclusive_ram(
+        &self,
+        slot: &MonitorSlot,
+        addr: u64,
+        width: Width,
+        expected: u64,
+        value: u64,
+    ) -> Option<MemResult<bool>> {
+        let len = width.bytes();
+        let (store, offset, endian) = self.writable_ram(addr, width, len)?;
+        if !addr.is_multiple_of(len) || !offset.is_multiple_of(len) {
+            return None;
+        }
+        Some(self.space().monitor().commit_ram(slot, addr, len, || {
+            if store.read_value(offset, width, endian)? != expected {
+                return Ok(false);
+            }
+            if let Some(old) = store.update_value(offset, width, endian, |old| {
+                if old == expected { value } else { old }
+            })? {
+                return Ok(old == expected);
+            }
+            // No native atomic at this width. The notification guard
+            // still protects against stores through this space.
+            store.write_value(offset, width, value, endian)?;
+            Ok(true)
+        }))
+    }
+
+    /// Commit two elements as one exclusive operation on an aligned RAM
+    /// span. Elements are in increasing address order, each in the region's
+    /// byte order. The caller holds the bus lock. The slot must cover both
+    /// elements. A mismatching element leaves both untouched.
+    ///
+    /// Returns `None` if the pair cannot be resolved to one writable RAM
+    /// region, so the caller can use its device path. As with
+    /// [`Self::store_exclusive_ram`], raw host-pointer writes and writes
+    /// through other address spaces bypass this space's monitor.
+    #[must_use]
+    pub fn store_exclusive_pair_ram(
+        &self,
+        slot: &MonitorSlot,
+        addr: u64,
+        width: Width,
+        expected: [u64; 2],
+        values: [u64; 2],
+    ) -> Option<MemResult<bool>> {
+        let len = width.bytes() * 2;
+        let (store, offset, endian) = self.writable_ram(addr, width, len)?;
+        if !addr.is_multiple_of(len) || !offset.is_multiple_of(len) {
+            return None;
+        }
+        Some(self.space().monitor().commit_ram(slot, addr, len, || {
+            store.store_exclusive_pair(offset, width, endian, expected, values)
+        }))
+    }
+
     /// Replace the naturally aligned `width`-byte value at `addr` with `f` of
     /// it as one host atomic read-modify-write, when `addr` is plain RAM this
     /// view lets any master write: the old value, telling the exclusive
@@ -437,39 +539,12 @@ impl SpaceView<'_> {
         f: impl FnMut(u64) -> u64,
     ) -> Option<MemResult<u64>> {
         let len = width.bytes();
-        let end = addr.checked_add(len)?;
-        let index = self.locate(addr)?;
-        let entry = self.flat_view().entry(index)?;
-        if entry.start() > addr || entry.end() < end {
-            return None;
-        }
-        let EntryKind::Single(leaf) = entry.kind() else {
-            return None;
-        };
-        let FlatTarget::Ram(store) = leaf.target() else {
-            return None;
-        };
-        let c = leaf.constraints();
-        let offset = leaf.offset_of(addr - entry.start());
-        // The checks a write through the space makes of this access
-        // (`FlatLeaf::write_value`), for any master: one it would refuse is
-        // the slow path's to refuse.
-        let fits = c.any_master()
-            && (c.min.bytes()..=c.max.bytes()).contains(&len)
-            && (!c.natural_alignment || offset.is_multiple_of(len));
-        if leaf.is_rebasable() || !fits || !leaf.perms().contains(Perms::WRITE) {
-            return None;
-        }
-        if let Some(period) = leaf.period()
-            && offset.checked_add(len).is_none_or(|end| end > period)
-        {
-            return None;
-        }
+        let (store, offset, endian) = self.writable_ram(addr, width, len)?;
         // The monitor is told on both sides of the store, as a write through
         // the space tells it (`Access::write`).
         let monitor = self.space().monitor();
         monitor.note_store(addr, len);
-        let done = match store.update_value(offset, width, c.endian, f) {
+        let done = match store.update_value(offset, width, endian, f) {
             Ok(None) => return None,
             Ok(Some(old)) => Some(Ok(old)),
             Err(e) => Some(Err(e)),
