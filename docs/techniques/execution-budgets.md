@@ -4,7 +4,7 @@ Consumed by: `core/sched` (both rounds), every CPU core's `Runnable::run`,
 `machines/*.machine` (whose `osc` statements this decides the meaning of),
 `tests/engine_longrun.rs` and `scripts/check.sh`'s `long` stage (whose budgets
 are written in guest time), `benches/*_linux_boot.rs`. Companion to
-[`parallel-execution.md`](https://github.com/rsemu/rsemu/blob/master/docs/techniques/parallel-execution.md), which is about what happens
+[`parallel-execution.md`](parallel-execution.md), which is about what happens
 when two runnables share a round; this file is about how much a round hands out
 in the first place.
 
@@ -294,7 +294,7 @@ into its interval.
 The device may not be *moved* to the writer, and that rule is not negotiable:
 the other processor on the crystal may still be at the round's beginning, and
 carrying the device past it is exactly what
-[`parallel-execution.md`](https://github.com/rsemu/rsemu/blob/master/docs/techniques/parallel-execution.md) forbids. So the writer's
+[`parallel-execution.md`](parallel-execution.md) forbids. So the writer's
 position is carried **into** the device instead, by the same read line the
 reader uses (`LazyHandle::writer_tick`, `TickCursor::tick_in`), and each device
 folds it into its own arithmetic while keeping its own tick:
@@ -1212,7 +1212,7 @@ machine's bytes or hash moved.
   hold its input pins through `hold_input`, answer `parked`, call `park`
   where it goes to sleep.
 * **`ThreadingMode::Parallel` is unchanged**
-  ([`parallel-execution.md`](https://github.com/rsemu/rsemu/blob/master/docs/techniques/parallel-execution.md#what-does-not-work-yet)).
+  ([`parallel-execution.md`](parallel-execution.md#what-does-not-work-yet)).
 
 ## The job the cap was never doing
 

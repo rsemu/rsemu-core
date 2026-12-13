@@ -35,6 +35,12 @@ crate turns that crate on with it. `std` is a default feature;
 
 Depends on: none.
 
+## Scheduler guides
+
+- [Execution budgets](docs/techniques/execution-budgets.md) explains how much work a processor gets in a round.
+- [Clock control](docs/techniques/clock-control.md) shows how a device changes its clock rate.
+- [Parallel execution](docs/techniques/parallel-execution.md) describes the threading modes and how to test them.
+
 ## Developing
 
 The rsemu crates are developed side by side, without a Cargo workspace. Clone
