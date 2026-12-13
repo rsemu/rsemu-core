@@ -145,7 +145,10 @@ impl DirectSpan {
 
     /// The `width`-byte value `at` bytes into the span, in the region's byte
     /// order, or `None` if it does not lie wholly inside the span.
-    #[inline]
+    // The width is constant at instruction fetch sites. Keep the
+    // bounds test, backing selection and load in that caller so they
+    // specialize together, as for `AccessSpan::read_value`.
+    #[inline(always)]
     #[must_use]
     pub fn read_value(&self, at: u64, width: Width) -> Option<u64> {
         let end = at.checked_add(width.bytes())?;
