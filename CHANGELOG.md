@@ -10,6 +10,17 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.5](https://github.com/rsemu/rsemu-core/compare/v0.2.4...v0.2.5) - 2026-12-13
+
+### Fixed
+
+- *(sched)* skip cancelled far timers when choosing the next deadline
+- *(space)* reject out-of-bounds 64-bit updates on 32-bit hosts
+
+### Other
+
+- *(space)* cover atomic retry, byte fallback and complete word loads
+- *(sched)* skip empty timer wheel slots during advance and deadline scans
 ## [0.2.4](https://github.com/rsemu/rsemu-core/compare/v0.2.3...v0.2.4) - 2026-12-13
 
 ### Other
