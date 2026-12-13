@@ -202,6 +202,11 @@ harness = false
 name    = "ram_cells"
 harness = false
 
+[[bench]]
+# Exercise next_deadline and pop_due over timer wheels of different densities.
+name    = "timer_queue"
+harness = false
+
 [lints.rust]
 # Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
 unsafe_code       = "deny"

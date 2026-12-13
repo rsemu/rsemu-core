@@ -358,6 +358,44 @@ const WHEEL_SLOT_BITS: u32 = 8;
 /// Slots per level.
 const WHEEL_SLOTS: usize = 1 << WHEEL_SLOT_BITS;
 
+/// Nonempty buckets in one level. A bit stays set until the bucket is
+/// drained, even if every entry in it has since been cancelled.
+#[derive(Debug, Default, Clone, Copy)]
+struct Occupied([u64; WHEEL_SLOTS / 64]);
+
+impl Occupied {
+    fn insert(&mut self, slot: usize) {
+        self.0[slot / 64] |= 1 << (slot % 64);
+    }
+
+    fn remove(&mut self, slot: usize) {
+        self.0[slot / 64] &= !(1 << (slot % 64));
+    }
+
+    /// Occupied slots among the next `steps` positions, in wheel order.
+    /// Keep an unwrapped end so a partial last word cannot reach past it.
+    /// Cascades can only move entries down, so a copy suffices for a sweep.
+    #[inline]
+    fn after(self, base: u128, steps: usize) -> impl Iterator<Item = usize> {
+        let mut pos = base as usize % WHEEL_SLOTS + 1;
+        let end = pos + steps;
+        ::core::iter::from_fn(move || {
+            while pos < end {
+                let bit = pos % 64;
+                let word = self.0[(pos % WHEEL_SLOTS) / 64] >> bit;
+                if word != 0 {
+                    pos += word.trailing_zeros() as usize;
+                    let found = pos;
+                    pos += 1;
+                    return (found < end).then_some(found % WHEEL_SLOTS);
+                }
+                pos += 64 - bit;
+            }
+            None
+        })
+    }
+}
+
 /// The default granule, in [`GlobalTime`] bits: 2⁻³² s, about 233 ps.
 ///
 /// Four levels of 256 slots then cover the next second of virtual time, which
@@ -404,6 +442,7 @@ pub struct EventQueue {
     near: Vec<Vec<Event>>,
     /// Entries per level, so an empty level is skipped without scanning it.
     level_len: [usize; WHEEL_LEVELS],
+    occupied: [Occupied; WHEEL_LEVELS],
     far: BinaryHeap<Reverse<Event>>,
     /// Events at or before `now_granule`, ordered; the exact-time filter is
     /// applied when popping.
@@ -433,6 +472,7 @@ impl EventQueue {
             granule_shift: granule_shift.min(96),
             near,
             level_len: [0; WHEEL_LEVELS],
+            occupied: [Occupied::default(); WHEEL_LEVELS],
             far: BinaryHeap::new(),
             due: BinaryHeap::new(),
             cancelled: BTreeSet::new(),
@@ -523,13 +563,8 @@ impl EventQueue {
             }
             let shift = WHEEL_SLOT_BITS * level as u32;
             let base = self.now_granule >> shift;
-            let reach = if best.is_some() {
-                1
-            } else {
-                WHEEL_SLOTS as u128 - 1
-            };
-            for step in 1..=reach {
-                let slot = ((base + step) & (WHEEL_SLOTS as u128 - 1)) as usize;
+            let reach = if best.is_some() { 1 } else { WHEEL_SLOTS - 1 };
+            for slot in self.occupied[level].after(base, reach) {
                 let bucket = &self.near[level * WHEEL_SLOTS + slot];
                 let earliest = bucket
                     .iter()
@@ -574,8 +609,8 @@ impl EventQueue {
         // of every level to drain nothing.
         if self.level_len[0] != 0 {
             let steps = (new_granule - old_granule).min(WHEEL_SLOTS as u128);
-            for step in 1..=steps {
-                let slot = ((old_granule + step) & (WHEEL_SLOTS as u128 - 1)) as usize;
+            for slot in self.occupied[0].after(old_granule, steps as usize) {
+                self.occupied[0].remove(slot);
                 self.level_len[0] -= self.near[slot].len();
                 let drained = ::core::mem::take(&mut self.near[slot]);
                 for e in drained {
@@ -593,8 +628,8 @@ impl EventQueue {
                 continue;
             }
             let steps = (new_index - old_index).min(WHEEL_SLOTS as u128);
-            for step in 1..=steps {
-                let slot = ((old_index + step) & (WHEEL_SLOTS as u128 - 1)) as usize;
+            for slot in self.occupied[level].after(old_index, steps as usize) {
+                self.occupied[level].remove(slot);
                 let idx = level * WHEEL_SLOTS + slot;
                 self.level_len[level] -= self.near[idx].len();
                 let drained = ::core::mem::take(&mut self.near[idx]);
@@ -716,6 +751,7 @@ impl EventQueue {
             bucket.clear();
         }
         self.level_len = [0; WHEEL_LEVELS];
+        self.occupied = [Occupied::default(); WHEEL_LEVELS];
         self.far.clear();
         self.due.clear();
         self.cancelled.clear();
@@ -786,6 +822,7 @@ impl EventQueue {
             Placement::Near(level, slot) => {
                 self.near[level * WHEEL_SLOTS + slot].push(e);
                 self.level_len[level] += 1;
+                self.occupied[level].insert(slot);
             }
             Placement::Far => self.far.push(Reverse(e)),
         }

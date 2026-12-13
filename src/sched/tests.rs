@@ -199,6 +199,50 @@ fn g(granules: u64) -> GlobalTime {
 }
 
 #[test]
+fn occupied_slots_match_a_linear_walk_across_word_and_wheel_boundaries() {
+    let mut occupied = Occupied::default();
+    for slot in [0, 1, 17, 63, 64, 65, 127, 128, 191, 192, 254, 255] {
+        occupied.insert(slot);
+    }
+    occupied.remove(17);
+    for start in 0..WHEEL_SLOTS {
+        for steps in [0, 1, 2, 63, 64, 65, 127, 128, 191, 192, 255, 256] {
+            let expected = (1..=steps)
+                .map(|i| (start + i) % WHEEL_SLOTS)
+                .filter(|i| matches!(i, 0 | 1 | 63 | 64 | 65 | 127 | 128 | 191 | 192 | 254 | 255));
+            assert!(occupied.after(start as u128, steps).eq(expected));
+        }
+    }
+}
+
+#[test]
+fn a_restored_wheel_tracks_cancelled_slots_cascades_and_reuse() {
+    let mut q = EventQueue::default();
+    let at = 0xff_f0;
+    q.advance_to(g(at));
+    for delta in [1, 15, 16, 17, 63, 65, 256, 65535, 65536, 1 << 24] {
+        let id = q.schedule(g(at + delta), EventTarget(0), delta);
+        if delta == 1 || delta == 16 {
+            q.cancel(id);
+        }
+    }
+    let events = q.events();
+    let mut restored = EventQueue::default();
+    restored.schedule(g(100), EventTarget(1), 99);
+    restored.restore(q.now(), q.next_seq(), &events).unwrap();
+    for expected in events {
+        for wheel in [&mut q, &mut restored] {
+            assert_eq!(wheel.next_deadline(), Some(expected.time));
+            assert_eq!(wheel.pop_due(expected.time), Some(expected.clone()));
+        }
+    }
+    for wheel in [&mut q, &mut restored] {
+        assert_eq!(wheel.next_deadline(), None);
+        assert!(wheel.is_empty());
+    }
+}
+
+#[test]
 fn next_deadline_sees_an_upper_level_entry_ahead_of_a_lower_level_one() {
     // An entry stays on the level it was placed on until the position
     // crosses that level's block boundary, so a level's window slides
