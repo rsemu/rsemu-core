@@ -11,7 +11,8 @@
 //!
 //! # Registration is idempotent per family
 //!
-//! A family registers through [`Catalog::family`] under a key. The first call
+//! A family registers through [`Catalog::versioned_family`] or the unversioned
+//! [`Catalog::family`] under a key. The first call
 //! runs the registration; any later one with the same key is a no-op. That is
 //! what lets a board's family register the families its description names —
 //! an STM32 board that carries a USB controller registers the USB family — while
@@ -23,7 +24,7 @@
 //! The type lives beside the builder so that it can travel with it; the
 //! classes in it come from whoever calls [`Catalog::family`].
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -210,7 +211,7 @@ pub struct Catalog {
     templates: Vec<(&'static str, &'static str)>,
     builtins: BTreeMap<&'static str, &'static [BuiltinImage]>,
     firmware: BTreeMap<&'static str, GeneratedFirmware>,
-    families: BTreeSet<&'static str>,
+    families: BTreeMap<&'static str, Option<&'static str>>,
     hooks: Hooks,
 }
 
@@ -249,7 +250,7 @@ impl Catalog {
             templates: Vec::new(),
             builtins: BTreeMap::new(),
             firmware: BTreeMap::new(),
-            families: BTreeSet::new(),
+            families: BTreeMap::new(),
             hooks: Hooks::default(),
         }
     }
@@ -271,9 +272,43 @@ impl Catalog {
         key: &'static str,
         register: impl FnOnce(&mut Catalog) -> Result<()>,
     ) -> Result<()> {
-        if !self.families.insert(key) {
+        self.register_family(key, None, register)
+    }
+
+    /// Register a family and record its package version for [`Self::family_versions`].
+    /// As in [`Self::family`], the first registration wins, even if it had no version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] if the same key names two known versions, or
+    /// the error returned by `register`.
+    pub fn versioned_family(
+        &mut self,
+        key: &'static str,
+        version: &'static str,
+        register: impl FnOnce(&mut Catalog) -> Result<()>,
+    ) -> Result<()> {
+        self.register_family(key, Some(version), register)
+    }
+
+    fn register_family(
+        &mut self,
+        key: &'static str,
+        version: Option<&'static str>,
+        register: impl FnOnce(&mut Catalog) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(&previous) = self.families.get(key) {
+            if let (Some(first), Some(next)) = (previous, version)
+                && first != next
+            {
+                return Err(Error::Config {
+                    at: String::from("catalog"),
+                    message: alloc::format!("family `{key}` has versions `{first}` and `{next}`"),
+                });
+            }
             return Ok(());
         }
+        self.families.insert(key, version);
         let result = register(self);
         if result.is_err() {
             self.families.remove(key);
@@ -284,12 +319,30 @@ impl Catalog {
     /// Whether the family `key` has been registered.
     #[must_use]
     pub fn has_family(&self, key: &str) -> bool {
-        self.families.contains(key)
+        self.families.contains_key(key)
     }
 
     /// Every family registered so far, in key order.
     pub fn families(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.families.iter().copied()
+        self.families.keys().copied()
+    }
+
+    /// Every registered family and its package version, sorted by family key.
+    /// Families registered through [`Self::family`] have no known version.
+    /// Record these pairs alongside [`crate::VERSION`] to identify the framework
+    /// and families used to create a snapshot. Device state versions still
+    /// govern whether a snapshot can be loaded.
+    ///
+    /// ```
+    /// use rsemu_core::machine::Catalog;
+    /// let mut catalog = Catalog::new();
+    /// catalog.versioned_family("tiny", "1.2.3", |_| Ok(())).unwrap();
+    /// assert_eq!(catalog.family_versions().next(), Some(("tiny", Some("1.2.3"))));
+    /// ```
+    pub fn family_versions(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, Option<&'static str>)> + '_ {
+        self.families.iter().map(|(&key, &version)| (key, version))
     }
 
     /// Every device class the catalog can construct.

@@ -230,3 +230,47 @@ fn display_hooks_are_kept_in_rank_order_and_once_by_name() {
     // Ties stay in registration order; a second hook of one name is ignored.
     assert_eq!(names, ["chip-a", "chip-b", "engine", "panel", "fb"]);
 }
+
+#[test]
+fn versions_follow_the_first_registration_including_nested_families() {
+    assert_eq!(crate::VERSION, env!("CARGO_PKG_VERSION"));
+    let mut c = Catalog::new();
+    c.versioned_family("outer", "1.0", |c| {
+        c.family("legacy", |_| Ok(()))?;
+        c.versioned_family("inner", "0.9", |c| {
+            c.versioned_family("outer", "1.0", |_| unreachable!())
+        })
+    })
+    .unwrap();
+    c.versioned_family("legacy", "2.0", |_| unreachable!())
+        .unwrap();
+    c.family("inner", |_| unreachable!()).unwrap();
+    assert!(
+        c.versioned_family("outer", "1.1", |_| unreachable!())
+            .is_err()
+    );
+    assert_eq!(
+        c.family_versions().collect::<Vec<_>>(),
+        [
+            ("inner", Some("0.9")),
+            ("legacy", None),
+            ("outer", Some("1.0"))
+        ]
+    );
+    assert_eq!(
+        c.families().collect::<Vec<_>>(),
+        ["inner", "legacy", "outer"]
+    );
+}
+
+#[test]
+fn a_failed_registration_does_not_leave_a_version() {
+    let mut c = Catalog::new();
+    assert!(
+        c.versioned_family("retry", "1", |_| Err(clash("device", "test")))
+            .is_err()
+    );
+    assert_eq!(c.family_versions().next(), None);
+    c.versioned_family("retry", "2", |_| Ok(())).unwrap();
+    assert_eq!(c.family_versions().next(), Some(("retry", Some("2"))));
+}

@@ -10,7 +10,7 @@
 //!
 //! | Module | Covers |
 //! | --- | --- |
-//! | [`build`] | which rsemu this is: the version and the features of this build |
+//! | [`VERSION`] | the package version of this framework |
 //! | [`error`] | crate-wide error and result types |
 //! | [`exec`] | the execution seam: how a core stops, and why (§4.6, §2.1) |
 //! | [`hosts`] | build-scoped host objects: ports, pads, signals, capture (§4.4) |
@@ -44,6 +44,9 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 extern crate alloc;
+
+/// Package version of this crate, for recording the build alongside a snapshot.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
 // moved out of the rsemu monolith and still names `crate::core::…`,
