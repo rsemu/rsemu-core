@@ -120,7 +120,7 @@
 //! locked instruction. It does not give a sibling core's *plain* accesses
 //! x86-TSO's ordering among themselves — emulating TSO on a weakly ordered
 //! host is a per-access question about [`RamStore`](super::RamStore), not a
-//! question about this lock, and `docs/techniques/memory-models.md` is where
+//! question about this lock, and `rsemu-ir/docs/techniques/memory-models.md` is where
 //! it belongs.
 //!
 //! # What it costs, and where
@@ -136,7 +136,7 @@
 //!
 //! The two fences ride the same path and are charged the same way. A `SeqCst`
 //! fence prices at a couple of nanoseconds against a store
-//! (`tests/memory_model_costs.rs`), and the acquire they bracket already costs
+//! (`rsemu-cpu-x86/tests/memory_model_costs.rs`), and the acquire they bracket already costs
 //! ~13 ns per locked instruction, so the barrier is a single-digit percentage
 //! of an operation a guest performs a fifth of a million times in fifteen
 //! minutes. It is the cheapest thing in this file and it is the only part of
@@ -165,19 +165,21 @@
 //!
 //! # What it does *not* make atomic
 //!
-//! Locked against locked, and that is the honest claim. A **plain** store by
-//! another observer can still land between the read and the write of a locked
-//! read-modify-write, where hardware would have held it off — and between a
-//! store-conditional's consultation of the exclusive monitor and its own write,
-//! which is the same window reached through the other object. Devices and DMA
-//! are the same case, left the same way.
+//! The lock serializes locked instructions. Plain stores and DMA can
+//! still land between a read and its write, or between the monitor check
+//! and a store-conditional. CPU implementations additionally use
+//! [`SpaceView::update_ram`](super::SpaceView::update_ram) or
+//! [`SpaceView::compare_exchange_ram`](super::SpaceView::compare_exchange_ram)
+//! to protect supported RAM updates against a change to the word itself.
+//! This works for bytes in every build. Wider operations require
+//! `ram-wide`, natural alignment and a host atomic of the relevant width.
+//! MMIO cannot be retried this way because replay can repeat side effects.
 //!
-//! One residual, then, not two, and it is written down once — the interleaving,
-//! what the manuals say about whether an affected guest is well defined, the
-//! measured rate and the measured price of closing it — in
-//! `docs/techniques/memory-models.md`, "Not kept: a plain store against another
-//! master's atomic". [`ExclusiveMonitor`](super::ExclusiveMonitor)'s "What is
-//! left" is the same pointer from the other end.
+//! A compare-exchange alone cannot detect every invalidated reservation.
+//! A store of the same value or a change followed by a change back can
+//! escape detection after the final monitor check. See
+//! `docs/techniques/parallel-execution.md` for the remaining limits and
+//! `rsemu-ir/docs/techniques/memory-models.md` for the original measurements.
 //!
 //! **Two claims this section used to make are withdrawn**, because a later
 //! round measured them and they were false.
@@ -197,16 +199,9 @@
 //!   **112 to 2 416 updates of 814 to 4 786 committed store-conditionals**, in
 //!   twenty of twenty sequential and six of six parallel runs.
 //!
-//! What survives unchanged is the *decision*: closing it means every store in
-//! the machine taking this lock, which measures at +144% on the store path and
-//! a ninefold collapse of aggregate store throughput at eight masters, and that
-//! is not a price the emulator pays for a mode nothing selects by default.
-//!
-//! The shape that would close it without a cost on the store path is to compose
-//! the two objects — reserve the granule in the monitor before the read, check
-//! it still holds before the write, reissue when it does not — and it is
-//! written down here rather than built because a reissue re-runs the side
-//! effects of an MMIO operand, which is a worse failure than the one it fixes.
+//! Making every store take this lock measured at +144% on the store
+//! path and a ninefold collapse of aggregate throughput at eight masters.
+//! The RAM compare-exchange keeps ordinary stores off that path.
 //!
 //! ## Which threading mode can see it
 //!
@@ -241,44 +236,15 @@
 //! addressing while serving that instruction's own access, so this is a shape
 //! to keep in mind rather than a defect that has been observed.
 //!
-//! ## The sharper form, with a number
+//! ## Tearing on the byte fallback
 //!
-//! Stated as a lost update the residual takes a detector to catch — the value
-//! left behind looks like one a legal ordering could have produced, and it
-//! takes a writer publishing each value only after its store has *returned*,
-//! plus a read-back, to prove otherwise. The doc named above builds that
-//! detector. There is also a second form that needs none of it.
-//! [`RamStore`](super::RamStore) is a
-//! `Vec<AtomicU8>` and every access to it is a **byte loop**, so a plain
-//! four-byte store is four independent stores — and a locked instruction's read
-//! that overlaps one comes back holding a *mixture of the old and the new
-//! word*, a value that was never in memory. All three architectures forbid that
-//! outright for a naturally aligned access (*Intel SDM* volume 3 §9.1.1; ARM
-//! DDI 0487 B2.2.1; RISC-V Unprivileged ISA §1.4).
-//!
-//! `tests/smp_single_copy_atomicity.rs` is the instrument. Sixty thousand
-//! `LOCK XADD`s racing sixty thousand alternating plain stores, two host
-//! threads, debug: **90 to 138 torn reads**, with the bus taken all sixty
-//! thousand times. The lock was working; the plain store went through it
-//! anyway, because a plain store does not ask. The same file runs the same two
-//! programs on one host thread with a randomised instruction-by-instruction
-//! schedule — finer than any quantum the scheduler hands out — and tears zero
-//! times while demonstrably seeing the writer's other value thousands of times.
-//!
-//! Note what that measurement does *not* say. The tearing is
-//! [`RamStore`](super::RamStore)'s byte loop, not this lock's doing, and
-//! `space::store`'s "What per-byte atomicity is not" has the cost of the ways
-//! to remove it — three shapes, all re-derivable from
-//! `tests/memory_model_costs.rs`, none of them taken. Removing it would leave
-//! the residual in its lost-update form, which is what this section originally
-//! described and what would still be here.
-//!
-//! It also does not say the tearing belongs to `LOCK`, or to x86. Every
-//! naturally aligned load of two bytes or more, on every architecture in the
-//! tree, can come back torn against a racing store through this path. What is
-//! x86's alone is that the torn read is the read half of an instruction the
-//! architecture requires to be indivisible, which is what makes it *visible*
-//! here rather than merely present.
+//! Without `ram-wide`, even a locked read can see part of a plain store.
+//! In `rsemu-cpu-x86/tests/smp_single_copy_atomicity.rs`, sixty thousand
+//! `LOCK XADD` instructions racing alternating plain stores produced 90 to
+//! 138 torn reads in byte mode with the bus taken every time. The same
+//! test requires zero tears with `ram-wide` for both the locked reader and
+//! an ordinary aligned load. A fixed instruction-by-instruction interleaving
+//! on one host thread must also produce zero tears in both configurations.
 //!
 //! ## The cheap approximation, and why it is refused
 //!
@@ -290,7 +256,7 @@
 //! can still land between the read and the write. Making the check and the
 //! store one indivisible act means the store taking the lock, which is the cost
 //! the design exists to avoid, or a shared/exclusive pair whose reader side is
-//! a read-modify-write and measures like one (`tests/memory_model_costs.rs`:
+//! a read-modify-write and measures like one (`rsemu-cpu-x86/tests/memory_model_costs.rs`:
 //! ~4 ns, against ~1 ns for the store it would be guarding).
 //!
 //! So the choice is not "cheap fix or no fix". It is between a documented

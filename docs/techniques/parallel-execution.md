@@ -505,28 +505,40 @@ read-modify-write of a RISC-V hart takes: a master that finds it held looks
 again for a while before it waits in the host's kernel. Two harts on a pico-sdk
 spinlock in guest RAM handed it over through a futex on every `AMOSWAP`.
 
-**A locked read-modify-write is atomic against a sibling's plain store.**
-The bus lock excludes the other locked instructions on a space, not a plain
-store, and a kernel's spinlock is taken with an atomic and released with a
-plain store — so a release landing between a waiting processor's read and
-its write was overwritten with the lock taken again, and both processors
-spun for ever. Every locked read-modify-write in the tree now makes its
-store a host compare-exchange against what it read, where the word is plain
-RAM (`SpaceView::update_ram` and `SpaceView::compare_exchange_ram`):
-RISC-V's AMOs and a64's LSE atomics as an update that goes round again if
-the word moved; a64's store-exclusive as a compare against what its
-load-exclusive read, failing the pair if it moved; x86's `LOCK` instructions
-and `XCHG` by checking the write of the location the instruction last read
-(`LockWatch`) and executing the instruction again from its first byte if it
-moved. None of them is lifted by a translating engine, so the interpreter is
-the only path. A byte is one host atomic in every build; the wider forms
-need `ram-wide`, and without it are what they were. On one host thread the
-word cannot move, the first attempt is the only one, and every state hash
-is unchanged. `rsemu-cpu-arm/tests/a64_lse_atomicity.rs`, `rsemu-cpu-x86/tests/x86_bus_lock.rs` and
-`rsemu/tests/parallel_multicore_boards.rs` run such a lock on two threads, and
-under `parallel` Debian's arm64 installer kernel brings both processors of
-`arm64-virt-smp` up to a BusyBox shell, as its amd64 one does on
-`q35-linux-smp`.
+**The bus lock and the RAM operation have different jobs.** The lock
+serializes other locked instructions on a space. A kernel can take a
+spinlock with an atomic instruction and release it with a plain store.
+If the release lands between a waiter's read and write, the waiter can
+overwrite the release and both processors can spin forever.
+
+On supported plain RAM, `SpaceView::update_ram` and
+`SpaceView::compare_exchange_ram` use host compare-exchange to prevent a
+changed word from being overwritten. RISC-V AMOs retry on the current
+value. A64 LSE instructions and x86 locked instructions also check the
+word and retry as needed. A mismatching store-exclusive on Arm or
+store-conditional on RISC-V fails the guest's attempt. The guest's
+reservation still matters because a store of the same value must also
+break it.
+
+A byte is a single host atomic in every build. With `ram-wide`, naturally
+aligned two- and four-byte accesses are single host operations too. Eight
+bytes require a 64-bit host or wasm32. The frontend enables `ram-wide` by
+default. A consumer of `rsemu-core` alone must opt in.
+
+The guest tests cover different parts of this contract.
+
+* `rsemu-cpu-arm/tests/a64_lse_atomicity.rs` checks a lock taken by a swap
+  and released by a plain store at every supported width. The A-profile
+  ticket-lock test checks the ticket count in every build and the plain
+  halfword owner update with `ram-wide`.
+* `rsemu-cpu-riscv/tests/riscv_amo_atomicity.rs` counts acquisitions of a
+  lock released by plain `SW`. It also races a no-op `LR.W`/`SC.W` against
+  a writer that reads back each word. Both tests use a fixed attempt
+  count. The RV64 and A64 exclusive-loop tests require retries under a
+  fixed interleaving and allow sequential host scheduling on two threads.
+* `rsemu-cpu-x86/tests/smp_single_copy_atomicity.rs` requires intact
+  aligned dword reads by both `MOV` and `LOCK XADD` in wide RAM. The same
+  tests report the observed tear count for byte-backed RAM.
 
 The pool helps too. Its workers sleep on a condition variable when they have
 nothing to do, and a rendezvous per round paid a wake-up through the host's
@@ -616,9 +628,8 @@ instrument there.** `rsemu/tests/memory_model_litmus.rs`'s `machine` module runs
 litmus shapes as guest programs on two boards that declare `threading
 parallel` — `rsemu/machines/tests/smp-parallel.machine` (two RV64 harts) and
 `rsemu/machines/tests/smp-parallel-a64.machine` (two Neoverse-N1-class cores, added
-for this). Ten rows: store-buffering and message-passing, each with the
-architecture's barrier, with `STLR`/`LDAR` where the architecture has it, and
-with neither.
+for this). Ten ordering rows cover store-buffering and message-passing with
+a barrier, with `STLR`/`LDAR` on A64, and with neither.
 
 The harness is *in the guest*, and it has to be. A host-thread litmus stops
 both threads after every round and resets the flags; a machine cannot be
@@ -672,7 +683,7 @@ Message-passing needs no tight rendezvous — the reader is already spinning whe
 the writer stores — so it is the row that could plausibly fail on a machine, and
 on the first release run of twenty thousand rounds the fenced RISC-V row
 reported one violation on an *x86-64* host, where store-store reordering cannot
-happen at all. It was `RamStore`'s missing single-copy atomicity: the reader
+happen at all. It was a byte-backed `RamStore` load. The reader
 spins on the flag while the writer stores it, and a four-byte load that mixes
 the old word with the new returns a value larger than either. Eleven
 occurrences in two million RISC-V rounds and thirteen in two million A64 ones
@@ -689,66 +700,51 @@ flag=19967 payload=19712  (0x4dff under 0x4d00)
 this one. Only one round in 256 crosses such a boundary, so the rate among
 rounds that could tear is about 1 500 per million.
 
-The rows that gate were made immune to it rather than being made to depend on
-it: the reader compares the payload against its own round number, which the
-ping-pong pins to the flag value in every untorn case and which a torn flag
-cannot inflate. The sensitive comparison survives as
-`a_torn_flag_load_is_visible_through_a_whole_machine`, `#[ignore]`d, which is
-the first reproduction of that defect through a whole board rather than through
-two hand-spawned threads over an `AddressSpace`.
+The ordering rows compare the payload to the reader's round number. The
+ping-pong protocol makes that the expected flag value. The two
+`a_torn_flag_load_is_visible_through_a_whole_machine` tests instead compare
+against the actual flag that the guest read. With `ram-wide` both boards
+must report zero violations. With byte-backed RAM the repeated search is
+opt-in and checks that any recorded violation matches the byte-carry
+pattern above. A host that schedules the two threads in sequence can
+produce zero tears in either build.
+
+Run the two checks from the `rsemu` frontend repository.
+
+```sh
+cargo test --release --no-default-features --features std,cpu-riscv,cpu-arm-a64,ram-wide \
+    --test memory_model_litmus -- --nocapture a_torn_flag_load
+cargo test --release --no-default-features --features std,cpu-riscv,cpu-arm-a64 \
+    --test memory_model_litmus -- --ignored --nocapture a_torn_flag_load
+```
 
 ## What does not work yet
 
-Named, so that nothing here reads as finished.
-
-* **Single-copy atomicity is not kept.** `RamStore` is a `Vec<AtomicU8>` and
-  every access is a byte loop, so a naturally aligned four-byte load racing a
-  four-byte store can return a mixture of the old and the new word — a value
-  all three architectures forbid outright (*Intel SDM* vol. 3 §9.1.1, ARM DDI
-  0487 B2.2.1, RISC-V Unprivileged ISA §1.4).
-  `rsemu-cpu-x86/tests/smp_single_copy_atomicity.rs` catches it 117–361 times in sixty
-  thousand loads, and
-  `rsemu/tests/memory_model_litmus.rs::machine::rv::a_torn_flag_load_is_visible_through_a_whole_machine`
-  now catches it through a whole board — four times in 1.6 million rounds, with
-  the torn values recorded. This is the largest known gap and it is reachable
-  only in this mode.
-* **The a64 exclusive *pair* is not atomic against a plain store.** A
-  `STXP` writes its two halves under the bus lock and the monitor, and a
-  sibling's plain store landing between its check and its writes is lost:
-  the host has no sixteen-byte compare-exchange to make it one. The
-  single-register forms, the LSE atomics, RISC-V's AMOs and x86's `LOCK`
-  instructions are atomic against a plain store (below) — on a byte in every
-  build, and on anything wider only with `ram-wide`. Without it (the library's
-  no-`unsafe` baseline, and the wasm builds) guest RAM is byte cells with no
-  wider host atomic over them, so a halfword, word or doubleword lock
-  released by a plain store can still lose the release, as a word load can
-  still tear.
-* **`LDAR`/`STLR` on a64 still issue an ordinary load and store.**
-  `core::space::BusLock` carries the argument for the shape of the fix.
-* **No litmus run on a weak host has been *seen*.** The rows now exist and both
-  legs execute them — the `aarch64 (weak memory)` job runs the whole of
-  `rsemu/tests/memory_model_litmus.rs`, the machine rows included, and
-  `scripts/check.sh wasm-threads` runs the same file on
-  `wasm32-wasip1-threads`. Every measurement above is from an x86-64 host, so
-  what the gate is still waiting on is a green run of those two legs and the
-  counts they print. Read the counts, not the tick: the machine-level
-  store-buffer rows are expected to read zero in every arm on both hosts, for
-  the sensitivity reason above.
-* **The threaded-wasm leg carries only the A64 machine rows.**
-  `scripts/check.sh`'s `WASM_THREADS_FEATURES` has `machine-a64-mini` and no
-  RISC-V feature at all, so `machine::rv` compiles out there and
-  `rsemu-cpu-riscv/tests/riscv_amo_atomicity.rs` is already empty on that target for the same
-  reason. The A64 half of the gate is covered in a threaded browser build; the
-  RISC-V half is not, and closing it is one feature name.
-* **The atomicity suites still spawn their own threads.**
-  `rsemu-cpu-arm/tests/a64_lse_atomicity.rs`, `rsemu-cpu-riscv/tests/riscv_amo_atomicity.rs` and
-  `rsemu-cpu-x86/tests/smp_single_copy_atomicity.rs` construct two `Exec`s over one
-  `AddressSpace` and run them on `std::thread`s. That is a sharper instrument —
-  it pins both threads in a tight loop and maximises collisions — and it is
-  worth keeping for that reason; but only `rsemu/tests/parallel_smp_boards.rs` makes
-  the claim about a whole machine, and it makes it for RISC-V `AMOADD` only.
-  `rsemu/tests/memory_model_litmus.rs`'s `machine` module is the *ordering* half of
-  the same move; the atomicity half has not been made.
+* **Byte-backed RAM can still tear.** A multi-byte load can see a mixture of
+  a writer's old and new words, even when aligned. A word-sized atomic
+  operation relying on the bus lock alone can still overwrite a plain
+  release. The same limits apply to unsupported widths and unaligned
+  accesses in wide RAM. In particular, an unaligned x86 access within
+  one cache line can tear despite the guarantee in Intel SDM vol. 3 §9.1.1.
+* **Reservation checks and writes are separate operations.** A same-value
+  store or an entire A → B → A sequence after the final monitor check can
+  escape a compare-exchange on the value. Completed ordinary stores before
+  that check still invalidate the reservation. A64 `STXP` also writes two
+  halves under the bus lock, so a plain store can interleave with them.
+* **The ordering measurements above are from x86-64.** A64 `LDAR` and
+  `STLR` issue host fences. The frontend's `aarch64 (weak memory)` job
+  runs the litmus tests with overlap required. Inspect the counts because
+  the machine-level store-buffer rows can read zero even without a fence.
+* **The frontend's threaded wasm selection covers only the A64 board.**
+  Its `WASM_THREADS_FEATURES` omits `cpu-riscv`. The CPU repositories also
+  run their own RISC-V and A64 atomicity tests on
+  `wasm32-wasip1-threads`.
+* **CPU and board coverage differ.** The CPU tests use two host threads
+  over an `AddressSpace` to maximize collisions. The board tests cover
+  RISC-V `AMOADD` in `rsemu/tests/parallel_smp_boards.rs` and aligned
+  flag loads on both RV64 and A64 in `rsemu/tests/memory_model_litmus.rs`.
+  The CPU-specific mixed atomic and plain-store races still run directly
+  against the address space.
 * **One oscillator, two processors** — see above. Every shipped `-smp` board is
   in this configuration.
 * **An event a device takes on mid-round waits for the round's end.** The

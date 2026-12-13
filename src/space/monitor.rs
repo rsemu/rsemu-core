@@ -177,22 +177,11 @@
 //!
 //! ## What is left
 //!
-//! The store's bytes and the clear that follows them are still two events, so
-//! a store-conditional that consults the monitor between them commits against
-//! a granule that has just been written. That is one of the two faces of a
-//! single residual — **a plain store takes no lock and asks no question** —
-//! and it is written down once, with the interleaving, the manuals' position
-//! on whether such a guest is well defined, the measured rate and the measured
-//! price of closing it, in `docs/techniques/memory-models.md`, "Not kept: a
-//! plain store against another master's atomic".
-//!
-//! The short of it: this face is a couple of nanoseconds wide for a value
-//! store and as wide as the rest of the burst for a span transfer, the other
-//! face — a plain store landing between a store-conditional's decision and its
-//! write, which is [`BusLock`](super::BusLock)'s — is an order of magnitude
-//! commoner, and closing either means every store in the machine taking the
-//! bus lock, measured at +144% on the store path and a ninefold collapse of
-//! aggregate store throughput at eight masters.
+//! A store's bytes and the clear that follows them are separate events.
+//! A store-conditional can observe a live reservation after the bytes have
+//! changed, or a plain store can land after the monitor check but before
+//! the write. This object reports claims and invalidations. It cannot
+//! serialize the data accesses themselves.
 //!
 //! `core::space::tests` pins both halves deterministically rather than racing
 //! for them, because a device at the head of a burst's span can be made to
@@ -202,56 +191,24 @@
 //! and value-store variants; the part that is not is
 //! `a_store_conditional_inside_a_burst_can_still_see_a_written_granule`.
 //!
-//! # What the pair *is* protected from against a plain store, and what it is not
+//! # The reservation and the value
 //!
-//! This section used to be headed "why the pair needs no protection against a
-//! plain store" and it claimed that [`BusLock`](super::BusLock)'s residual — a
-//! plain store landing inside a locked read-modify-write — had no counterpart
-//! here. That claim was wrong, and the reproducer in
-//! `docs/techniques/memory-models.md` loses **112 to 2 416 updates of 814 to
-//! 4 786 committed store-conditionals**, in every one of twenty sequential and
-//! six parallel runs, to exactly the counterpart. What follows is the half that
-//! *is* true, which is worth keeping because it is not obvious, and then the
-//! half that is not.
+//! A completed plain store through the space breaks a live reservation
+//! even if it stored the same value or restored the original bytes.
+//! A store-conditional that checks the slot afterwards fails. That is
+//! why the CPU still needs this monitor when the RAM store supports a
+//! host compare-exchange.
 //!
-//! **True: a plain store that lands between the `LR` and the `SC`'s decision
-//! cannot be committed over.** It has, by definition, written the reservation
-//! granule, so by the time it returns it has cleared the slot — that is "The
-//! transfer is the window" above — and the `SC` fails. That covers the case
-//! where the store lands *inside the `LR`'s own bytes* as well:
-//! [`RamStore`](super::RamStore) accesses byte by byte, so an `LR` racing a
-//! wide store can read a value that was never in memory (`space::store`, "What
-//! per-byte atomicity is not") — but the store broke the reservation on its way
-//! past, so the `SC` cannot commit anything derived from that value and the
-//! guest's retry loop takes it again.
+//! Conversely, on supported widths a compare-exchange against the value
+//! read by the load-reserved instruction catches a changed word even if
+//! the monitor check missed the store. A same-value store or a complete
+//! A -> B -> A cycle between the final check and the compare-exchange can
+//! still go undetected. See `docs/techniques/parallel-execution.md`.
 //!
-//! **The commit is protected; the value is not**, and an earlier draft of this
-//! paragraph said "the torn read is discarded before it is architecturally
-//! visible", which overstates it. The `LR`'s result lands in the destination
-//! register and the guest may act on it before it reaches the `SC` — compare
-//! it, branch on it, in principle dereference it. What the reservation
-//! guarantees is that nothing *derived* from it is committed. For the loop
-//! shapes that exist that is enough, because both architectures' idiom is
-//! register arithmetic between the pair and the failing `SC` sends the guest
-//! round again; a sequence that faulted on a pointer it had just torn would
-//! be inside its rights to complain, and no such sequence is in the tree.
-//!
-//! **Not true: that the protection extends past the decision.** The `SC`'s
-//! consultation of the monitor and the `SC`'s write are two acts, and a plain
-//! store landing between them is committed over — the slot clear arrives after
-//! the answer has been given and changes nothing. That is the *same* residual
-//! [`BusLock`](super::BusLock) states, not a counterpart to it: both are "a
-//! plain store takes no lock and asks no question", and both are written down
-//! once in `docs/techniques/memory-models.md`, "Not kept: a plain store against
-//! another master's atomic", with the interleaving, the manuals, the rate and
-//! the price.
-//!
-//! What *is* x86's alone is the shape `tests/smp_single_copy_atomicity.rs`
-//! measures — a torn read that is the read half of an instruction the
-//! architecture requires to be indivisible. The tearing itself is nobody's
-//! alone: a plain wide *load* on AArch64 or RISC-V has no backstop and tears
-//! exactly as it does on x86. That is the store's property, not this one's, and
-//! calling it "x86's" is a mis-reading this paragraph exists to prevent.
+//! Without `ram-wide`, a multi-byte load-reserved racing a plain store
+//! can itself tear. The loaded value is visible in the guest register
+//! immediately. Invalidating the reservation can prevent the subsequent
+//! store-conditional from committing, but cannot repair the load.
 //!
 //! # It is derived state and it is not serialized
 //!

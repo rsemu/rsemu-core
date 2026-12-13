@@ -336,20 +336,67 @@ fn a_store_dirties_exactly_the_pages_it_touches() {
     }
 }
 
-/// The claim the wide path exists to make: a naturally aligned store is
-/// one host store, so a naturally aligned load racing it sees the old
-/// value or the new one and never a mixture. Before the wide path this
-/// tore a few hundred times in sixty thousand
-/// (`tests/smp_single_copy_atomicity.rs` has the guest-level reproducer).
-///
-/// An equality rather than a printed count, because it is not a property
-/// of the host's scheduler: a host that never overlaps the two threads
-/// passes for the wrong reason, and no host can fail for one.
+/// Inject a plain store between the host load and compare-exchange. The
+/// first attempt must lose and the callback must see the replacement on
+/// retry. Unsupported updates must leave the fallback entirely to the caller.
+#[test]
+fn an_atomic_update_retries_or_leaves_the_word_untouched() {
+    for width in WIDTHS {
+        let mask = u64::MAX >> (64 - width.bits());
+        let initial = 0x1234_5678_9abc_def0 & mask;
+        let replacement = 0xfedc_ba98_7654_3210 & mask;
+        for endian in ENDIANS {
+            for offset in [0x40, 0x41] {
+                let ram = RamStore::new(0x1000);
+                ram.write_value(offset, width, initial, endian).unwrap();
+                ram.clear_dirty();
+                let mut attempts = 0;
+                let old = ram
+                    .update_value(offset, width, endian, |value| {
+                        attempts += 1;
+                        if attempts == 1 {
+                            assert_eq!(value, initial);
+                            ram.write_value(offset, width, replacement, endian).unwrap();
+                            // Check the update's dirty mark independently.
+                            ram.clear_dirty();
+                        } else {
+                            assert_eq!(value, replacement);
+                        }
+                        value + 1
+                    })
+                    .unwrap();
+                let supported = width == Width::U8
+                    || (cfg!(feature = "ram-wide")
+                        && offset == 0x40
+                        && (width != Width::U64
+                            || cfg!(any(target_pointer_width = "64", target_arch = "wasm32"))));
+                if supported {
+                    assert_eq!(
+                        old,
+                        Some(replacement),
+                        "{width:?} {endian:?} at {offset:#x}"
+                    );
+                    assert!(attempts >= 2);
+                    assert_eq!(ram.read_value(offset, width, endian), Ok(replacement + 1));
+                    assert!(ram.is_page_dirty(0));
+                } else {
+                    assert_eq!(old, None, "{width:?} {endian:?} at {offset:#x}");
+                    assert_eq!(attempts, 0);
+                    assert_eq!(ram.read_value(offset, width, endian), Ok(initial));
+                    assert!(!ram.is_page_dirty(0));
+                }
+            }
+        }
+    }
+}
+
+/// Race both the value and slice APIs at each supported width. Each load
+/// must see either the old or the new word. Start both threads together
+/// and give the reader a fixed workload, so it cannot skip all its loads
+/// even when the host runs the writer to completion first.
 #[cfg(all(feature = "std", feature = "ram-wide", not(target_family = "wasm")))]
 #[test]
 fn an_aligned_store_is_never_seen_in_pieces() {
-    use ::core::sync::atomic::AtomicBool;
-
     const ROUNDS: u64 = 200_000;
     // Eight bytes are one access only where the host has one.
     let widths: &[Width] = if cfg!(target_pointer_width = "64") {
@@ -361,22 +408,30 @@ fn an_aligned_store_is_never_seen_in_pieces() {
         for endian in ENDIANS {
             let ram = RamStore::new(0x1000);
             let ones = u64::MAX >> (64 - width.bits());
-            let done = AtomicBool::new(false);
+            let start = std::sync::Barrier::new(2);
             let torn = std::thread::scope(|scope| {
                 let reader = scope.spawn(|| {
                     let mut torn = 0u64;
-                    while !done.load(Ordering::Relaxed) {
+                    start.wait();
+                    for _ in 0..ROUNDS {
                         let v = ram.read_value(0x40, width, endian).expect("in range");
                         torn += u64::from(v != 0 && v != ones);
+                        let mut bytes = [0u8; 8];
+                        let word = &mut bytes[..width.bytes() as usize];
+                        ram.read_at(0x40, word).expect("in range");
+                        torn += u64::from(
+                            !word.iter().all(|&b| b == 0) && !word.iter().all(|&b| b == 0xff),
+                        );
                     }
                     torn
                 });
+                start.wait();
                 for _ in 0..ROUNDS {
                     ram.write_value(0x40, width, ones, endian)
                         .expect("in range");
-                    ram.write_value(0x40, width, 0, endian).expect("in range");
+                    ram.write_at(0x40, &[0; 8][..width.bytes() as usize])
+                        .expect("in range");
                 }
-                done.store(true, Ordering::Relaxed);
                 reader.join().expect("the reader does not panic")
             });
             assert_eq!(torn, 0, "{width:?} {endian:?}: a load saw half a store");
@@ -390,15 +445,14 @@ fn an_aligned_store_is_never_seen_in_pieces() {
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 #[test]
 fn a_wide_load_racing_byte_stores_sees_only_stored_bytes() {
-    use ::core::sync::atomic::AtomicBool;
-
     const ROUNDS: u64 = 100_000;
     let ram = RamStore::new(0x1000);
-    let done = AtomicBool::new(false);
+    let start = std::sync::Barrier::new(2);
     let strange = std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let mut strange = 0u64;
-            while !done.load(Ordering::Relaxed) {
+            start.wait();
+            for _ in 0..ROUNDS {
                 let v = ram
                     .read_value(0x80, Width::U64, Endian::Little)
                     .expect("in range");
@@ -406,11 +460,11 @@ fn a_wide_load_racing_byte_stores_sees_only_stored_bytes() {
             }
             strange
         });
+        start.wait();
         for round in 0..ROUNDS {
             let byte = if round & 1 == 0 { 0xff } else { 0 };
             ram.write_u8(0x80 + (round % 8), byte).expect("in range");
         }
-        done.store(true, Ordering::Relaxed);
         reader.join().expect("the reader does not panic")
     });
     assert_eq!(strange, 0, "a byte nobody stored");

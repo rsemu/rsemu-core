@@ -28,10 +28,11 @@
 //! hands out only `&[AtomicU8]`, so the accessors cannot tell the two
 //! backings apart.
 //!
-//! Ordering is `Relaxed` throughout. Guest atomicity and guest barriers are
-//! the IR lifter's job (§4.7). The store provides single-copy atomicity for a
-//! naturally aligned access of two, four or eight bytes, per-byte atomicity
-//! for everything else, and nothing more.
+//! Ordinary loads and stores use `Relaxed` ordering. A byte is always a
+//! single host access. With `ram-wide`, naturally aligned two- and four-byte
+//! values are single host accesses too, as are eight-byte values on 64-bit
+//! hosts and wasm32. [`RamStore::update_value`] uses a `SeqCst` compare-
+//! exchange loop at those widths. Guest barriers remain the CPU's job.
 //!
 //! # Single-copy atomicity, and where it stops
 //!
@@ -42,37 +43,27 @@
 //! ordinary load — which is every `WRITE_ONCE`/`READ_ONCE` pair in a Linux
 //! kernel — is relying on exactly that guarantee.
 //!
-//! For as long as every access here was a byte loop, the store did not keep
-//! it. A four-byte guest store was **four independent byte stores**, and a
-//! four-byte guest load that overlapped one came back holding a mixture of the
-//! old and the new word — a value that was never in memory.
-//! `tests/smp_single_copy_atomicity.rs` reached it: sixty thousand aligned
-//! four-byte loads racing sixty thousand aligned four-byte stores tore **117
-//! to 361 times** on two host threads, and tear **none** now, with eight
-//! thousand of the loads seeing the other value to prove the two overlapped.
-//! On **one** host thread it never tore however finely the two programs were
-//! interleaved, because nothing runs between the bytes of a store — so this
-//! was only ever a `ThreadingMode::Parallel` property, and `Parallel` is
-//! opt-in (`--threading parallel`, or a `threading` statement in a machine
-//! file; no board in `machines/` asks for it, and `usermode`'s `ThreadSet`
-//! runs every guest thread on one host thread by design).
+//! In the byte-backed configuration a four-byte guest store is four
+//! independent byte stores. A concurrent guest load can return a mixture
+//! of the old and new words. In `rsemu-cpu-x86/tests/smp_single_copy_atomicity.rs`
+//! two host threads observed 117 to 361 tears in sixty thousand aligned
+//! loads. On a single host thread no guest instruction runs between those
+//! byte stores. The race needs parallel execution.
 //!
 //! ## What is kept
 //!
-//! **Tearing is a property of the *store*, not of the access.** A store made
-//! in four pieces can be seen in halves by any observer, and no care on the
-//! loading side un-tears it. So the guarantee is made where the bytes are
-//! written: [`RamStore::write_value`], and [`RamStore::write_at`] when it is
-//! handed exactly two, four or eight bytes, perform **one host store of that
-//! width** whenever the offset is naturally aligned. The loads take the same
-//! one access, which is where most of the speed is.
-//! `an_aligned_store_is_never_seen_in_pieces` at the bottom of this file is
-//! the gate, and it is an equality rather than a printed count.
+//! The frontend enables **`ram-wide`** by default. The library leaves it
+//! off. At a supported width and alignment [`RamStore::write_value`] and
+//! [`RamStore::write_at`] perform a single host store. [`RamStore::read_value`]
+//! and [`RamStore::read_at`] use the corresponding load. The slice calls
+//! must cover exactly one value. The test
+//! `an_aligned_store_is_never_seen_in_pieces` races both pairs of accessors
+//! and requires every load to see an entire word.
 //!
-//! That is with the **`ram-wide`** feature, which the binary's defaults turn
-//! on and the library's baseline leaves off. Without it every access is the
-//! byte loop: no `unsafe` anywhere in this file, and an aligned store may be
-//! seen in pieces by another host thread, as before the wide path existed.
+//! A read followed by a write can still lose an intervening plain store.
+//! [`RamStore::update_value`] retries the operation when the value changes
+//! and reports `Ok(None)` without invoking the callback for an unsupported
+//! width or alignment.
 //!
 //! "Naturally aligned" is decided on the **host address**, by testing it. The
 //! allocation is [`HOST_PAGE`] aligned (below), so an offset into the store is
@@ -86,8 +77,8 @@
 //! `FastMem::store_plan`, so the same word was atomic or not depending on the
 //! guest architecture, the engine, and whether the block had ended one
 //! instruction earlier: the shape a differential test between engines is least
-//! likely to catch, because each engine was self-consistent. Every aligned
-//! store now performs the access the inlined one does.
+//! likely to catch, because each engine was self-consistent. At supported
+//! widths `ram-wide` gives the interpreter the same aligned access.
 //!
 //! ## What is not
 //!
@@ -100,13 +91,13 @@
 //!   four-byte halves (`store_u64`). wasm32 has one and is not affected.
 //! * **A transfer of any other length**, and [`RamStore::fill`], are many
 //!   accesses and no architecture says otherwise.
-//! * **Anything made of two accesses** — a read-modify-write, a load-reserved
-//!   pair — is the lifter's, the bus lock's and the monitor's
-//!   (`docs/techniques/memory-models.md`), not this file's.
+//! * **A reservation spanning two instructions** also needs the CPU's
+//!   monitors and bus lock. A compare-exchange alone cannot detect a store
+//!   of the same value or a value that changed and changed back.
 //!
 //! ## What the three shapes cost, measured
 //!
-//! Three shapes are built and timed by `tests/memory_model_costs.rs` (release,
+//! Three shapes are built and timed by `rsemu-cpu-x86/tests/memory_model_costs.rs` (release,
 //! best of five, four million operations, nanoseconds per access). The first
 //! row is what this file was, the third is the shape it has now, and the
 //! table is the one the decision was made from:
@@ -400,8 +391,8 @@ const fn align_gap(addr: usize) -> usize {
 /// binary's defaults and out of the library's baseline. Without it this
 /// module is the safe stand-in below: every view answers "not aligned", every
 /// run is all head, and each caller takes the byte loop it already has for
-/// those answers — so the store contains no `unsafe` at all, costs what the
-/// byte loop costs, and keeps the byte loop's guarantee and no more (an
+/// those answers — so wide accesses need no `unsafe`, cost what the
+/// byte loop costs, and keep the byte loop's guarantee and no more (an
 /// aligned store may be seen in pieces by another host thread).
 #[cfg(feature = "ram-wide")]
 #[allow(unsafe_code)]
@@ -1357,12 +1348,9 @@ impl RamStore {
     /// amount a variable — `shl %cl` per byte, from a count computed in the
     /// loop — where a width known at this call is an immediate.
     ///
-    /// A naturally aligned value is **one host load of its width**; anything
-    /// else is read a byte at a time and assembled in the register that
-    /// returns it, at constant shifts. The compiler may not make that choice —
-    /// the cells are [`AtomicU8`] and nothing merges two atomic loads into a
-    /// wider one — so it is made here, by `wide`, and the module documentation
-    /// says what it rests on.
+    /// With `ram-wide` a naturally aligned value is one host load at a
+    /// supported width. Eight bytes on a 32-bit host other than wasm32
+    /// use two four-byte loads. The fallback assembles the value from bytes.
     #[inline(always)]
     pub fn read_value(&self, offset: u64, width: Width, endian: Endian) -> MemResult<u64> {
         let cells = self.tail(offset)?;
@@ -1415,11 +1403,9 @@ impl RamStore {
     ///
     /// # One store where it is aligned
     ///
-    /// A naturally aligned value is **one host store of its width**, so no
-    /// observer on another thread can see part of it — the single-copy
-    /// atomicity every architecture in the tree promises its guests, and the
-    /// module documentation's subject. An unaligned one is still stored a
-    /// byte at a time, lowest address first.
+    /// With `ram-wide` a naturally aligned value is one host store at the
+    /// same widths as [`RamStore::read_value`]. The byte fallback stores
+    /// each byte independently, lowest address first.
     #[inline(always)]
     pub fn write_value(&self, offset: u64, width: Width, value: u64, endian: Endian) -> MemResult {
         let bytes = width.bytes();
@@ -1451,9 +1437,9 @@ impl RamStore {
     ///
     /// `Ok(None)` where this store cannot make it one host operation: a
     /// value wider than a byte that is not naturally aligned in the host's
-    /// memory, a 32-bit host's eight-byte value, or a build without the
-    /// `ram-wide` feature (which leaves a byte, a single cell, the only width
-    /// it can do). The caller then does what it did before.
+    /// memory, an eight-byte value on a 32-bit host other than wasm32, or
+    /// any multi-byte value without `ram-wide`. In those cases `f` is never
+    /// called. Otherwise it may run more than once and must tolerate retries.
     ///
     /// # Errors
     ///
