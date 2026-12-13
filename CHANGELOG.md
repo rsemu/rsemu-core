@@ -10,6 +10,22 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.6](https://github.com/rsemu/rsemu-core/compare/v0.2.5...v0.2.6) - 2026-12-13
+
+### Added
+
+- *(space)* expose shared monitor mode to native memory planners
+- *(space)* guard exclusive RAM commits against store notification
+
+### Fixed
+
+- *(space)* order shared RAM stores against exclusive pairs
+
+### Other
+
+- *(space)* stripe shared RAM guards by physical page
+- *(space)* specialize direct reads at fixed-width fetch sites
+- *(sched)* reuse the catch-up lock for cursor deadlines
 ## [0.2.5](https://github.com/rsemu/rsemu-core/compare/v0.2.4...v0.2.5) - 2026-12-13
 
 ### Fixed
