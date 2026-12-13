@@ -3333,6 +3333,57 @@ impl LazyDevice for Polled {
     }
 }
 
+#[test]
+fn a_deadline_on_the_next_cycle_still_advances_every_watched_device() {
+    let (mut sched, _, domain) = nes_scheduler();
+    let cursor = TickCursor::new();
+    let mut watch = |first, period| {
+        let tick = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicU64::new(first));
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        let id = sched.add_lazy_device(
+            domain,
+            Box::new(Polled {
+                tick: Arc::clone(&tick),
+                asked: Arc::new(AtomicU64::new(0)),
+                armed: Arc::clone(&armed),
+                period,
+                fired: Arc::clone(&fired),
+            }),
+        );
+        let slot = Arc::clone(&sched.lazy[id.index()]);
+        slot.arm(Live {
+            cursor: cursor.clone(),
+            base_cursor: 0,
+            base_tick: 0,
+            ratio: Ratio { num: 3, den: 1 },
+        });
+        (slot, tick, armed, fired)
+    };
+    let (fast, _, alarm, _) = watch(3, 3);
+    let (slow, tick, _, fired) = watch(5, 8);
+    cursor.watch(Some(Arc::from(alloc::vec![fast, slow])));
+    assert_eq!(cursor.deadline(), 1);
+    for cycle in 1..=3 {
+        cursor.set(cycle);
+        assert_eq!(cursor.deadline(), cycle + 1);
+        assert_eq!(tick.load(AtomicOrdering::Relaxed), cycle * 3);
+    }
+    assert_eq!(*fired.lock(), [5]);
+
+    // The second slot must supply the deadline once the first goes quiet.
+    alarm.store(u64::MAX, AtomicOrdering::Relaxed);
+    cursor.set(4);
+    assert_eq!(cursor.deadline(), 5);
+    cursor.set(5);
+    assert_eq!(*fired.lock(), [5, 13]);
+    assert_eq!(cursor.deadline(), 7);
+    cursor.set(7);
+    assert_eq!(*fired.lock(), [5, 13, 21]);
+    assert_eq!(cursor.deadline(), 10);
+    cursor.watch(None);
+}
+
 /// A core of one-cycle instructions, each of which accesses the polled
 /// device — through its [`LazyLink`] when `link` is set, through the
 /// bare handle otherwise — and honours [`TickCursor::settle`]. It arms

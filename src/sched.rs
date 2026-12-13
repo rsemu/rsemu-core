@@ -1802,9 +1802,8 @@ impl TickCursor {
     /// A device's event tick has arrived: catch every device up and work out
     /// where the next one is.
     ///
-    /// Cold on purpose. It runs a handful of times per scanline on a NES, and
-    /// the common path is one relaxed load.
-    #[cold]
+    /// Usually one relaxed load suffices. A device sampled every cycle
+    /// (the NES PPU, for instance) needs this path on every tick.
     fn reach(&self, ticks: u64) {
         // Two things share the one deadline `set` compares against, and each
         // is acted on only when its own tick has come: a device's event is
@@ -1838,10 +1837,14 @@ impl TickCursor {
             return;
         };
         let mut next = u64::MAX;
+        let earliest = ticks.saturating_add(1);
         for slot in slots.iter() {
-            let _ = slot.sync(slot.id, None, AccessKind::Guest);
-            if let Some(at) = slot.cursor_deadline(ticks) {
-                next = next.min(at.max(ticks + 1));
+            // All slots still have to advance. Once the next cycle is
+            // booked, another deadline cannot move it closer.
+            if next == earliest {
+                let _ = slot.sync(slot.id, None, AccessKind::Guest);
+            } else if let Some(at) = slot.sync_deadline(ticks) {
+                next = next.min(at.max(earliest));
             }
         }
         self.inner.event.store(next, AtomicOrdering::Relaxed);
@@ -2718,17 +2721,17 @@ impl StopView {
         // [`LazyLink`] knows which event has had its say here and marks
         // itself only when it has another one ([`LazyLink::settle`]).
         let event = slot.next_event_seen().unwrap_or(u64::MAX);
-        let (Some(line), Some(seen)) = (
-            line_of(&self.lines, &self.srcs, index, self.here, self.mul),
-            self.seen.get(index),
-        ) else {
-            // No line: nothing this device does moves this runnable's stop,
-            // whatever its event is, so any event has had its say.
+        let Some(seen) = self.seen.get(index) else {
             return;
         };
+        // The line is fixed for this turn. Drawing it can cost two divisions
+        // and is only useful when this slot has a different event to place.
         if event == seen.load(AtomicOrdering::Relaxed) {
             return;
         }
+        let Some(line) = line_of(&self.lines, &self.srcs, index, self.here, self.mul) else {
+            return;
+        };
         seen.store(event, AtomicOrdering::Relaxed);
         let Some(elapsed) = line.reach(event) else {
             return;
@@ -3967,6 +3970,16 @@ struct LazyGate {
 /// was.
 const QUIET_MIN: u64 = 16;
 
+/// What the caller needs in addition to the reached tick.
+#[derive(Clone, Copy)]
+enum AfterSync {
+    Nothing,
+    /// Round boundary, in the device's ticks.
+    Event,
+    /// Mid-round, in a runnable's ticks, given its current position.
+    Deadline(u64),
+}
+
 /// One registered lazily-advanced device.
 ///
 /// Behind an `Arc` so a [`LazyHandle`] can reach it from an access path that has
@@ -4297,7 +4310,7 @@ impl LazySlot {
     /// §4.7's re-entrancy contract satisfied by construction rather than by
     /// good intentions.
     fn sync(&self, id: LazyId, present: Option<u64>, kind: AccessKind) -> SchedResult<u64> {
-        self.sync_as::<false, false>(id, present, kind)
+        self.sync_as::<false>(id, present, kind, AfterSync::Nothing)
             .map(|(tick, _)| tick)
     }
 
@@ -4311,7 +4324,7 @@ impl LazySlot {
     /// compare the event with. The event is read where the catch-up already
     /// has the device in hand, so the pair is what the three calls returned.
     fn sync_with_event(&self, id: LazyId, present: u64) -> SchedResult<(u64, Option<u64>)> {
-        self.sync_as::<false, true>(id, Some(present), AccessKind::Guest)
+        self.sync_as::<false>(id, Some(present), AccessKind::Guest, AfterSync::Event)
     }
 
     /// [`LazySlot::sync`] for a guest access from a device with a
@@ -4319,20 +4332,29 @@ impl LazySlot {
     /// ([`LazySlot::freshen`]) inside the critical sections the catch-up
     /// takes anyway.
     fn sync_linked(&self, id: LazyId) -> SchedResult<u64> {
-        self.sync_as::<true, false>(id, None, AccessKind::Guest)
+        self.sync_as::<true>(id, None, AccessKind::Guest, AfterSync::Nothing)
             .map(|(tick, _)| tick)
     }
 
-    /// The body of all three. Constants rather than arguments so that the
-    /// path every bus access of a machine without links takes is compiled
-    /// without the questions. With `EVENT`, the second half of the answer is
-    /// the device's next event as the call left it; without, `None`.
+    /// Catch up and ask for the next cursor deadline under the same
+    /// lock. A failed catch-up still gets the ordinary deadline query.
+    fn sync_deadline(&self, now: u64) -> Option<u64> {
+        match self.sync_as::<false>(self.id, None, AccessKind::Guest, AfterSync::Deadline(now)) {
+            Ok((_, deadline)) => deadline,
+            Err(_) => self.cursor_deadline(now),
+        }
+    }
+
+    /// Each caller supplies a constant query so ordinary bus accesses
+    /// pay only for the catch-up. The deadline query shares its last
+    /// critical section with the catch-up, never the advance itself.
     #[inline(always)]
-    fn sync_as<const LINKED: bool, const EVENT: bool>(
+    fn sync_as<const LINKED: bool>(
         &self,
         id: LazyId,
         present: Option<u64>,
         kind: AccessKind,
+        query: AfterSync,
     ) -> SchedResult<(u64, Option<u64>)> {
         let mut spins = 0u32;
         let (mut device, from, target) = loop {
@@ -4355,12 +4377,14 @@ impl LazySlot {
                 return Ok((from, None));
             }
             if target <= from {
-                let event = if EVENT {
-                    let event = device.next_event_tick();
-                    Self::note_closed(&state, event);
-                    event
-                } else {
-                    None
+                let event = match query {
+                    AfterSync::Nothing => None,
+                    AfterSync::Event => {
+                        let event = device.next_event_tick();
+                        Self::note_closed(&state, event);
+                        event
+                    }
+                    AfterSync::Deadline(now) => Self::deadline_in(&state, now),
                 };
                 if LINKED {
                     self.freshen(&state, from);
@@ -4377,7 +4401,7 @@ impl LazySlot {
         // again -- a target several events away still arrives, which a single
         // clamped step would not.
         let mut to = from;
-        loop {
+        while to < target {
             let stop = target.min(device.next_event_tick().unwrap_or(u64::MAX));
             if stop <= to {
                 break;
@@ -4392,9 +4416,9 @@ impl LazySlot {
             }
             to = reached;
         }
-        // Asked while the device is still in hand, of the state it is put
-        // back in.
-        let event = if EVENT {
+        // The event can be read before returning the device. Converting
+        // a deadline also needs the live cursor under the slot lock.
+        let mut event = if matches!(query, AfterSync::Event) {
             device.next_event_tick()
         } else {
             None
@@ -4402,8 +4426,10 @@ impl LazySlot {
         {
             let mut state = self.state.lock();
             state.device = Some(device);
-            if EVENT {
-                Self::note_closed(&state, event);
+            match query {
+                AfterSync::Nothing => {}
+                AfterSync::Event => Self::note_closed(&state, event),
+                AfterSync::Deadline(now) => event = Self::deadline_in(&state, now),
             }
             if LINKED {
                 self.freshen(&state, to);
