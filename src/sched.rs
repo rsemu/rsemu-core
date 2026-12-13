@@ -513,9 +513,8 @@ impl EventQueue {
     /// level above. Only that one block can precede it — the block after
     /// starts a whole span of the lower level further on, past its window.
     pub fn next_deadline(&mut self) -> Option<GlobalTime> {
-        self.purge_cancelled_due();
-        if let Some(Reverse(e)) = self.due.peek() {
-            return Some(e.time);
+        if let Some(at) = Self::heap_deadline(&mut self.due, &mut self.cancelled) {
+            return Some(at);
         }
         let mut best: Option<GlobalTime> = None;
         for level in 0..WHEEL_LEVELS {
@@ -545,7 +544,7 @@ impl EventQueue {
         }
         // The far heap is re-examined on every advance, so unlike a wheel
         // level it is never stale: everything in it is beyond the wheel.
-        best.or_else(|| self.far.peek().map(|Reverse(e)| e.time))
+        best.or_else(|| Self::heap_deadline(&mut self.far, &mut self.cancelled))
     }
 
     /// Moves the queue's position forward, cascading the wheel.
@@ -740,15 +739,19 @@ impl EventQueue {
         self.len() == 0
     }
 
-    fn purge_cancelled_due(&mut self) {
-        while let Some(Reverse(e)) = self.due.peek() {
-            if !self.cancelled.contains(&e.id.0) {
-                return;
+    /// Both heaps can have cancelled timers at the front. Discard those
+    /// before choosing where the next scheduler round should end.
+    fn heap_deadline(
+        heap: &mut BinaryHeap<Reverse<Event>>,
+        cancelled: &mut BTreeSet<u64>,
+    ) -> Option<GlobalTime> {
+        while let Some(Reverse(e)) = heap.peek() {
+            if !cancelled.remove(&e.id.0) {
+                return Some(e.time);
             }
-            let id = e.id.0;
-            self.due.pop();
-            self.cancelled.remove(&id);
+            heap.pop();
         }
+        None
     }
 
     /// Which bucket an instant belongs in, relative to the current position.

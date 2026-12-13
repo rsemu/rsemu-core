@@ -126,6 +126,18 @@ fn cancelled_events_never_fire() {
 }
 
 #[test]
+fn a_cancelled_far_timer_cannot_set_the_deadline() {
+    let mut q = EventQueue::default();
+    let first = q.schedule(t(3_000_000_000), EventTarget(0), 1);
+    let second = q.schedule(t(4_000_000_000), EventTarget(0), 2);
+    q.cancel(first);
+    assert_eq!(q.next_deadline(), Some(t(4_000_000_000)));
+    q.cancel(second);
+    assert_eq!(q.next_deadline(), None);
+    assert!(q.is_empty());
+}
+
+#[test]
 fn cancelling_fired_events_does_not_grow_the_queue_without_bound() {
     // A self-re-arming timer cancels its previous event out of habit,
     // after it has fired. Nothing is left in the queue for that tombstone
