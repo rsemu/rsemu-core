@@ -524,12 +524,22 @@ break it.
 the physical reservation under the same guard as store notification.
 Register CPUs before starting workers. Once two CPUs have registered,
 ordinary RAM value stores through the space or its access cache hold
-that guard while moving the bytes. A store to the reserved granule
+a guard for the physical page while moving the bytes. Reservations and
+commits acquire the same guard. A store to the reserved granule
 either clears the slot before the check or waits until the commit
 finishes. Even a store that starts before the load-exclusive cannot
 land in the middle of its commit. This covers same-value stores and
 A → B → A changes. Translation, mapping checks and device callbacks
 all run outside the guard.
+
+Sixteen cache-line-aligned locks add 1 KiB to the monitor's boxed
+tables. The low four bits of the 4 KiB physical page number select
+the lock. Pages with the same index can contend, but a collision never
+widens a reservation. The largest reservation granule fits within a
+page. A scalar write crossing a page boundary acquires both locks in
+ascending index order, even across the wrap from 15 to 0. The slot
+table guard always comes last. The space keeps this mode after a CPU
+detaches. Bursts retain notifications before and after the transfer.
 
 Both halves of a pair must resolve to one naturally aligned writable
 RAM mapping. The commit compares both elements before storing either.
@@ -544,12 +554,10 @@ Separate guest load instructions remain separate observations.
 With one CPU and no live reservation the monitor still checks one word
 before and after each store. On an x86-64 host, Callgrind on the STM32
 cases in `space_access` with `ram-wide` measured 75 → 79 host instructions
-for an access-cache RAM load and 106 → 116 for a store before any paired
-update. Direct address-space stores went from 219 to 224. These counts
-compare against 0.2.5 with opt-level 2 and 32 codegen units. After a
-paired update, RAM reads also pay for sequence validation. The second
-registration adds per-space serialization to plain RAM value stores,
-which remains active after a CPU detaches.
+for an access-cache RAM load and 106 → 120 for a store before any paired
+update. Direct address-space stores stayed at 219. These counts compare
+against 0.2.5 with opt-level 2 and 32 codegen units. After a paired
+update, RAM reads also pay for sequence validation.
 
 A byte is a single host atomic in every build. With `ram-wide`, naturally
 aligned two- and four-byte accesses are single host operations too. Eight

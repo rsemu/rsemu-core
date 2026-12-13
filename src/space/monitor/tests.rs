@@ -268,13 +268,14 @@ fn a_second_cpu_guards_plain_ram_stores_even_before_a_reservation() {
     for (first, second) in [(3, 4), (4, 3)] {
         let space = space();
         let monitor = space.monitor();
-        let first = MonitorSlot::new(space.clone(), first).unwrap();
         let guarded = || {
             let guard = monitor.begin_ram_store(8, 4);
-            let held = monitor.outstanding.load(Ordering::Relaxed) & COMMIT != 0;
+            let held = monitor.tables.stripes[0].0.load(Ordering::Relaxed);
             monitor.end_ram_store(guard, 8, 4);
             held
         };
+        assert!(!guarded(), "no CPU needs no stripe");
+        let first = MonitorSlot::new(space.clone(), first).unwrap();
         assert!(!guarded(), "one core keeps the unreserved store path");
         let second = MonitorSlot::new(space.clone(), second).unwrap();
         assert!(guarded(), "even a store that starts before LR is ordered");
@@ -290,4 +291,75 @@ fn a_second_cpu_guards_plain_ram_stores_even_before_a_reservation() {
         drop(second);
         assert!(guarded(), "detachment never weakens the ordering");
     }
+}
+
+#[test]
+fn straddling_stores_take_both_stripes_in_order_even_at_wraparound() {
+    let space = space();
+    let low = MonitorSlot::new(space.clone(), MIN_GRANULE_SHIFT).unwrap();
+    let high = MonitorSlot::new(space.clone(), MAX_GRANULE_SHIFT).unwrap();
+    let other = MonitorSlot::new(space.clone(), 4).unwrap();
+    let monitor = space.monitor();
+    let stripes = &monitor.tables.stripes;
+    for page in [1, STRIPES] {
+        let boundary = (page as u64) << PAGE_SHIFT;
+        for len in [2, 4, 8] {
+            low.reserve(boundary - 1);
+            high.reserve(boundary + high.id.granule() - 1);
+            other.reserve(boundary + ((STRIPES as u64) << PAGE_SHIFT));
+            let guard = monitor.begin_ram_store(boundary - 1, len).unwrap();
+            let upper = (page - 1).max(page % STRIPES);
+            assert!(::core::ptr::eq(guard._first.0, &stripes[0].0));
+            assert!(::core::ptr::eq(
+                guard._second.as_ref().unwrap().0,
+                &stripes[upper].0
+            ));
+            assert!(
+                stripes[0].0.load(Ordering::Relaxed) && stripes[upper].0.load(Ordering::Relaxed)
+            );
+            assert!(
+                !stripes[2].0.load(Ordering::Relaxed),
+                "unrelated page is free"
+            );
+            assert_eq!(monitor.outstanding.load(Ordering::Relaxed), SHARED | 1);
+            assert!(!low.holds() && !high.holds());
+            assert!(other.holds(), "same stripe does not imply same granule");
+            monitor.end_ram_store(Some(guard), boundary - 1, len);
+            assert!(
+                stripes
+                    .iter()
+                    .all(|stripe| !stripe.0.load(Ordering::Relaxed))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pair_uses_one_stripe_and_a_burst_can_span_many_pages() {
+    use crate::space::{MemAttrs, RamStore, Region};
+    use alloc::vec;
+
+    const PAGE: u64 = 1 << PAGE_SHIFT;
+    let space = space();
+    let ram = Arc::new(RamStore::new(4 * PAGE));
+    space.topology().map(Region::ram("ram", ram), 0).unwrap();
+    let slot = MonitorSlot::new(space.clone(), 4).unwrap();
+    let other = MonitorSlot::new(space.clone(), 3).unwrap();
+    let monitor = space.monitor();
+    let addr = 2 * PAGE - 16;
+    slot.reserve(addr);
+    let result = monitor.commit_ram(&slot, addr, 16, || {
+        for (index, stripe) in monitor.tables.stripes.iter().enumerate() {
+            assert_eq!(stripe.0.load(Ordering::Relaxed), index == 1);
+        }
+        Ok(true)
+    });
+    assert_eq!(result, Ok(true));
+    slot.reserve(addr);
+    other.reserve(3 * PAGE);
+    space
+        .write_bytes(1, &vec![1; (3 * PAGE) as usize], MemAttrs::DEFAULT)
+        .unwrap();
+    assert!(!slot.holds() && !other.holds());
+    assert_eq!(monitor.outstanding(), 0);
 }

@@ -1273,7 +1273,6 @@ impl AccessCache {
         attrs: MemAttrs,
     ) -> MemResult {
         self.validate(space);
-        let total = width.bytes();
         if !self.stores.holds(addr) {
             if self.store_seats[0].holds(addr) {
                 return space.write_in(&self.store_seats[0], addr, width, value, attrs);
@@ -1296,10 +1295,9 @@ impl AccessCache {
         if attrs.debug {
             return store.write_value(off, width, value, last.endian);
         }
-        let guard = space.monitor().begin_ram_store(addr, total);
-        let res = store.write_value(off, width, value, last.endian);
-        space.monitor().end_ram_store(guard, addr, total);
-        res
+        space
+            .monitor()
+            .write_ram(addr, store, off, width, last.endian, value)
     }
 
     /// A store the map did not serve and no seat held, as

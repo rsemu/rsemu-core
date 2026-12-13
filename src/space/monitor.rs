@@ -71,14 +71,18 @@
 //! final reservation check and the RAM commit. Only live slots are visited.
 //!
 //! Register CPUs before starting the workers. As soon as two CPUs have
-//! slots here, each single value store to resolved RAM holds the guard
-//! through its write, even if the reservation count was zero. This covers
-//! a store that began before the load-exclusive and might otherwise
-//! overwrite one element during a paired commit. The space keeps this
-//! mode after a CPU detaches. It works with mixed granule sizes.
+//! slots here, each individual RAM value store holds the guard for its
+//! physical page through the write, even with no reservation outstanding.
+//! Reservation and commit take that same guard. A store that begins before
+//! the load-exclusive cannot overwrite one element during a paired commit.
+//! The space keeps this mode after a CPU detaches.
 //!
-//! The guard covers only the slot table and at most two resolved RAM
-//! elements. Topology lookup, translation, device access and external
+//! Sixteen cache-line-aligned locks cover the physical pages by stripe.
+//! Different stripes can store concurrently. A collision serializes the
+//! writes but never widens the granule. An unaligned store spanning two
+//! pages acquires both locks in ascending index order. The slot table
+//! guard always comes last, and is only needed when a claim may be live
+//! or is being made. Topology lookup, translation, device access and external
 //! callbacks happen outside it. Bursts and device writes still use
 //! [`ExclusiveMonitor::note_store`] on both sides of the transfer.
 //!
@@ -221,11 +225,12 @@
 //! direction if the mapping had changed since.
 
 use ::core::fmt;
-use ::core::sync::atomic::{AtomicU64, Ordering};
+use ::core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
-use super::{AddressSpace, MemResult};
+use super::{AddressSpace, MemResult, RamStore};
+use crate::value::{Endian, Width};
 
 /// How many participants one space's monitor can watch at once.
 ///
@@ -284,7 +289,7 @@ pub struct ExclusiveMonitor {
     /// single CPU with no outstanding reservation sees zero and touches
     /// nothing else.
     ///
-    /// **First field, and the reason the slot table is the only boxed part.**
+    /// **First field, and the reason the tables are boxed.**
     /// An [`AddressSpace`] holds the monitor inline, so this word sits in the
     /// space's own allocation next to the fields the access path has already
     /// touched; behind a `Box` it was a second dependent load on every store in
@@ -294,12 +299,55 @@ pub struct ExclusiveMonitor {
     live: [AtomicU64; WORDS],
     /// Which slots [`ExclusiveMonitor::register`] has handed out.
     claimed: [AtomicU64; WORDS],
+    /// One allocation for the slot table and shared RAM guards.
+    tables: Box<Tables>,
+}
+
+struct Tables {
     /// The reserved granule per slot, packed as `base | (shift - 3)`.
-    ///
-    /// Meaningful only while that slot's `live` bit is set. Two kilobytes, and
-    /// the only part a store with nothing outstanding never reads — so this is
-    /// the part that is boxed.
-    slots: Box<[AtomicU64; MONITOR_SLOTS]>,
+    /// Meaningful only while that slot's `live` bit is set.
+    slots: [AtomicU64; MONITOR_SLOTS],
+    stripes: [Stripe; STRIPES],
+}
+
+// A reservation fits in one naturally aligned 4 KiB page. Aliasing
+// pages may serialize but cannot invalidate an unrelated reservation.
+const PAGE_SHIFT: u32 = 12;
+const STRIPES: usize = 16;
+const _: () = assert!(MAX_GRANULE_SHIFT <= PAGE_SHIFT && STRIPES.is_power_of_two());
+
+// Different pages should contend neither on the lock nor on its cache line.
+#[repr(align(64))]
+struct Stripe(AtomicBool);
+
+struct StripeGuard<'a>(&'a AtomicBool);
+
+impl Drop for StripeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Stripe {
+    fn acquire(&self) -> StripeGuard<'_> {
+        loop {
+            if self
+                .0
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return StripeGuard(&self.0);
+            }
+            while self.0.load(Ordering::Relaxed) {
+                ::core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+pub(super) struct StoreGuard<'a> {
+    _first: StripeGuard<'a>,
+    _second: Option<StripeGuard<'a>>,
 }
 
 /// Serialize notification with the final reservation check and the actual
@@ -311,7 +359,7 @@ const COMMIT: u64 = 1 << 62;
 // stores. The low bits continue to count only live reservations.
 const SHARED: u64 = 1 << 63;
 
-pub(super) struct CommitGuard<'a>(&'a AtomicU64);
+struct CommitGuard<'a>(&'a AtomicU64);
 
 impl Drop for CommitGuard<'_> {
     fn drop(&mut self) {
@@ -349,7 +397,10 @@ impl ExclusiveMonitor {
             outstanding: AtomicU64::new(0),
             live: [ZERO; WORDS],
             claimed: [ZERO; WORDS],
-            slots: Box::new([ZERO; MONITOR_SLOTS]),
+            tables: Box::new(Tables {
+                slots: [ZERO; MONITOR_SLOTS],
+                stripes: [const { Stripe(AtomicBool::new(false)) }; STRIPES],
+            }),
         }
     }
 
@@ -458,35 +509,73 @@ impl ExclusiveMonitor {
         }
     }
 
-    /// A single value write to resolved RAM. No device callbacks here.
-    /// Once two CPUs share a monitor, start and finish under the same
-    /// guard as a reservation. Otherwise a sibling store could start
-    /// *before* the reservation, pause between notifications, then land
-    /// between the comparison and either write of a paired exclusive.
+    /// Lock order is ascending stripe index, then the slot table.
+    /// A scalar store can straddle two pages. Reservations and aligned
+    /// exclusive commits always fit one. No device callbacks here.
+    #[inline]
+    fn ram_guard(&self, addr: u64, len: u64) -> StoreGuard<'_> {
+        // Only scalar stores, claims, and exclusive pairs get this far.
+        // Bursts can span arbitrary regions and use notifications instead.
+        debug_assert!((1..=16).contains(&len));
+        let index = |a: u64| ((a >> PAGE_SHIFT) as usize) & (STRIPES - 1);
+        let first = index(addr);
+        let last = index(addr.wrapping_add(len - 1));
+        let stripes = &self.tables.stripes;
+        StoreGuard {
+            _first: stripes[first.min(last)].acquire(),
+            _second: (first != last).then(|| stripes[first.max(last)].acquire()),
+        }
+    }
+
+    /// Leave the single-CPU store free of guard state across the write.
     #[inline(always)]
-    pub(super) fn begin_ram_store(&self, addr: u64, len: u64) -> Option<CommitGuard<'_>> {
-        let state = self.outstanding.load(Ordering::Acquire);
-        if state & SHARED != 0 {
-            return Some(self.guard_ram_store(addr, len));
+    pub(super) fn write_ram(
+        &self,
+        addr: u64,
+        store: &RamStore,
+        offset: u64,
+        width: Width,
+        endian: Endian,
+        value: u64,
+    ) -> MemResult {
+        if self.outstanding.load(Ordering::Acquire) != 0 {
+            return self.write_ram_slow(addr, store, offset, width, endian, value);
         }
-        if state != 0 {
-            self.note_store(addr, len);
-        }
-        None
+        let result = store.write_value(offset, width, value, endian);
+        self.note_store(addr, width.bytes());
+        result
     }
 
     #[inline(never)]
-    fn guard_ram_store(&self, addr: u64, len: u64) -> CommitGuard<'_> {
-        let guard = self.commit_guard();
-        if self.outstanding() != 0 {
-            self.break_covering(addr, len);
-        }
+    fn write_ram_slow(
+        &self,
+        addr: u64,
+        store: &RamStore,
+        offset: u64,
+        width: Width,
+        endian: Endian,
+        value: u64,
+    ) -> MemResult {
+        let guard = self.begin_ram_store(addr, width.bytes());
+        let result = store.write_value(offset, width, value, endian);
+        self.end_ram_store(guard, addr, width.bytes());
+        result
+    }
+
+    /// Individual ordinary stores must agree with reservation and commit
+    /// even when the transfer begins before the claim. Acquire the stripe
+    /// first and re-read the count after acquisition. A claim may have
+    /// appeared since we checked the shared flag.
+    #[inline(always)]
+    pub(super) fn begin_ram_store(&self, addr: u64, len: u64) -> Option<StoreGuard<'_>> {
+        let guard = self.is_shared().then(|| self.ram_guard(addr, len));
+        self.note_store(addr, len);
         guard
     }
 
     /// An unguarded write still needs its trailing notification.
     #[inline(always)]
-    pub(super) fn end_ram_store(&self, guard: Option<CommitGuard<'_>>, addr: u64, len: u64) {
+    pub(super) fn end_ram_store(&self, guard: Option<StoreGuard<'_>>, addr: u64, len: u64) {
         if guard.is_none() {
             self.note_store(addr, len);
         }
@@ -502,13 +591,14 @@ impl ExclusiveMonitor {
         len: u64,
         store: impl FnOnce() -> MemResult<bool>,
     ) -> MemResult<bool> {
+        let _ram = self.is_shared().then(|| self.ram_guard(addr, len));
         let _guard = self.commit_guard();
         let id = slot.id;
         if !::core::ptr::eq(self, slot.space.monitor()) || !self.holds(id) {
             return Ok(false);
         }
         let mask = id.granule() - 1;
-        let reserved = self.slots[id.index()].load(Ordering::Relaxed) & !mask;
+        let reserved = self.tables.slots[id.index()].load(Ordering::Relaxed) & !mask;
         if addr & !mask != reserved || len > id.granule() - (addr & mask) {
             return Ok(false);
         }
@@ -526,6 +616,7 @@ impl ExclusiveMonitor {
     ///
     /// Replaces whatever that slot held: a core has one reservation.
     pub fn reserve(&self, id: MonitorId, addr: u64) {
+        let _ram = self.is_shared().then(|| self.ram_guard(addr, 1));
         let _guard = self.commit_guard();
         let (w, bit) = split(id.slot);
         // Dropped *first*, so that a concurrent `note_store` cannot read the
@@ -535,7 +626,7 @@ impl ExclusiveMonitor {
         let shift = u32::from(id.shift);
         let mask = (1u64 << shift) - 1;
         let code = u64::from(id.shift) - u64::from(MIN_GRANULE_SHIFT);
-        self.slots[id.slot as usize].store((addr & !mask) | code, Ordering::Relaxed);
+        self.tables.slots[id.slot as usize].store((addr & !mask) | code, Ordering::Relaxed);
         // Release: the slot value has to be visible to anyone who sees the
         // bit, or a store would consult a stale granule.
         // Count the claim before making it live. A concurrent clear
@@ -609,7 +700,7 @@ impl ExclusiveMonitor {
                 let bit = set.trailing_zeros();
                 set &= set - 1;
                 let index = w * 64 + bit as usize;
-                let packed = self.slots[index].load(Ordering::Relaxed);
+                let packed = self.tables.slots[index].load(Ordering::Relaxed);
                 let shift = (packed & 7) + u64::from(MIN_GRANULE_SHIFT);
                 let base = packed & !((1u64 << shift) - 1);
                 let granule_end = base.saturating_add(1u64 << shift);

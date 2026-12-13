@@ -2048,7 +2048,6 @@ impl Access<'_> {
     /// [`read`](Access::read)'s three outcomes and inlined for its reason.
     #[inline(always)]
     fn write(self, addr: u64, width: Width, value: u64, attrs: MemAttrs) -> MemResult {
-        let total = width.bytes();
         // Byte order has to be known before the bytes exist, and the target has
         // to be known to put them anywhere; both answers come from one entry,
         // so it is found **once**. The general path below finds it twice —
@@ -2096,10 +2095,10 @@ impl Access<'_> {
             if attrs.debug {
                 return store.write_value(off, width, value, endian);
             }
-            let guard = self.space.monitor.begin_ram_store(addr, total);
-            let res = store.write_value(off, width, value, endian);
-            self.space.monitor.end_ram_store(guard, addr, total);
-            return res;
+            return self
+                .space
+                .monitor
+                .write_ram(addr, store, off, width, endian, value);
         }
         self.write_straddling(None, addr, width, value, attrs)
     }
@@ -2158,10 +2157,9 @@ impl Access<'_> {
         if attrs.debug {
             return store.write_value(off, width, value, endian);
         }
-        let guard = self.space.monitor.begin_ram_store(addr, width.bytes());
-        let res = store.write_value(off, width, value, endian);
-        self.space.monitor.end_ram_store(guard, addr, width.bytes());
-        res
+        self.space
+            .monitor
+            .write_ram(addr, store, off, width, endian, value)
     }
 
     /// [`write`](Access::write), out of line, for
