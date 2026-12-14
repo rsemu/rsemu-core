@@ -69,6 +69,33 @@ const NES: &str = r#"machine "nes" {
 "#;
 
 #[test]
+fn numbered_properties_resolve_alongside_substitutions_and_subtraction() {
+    let m = machine(
+        r#"machine "m" {
+            param n = 4
+            object chip "tropic.tropic01" {
+                pairing-key-0 = "zero"
+                pairing-key-1 = "one"
+                pairing-key${"-2"} = "two"
+                pairing-key-3 = "three"
+            }
+            object io "device" { pin-12 = n-1, ${"pin"}-13 = n - 2 }
+        }"#,
+    );
+    let keys = &m.objects[0].props;
+    for (n, text) in ["zero", "one", "two", "three"].into_iter().enumerate() {
+        assert_eq!(
+            keys.get(&format!("pairing-key-{n}"))
+                .and_then(Value::as_str),
+            Some(text)
+        );
+    }
+    let io = &m.objects[1].props;
+    assert_eq!(io.get("pin-12"), Some(&Value::Uint(3)));
+    assert_eq!(io.get("pin-13"), Some(&Value::Uint(2)));
+}
+
+#[test]
 fn the_nes_example_resolves_into_the_graph_it_describes() {
     let m = machine(NES);
     assert_eq!(m.name, "nes");

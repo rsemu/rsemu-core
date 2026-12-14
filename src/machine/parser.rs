@@ -29,13 +29,14 @@
 //! for       := "for" name "in" expr (".." | "..=") expr block
 //! drop      := "drop" "object" path
 //! replace   := "replace" "object" path STRING props?
-//! props     := "{" (name "=" expr ","?)* "}"
+//! props     := "{" (key "=" expr ","?)* "}"
+//! key       := name ("-" DIGITS)*          -- parts must touch
 //! expr      := additive
 //! additive  := multiplicative (("+"|"-") multiplicative)*
 //! multiplicative := unary (("*"|"/"|"%") unary)*
 //! unary     := "-" unary | primary
 //! primary   := NUMBER | STRING | "true" | "false" | path | call
-//!            | "(" expr ")" | "[" expr,* "]" | "{" (name "=" expr ","?)* "}"
+//!            | "(" expr ")" | "[" expr,* "]" | props
 //! call      := path "(" expr,* ")"          -- "(" must touch the path
 //! path      := name ("." name)*
 //! name      := (IDENT | "$" IDENT | "$" "{" expr "}")+   -- parts must touch
@@ -122,6 +123,7 @@ pub fn parse(src: &SourceFile<'_>) -> Result<SourceUnit, Diagnostic> {
         span: Span::at(tokens.last().map_or(0, |t| t.span.end)),
     };
     Parser {
+        text: src.text(),
         tokens,
         eof,
         pos: 0,
@@ -141,7 +143,8 @@ enum Scope {
     Block,
 }
 
-struct Parser {
+struct Parser<'a> {
+    text: &'a str,
     tokens: Vec<Token>,
     /// Returned by [`Parser::cur`] past the end of the stream. The lexer always
     /// emits an `Eof` token and `advance` stops on it, so this is unreachable —
@@ -152,7 +155,7 @@ struct Parser {
     depth: u32,
 }
 
-impl Parser {
+impl Parser<'_> {
     /// The current token.
     fn cur(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or(&self.eof)
@@ -658,12 +661,40 @@ impl Parser {
             if self.ident_text().is_none() && !self.at(&TokenKind::Dollar) {
                 return Err(self.expected("a property name or `}`"));
             }
-            let name = self.name()?;
+            let name = self.property_name()?;
             self.expect(&TokenKind::Eq, "`=`")?;
             let value = self.expr()?;
             let span = name.span.join(value.span());
             props.push(Property { name, value, span });
         }
+    }
+
+    /// Only a property key can absorb `-1` here. Even looking ahead for `=`
+    /// in the lexer would change the meaning of `map mem 0 size n-1 = ram`.
+    fn property_name(&mut self) -> Result<Name, Diagnostic> {
+        let mut name = self.name()?;
+        while self.at(&TokenKind::Minus) && self.span().start == name.span.end {
+            let hyphen = self.advance().span;
+            let span = self.span();
+            // Recover the spelling from the source so `pin-01` and `pin-1`
+            // remain distinct. Including the gap rejects `pin- 1` too.
+            let Some(digits) = self
+                .text
+                .get(hyphen.end as usize..span.end as usize)
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                return Err(self.expected("digits directly after `-`"));
+            };
+            self.advance();
+            if let Some(NamePart::Literal(text)) = name.parts.last_mut() {
+                text.push('-');
+                text.push_str(digits);
+            } else {
+                name.parts.push(NamePart::Literal(format!("-{digits}")));
+            }
+            name.span.end = span.end;
+        }
+        Ok(name)
     }
 
     // ---- names, paths, expressions ---------------------------------------

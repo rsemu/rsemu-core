@@ -13,10 +13,9 @@
 //!   language shown in §5.
 //! * **Hyphens can appear inside identifiers.** `unassigned = open-bus` is in
 //!   the §5 example, so `-` continues an identifier when it sits directly
-//!   between an identifier character and an ASCII letter. The cost is that
-//!   binary subtraction needs a space or a parenthesis (`n - 1`, not `n-1`) —
-//!   `n-m` lexes as one identifier. That is the same trade CSS makes, and it is
-//!   the only ambiguity in the token grammar.
+//!   between an identifier character and an ASCII letter. Thus `n-m` is one
+//!   identifier and both `n - m` and `n-1` are subtraction. Only in a property
+//!   name does the parser join a numeric suffix such as `pairing-key-1`.
 //! * **Newlines are not tokens.** Property and statement separators are
 //!   optional commas; the grammar is written so that no expression can run past
 //!   the end of a line and swallow the next statement (see

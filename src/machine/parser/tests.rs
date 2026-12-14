@@ -69,6 +69,34 @@ fn values_cover_the_property_types() {
 }
 
 #[test]
+fn numbered_property_names_are_literal_and_keep_their_spelling() {
+    let src = SourceFile::new("t", r#"object io "device" { pin-007 = { bit-1-0 = 1 } }"#);
+    let unit = parse(&src).expect("should parse");
+    let Stmt::Object(obj) = &unit.stmts[0] else {
+        panic!("not an object");
+    };
+    let name = &obj.props[0].name;
+    assert_eq!(name.as_literal(), Some("pin-007"));
+    assert_eq!(
+        &src.text()[name.span.start as usize..name.span.end as usize],
+        "pin-007"
+    );
+    assert_eq!(unit.dump().trim(), src.text());
+    for key in ["pin -1", "pin- 1", "pin - 1", "pin-1K"] {
+        let text = format!(r#"object io "device" {{ {key} = 1 }}"#);
+        assert!(parse(&SourceFile::new("t", &text)).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn subtraction_stays_arithmetic_even_directly_before_equals() {
+    assert_eq!(
+        dump("map mem n-1 size count-2 = ram\n"),
+        "map mem (n - 1) size (count - 2) = ram\n"
+    );
+}
+
+#[test]
 fn commas_between_properties_are_optional() {
     let with = dump("object cpu \"mos6502\" { clock = master / 12, space = cpubus }\n");
     let without = dump("object cpu \"mos6502\" {\n  clock = master / 12\n  space = cpubus\n}\n");
