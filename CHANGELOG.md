@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.7](https://github.com/rsemu/rsemu-core/compare/v0.2.6...v0.2.7) - 2026-12-14
+
+### Fixed
+
+- *(machine)* accept numbered property names such as pairing-key-1
 ## [0.2.6](https://github.com/rsemu/rsemu-core/compare/v0.2.5...v0.2.6) - 2026-12-13
 
 ### Added
