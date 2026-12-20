@@ -1028,6 +1028,96 @@ fn strength_beats_polarity_and_a_resistor_never_wins() {
 }
 
 #[test]
+fn a_supply_contact_beats_an_output_until_it_opens() {
+    for (rail, pad) in [(Level::High, Level::Low), (Level::Low, Level::High)] {
+        let probe = Probe::new();
+        let wire = Wire::builder()
+            .sources(&[A, B])
+            .sink(probe.clone() as Arc<dyn WireSink>, 0)
+            .resolved(Pull::None)
+            .build_shared();
+        let contact = WireSource::new(Arc::clone(&wire), A);
+        assert!(contact.mark_supply());
+        wire.set(B, pad);
+        assert_eq!(probe.level(), pad);
+        contact.drive(Drive::weak(rail));
+        assert_eq!(probe.level(), pad);
+        contact.set(rail);
+        assert_eq!(probe.level(), rail);
+        assert_eq!(wire.resolve_net(), rail);
+        assert_eq!(wire.drive_of(B), Some(Drive::strong(pad)));
+        contact.release();
+        assert_eq!(probe.level(), pad);
+        assert_eq!(wire.contention(), 0);
+    }
+}
+
+#[test]
+fn opposing_supplies_contend_even_with_an_output_present() {
+    let wire = Wire::builder()
+        .sources(&[A, B, C])
+        .resolved(Pull::Down)
+        .build_shared();
+    let vdd = WireSource::new(Arc::clone(&wire), A);
+    let gnd = WireSource::new(Arc::clone(&wire), C);
+    assert!(vdd.mark_supply() && gnd.mark_supply());
+    wire.drive(B, Drive::High);
+    gnd.lower();
+    assert_eq!(wire.resolve_net(), Level::Low);
+    assert_eq!(wire.contention(), 0);
+    vdd.raise();
+    assert_eq!(wire.resolve_net(), Level::Low);
+    assert_eq!(wire.contention(), 1);
+    gnd.release();
+    assert_eq!(wire.resolve_net(), Level::High);
+    assert_eq!(wire.contention(), 1);
+}
+
+#[test]
+fn supply_strength_comes_from_the_wiring_across_reset_and_restore() {
+    let make = || {
+        Wire::builder()
+            .sources(&[A, B])
+            .resolved(Pull::Down)
+            .build_shared()
+    };
+    let original = make();
+    assert!(WireSource::new(Arc::clone(&original), B).mark_supply());
+    original.drive(A, Drive::Low);
+    original.drive(B, Drive::High);
+    let saved = original.snapshot_drives();
+    assert_eq!(saved, [(A, Drive::Low), (B, Drive::High)]);
+    let restored = make();
+    assert!(WireSource::new(Arc::clone(&restored), B).mark_supply());
+    restored.inputs().clear_to(Drive::HiZ);
+    restored.restore_drives(&saved);
+    assert_eq!(
+        restored.inputs().resolve_drives(Pull::Down),
+        (Level::High, false)
+    );
+    let ordinary = make();
+    ordinary.restore_drives(&saved);
+    assert_eq!(
+        ordinary.inputs().resolve_drives(Pull::Down),
+        (Level::Low, true)
+    );
+}
+
+#[test]
+fn only_an_undriven_declared_source_on_a_resolved_wire_can_be_marked() {
+    let plain = Wire::builder().sources(&[A]).build_shared();
+    assert!(!WireSource::new(plain, A).mark_supply());
+    let wire = Wire::builder()
+        .sources(&[A])
+        .resolved(Pull::Down)
+        .build_shared();
+    assert!(!WireSource::new(Arc::clone(&wire), B).mark_supply());
+    let output = WireSource::new(wire, A);
+    output.raise();
+    assert!(!output.mark_supply());
+}
+
+#[test]
 fn a_net_with_no_driver_and_no_resistor_is_reported_rather_than_guessed() {
     let wire = Wire::builder()
         .sources(&[A])

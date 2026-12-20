@@ -260,11 +260,10 @@ impl Resolve {
 /// ([`Wire::resolve_net`]). A third `Level` variant would instead have handed a
 /// Hi-Z to eight hundred call sites that read it as low.
 ///
-/// Strength beats polarity: a strong driver overrules every weak one, and a net
-/// with nothing but weak drivers settles where they say. Two drivers of equal
-/// strength pulling opposite ways is a *fault* — a short, in hardware — and
-/// [`Wire::contention`] counts it; [`Wire::resolve_net`] says what the model
-/// answers meanwhile.
+/// A direct connection to a supply rail ([`WireSource::mark_supply`]) wins
+/// over an output stage, which in turn wins over a weak driver. Drivers
+/// pulling opposite ways at the winning strength are a *fault*. See
+/// [`Wire::contention`] for the count and [`Wire::resolve_net`] for the result.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Drive {
     /// Not driving: high impedance. An input pin, an analogue pin, an
@@ -1152,8 +1151,16 @@ pub struct FanIn {
     /// Sorted and deduplicated, so lookup is a binary search and iteration
     /// order is deterministic.
     sources: Box<[WireId]>,
-    /// One [`Drive::code`] per source.
-    drives: Box<[AtomicU8]>,
+    drives: Box<[DriveSlot]>,
+}
+
+#[derive(Debug)]
+struct DriveSlot {
+    /// The live [`Drive::code`], saved and restored with the wire.
+    code: AtomicU8,
+    /// Set once when connecting the source. Like the net's pull this
+    /// belongs to the wiring and survives reset and snapshot restore.
+    supply: AtomicBool,
 }
 
 impl FanIn {
@@ -1173,10 +1180,16 @@ impl FanIn {
         let mut ids: Vec<WireId> = sources.to_vec();
         ids.sort_unstable();
         ids.dedup();
-        let drives: Vec<AtomicU8> = ids.iter().map(|_| AtomicU8::new(drive.code())).collect();
+        let drives = ids
+            .iter()
+            .map(|_| DriveSlot {
+                code: AtomicU8::new(drive.code()),
+                supply: AtomicBool::new(false),
+            })
+            .collect();
         FanIn {
             sources: ids.into_boxed_slice(),
-            drives: drives.into_boxed_slice(),
+            drives,
         }
     }
 
@@ -1201,12 +1214,12 @@ impl FanIn {
     fn drive_at(&self, i: usize) -> Drive {
         // A slot only ever holds a code this build wrote, so the fallback is
         // unreachable; `Low` keeps it total without an `unwrap` in the hot path.
-        Drive::from_code(self.drives[i].load(SeqCst)).unwrap_or(Drive::Low)
+        Drive::from_code(self.drives[i].code.load(SeqCst)).unwrap_or(Drive::Low)
     }
 
     #[inline]
     fn level_at(&self, i: usize) -> Level {
-        Level::from_bool(code_is_high(self.drives[i].load(SeqCst)))
+        Level::from_bool(code_is_high(self.drives[i].code.load(SeqCst)))
     }
 
     #[inline]
@@ -1216,7 +1229,7 @@ impl FanIn {
 
     #[inline]
     fn drive_at_set(&self, i: usize, drive: Drive) -> bool {
-        self.drives[i].swap(drive.code(), SeqCst) != drive.code()
+        self.drives[i].code.swap(drive.code(), SeqCst) != drive.code()
     }
 
     /// Record `src`'s level.
@@ -1263,13 +1276,17 @@ impl FanIn {
     /// Whether any source is currently high.
     #[inline]
     pub fn any_high(&self) -> bool {
-        self.drives.iter().any(|d| code_is_high(d.load(SeqCst)))
+        self.drives
+            .iter()
+            .any(|d| code_is_high(d.code.load(SeqCst)))
     }
 
     /// Whether every source is currently high. Vacuously true with no sources.
     #[inline]
     pub fn all_high(&self) -> bool {
-        self.drives.iter().all(|d| code_is_high(d.load(SeqCst)))
+        self.drives
+            .iter()
+            .all(|d| code_is_high(d.code.load(SeqCst)))
     }
 
     /// Resolve the tracked drives the way a net does, under `pull`.
@@ -1277,10 +1294,11 @@ impl FanIn {
     /// The rule, and the reason it does not depend on the order sources were
     /// registered in (CLAUDE.md, *Determinism*): count the drivers at each
     /// strength and polarity, then take the strongest polarity that has any
-    /// driver at all, with the net's own resistor counted among the weak ones.
+    /// driver at all. A supply contact ([`WireSource::mark_supply`]) wins over
+    /// a push-pull stage. The net's own resistor counts among the weak drivers.
     ///
-    /// Two drivers of equal strength pulling opposite ways is a short circuit,
-    /// and hardware has no defined answer for it. The model answers
+    /// Drivers pulling opposite ways at the winning strength make a short
+    /// circuit, and hardware has no defined answer for it. The model answers
     /// [`Level::Low`] — an output stage sinking to ground is what usually wins a
     /// real fight, and a defined answer beats an arbitrary one — and reports
     /// the fault through the second half of the return value, which
@@ -1289,14 +1307,17 @@ impl FanIn {
     /// it is reported the same way.
     ///
     /// A net with no driver and no pull is floating; it reads [`Level::Low`]
-    /// and is also reported. Nothing here is state: the answer is a function of
-    /// the drives alone, so a net stays derived (`ROADMAP.md` §4.5).
+    /// and is also reported. The drives and fixed wiring determine the answer,
+    /// so a net stays derived (`ROADMAP.md` §4.5).
     pub fn resolve_drives(&self, pull: Pull) -> (Level, bool) {
+        let (mut supply_low, mut supply_high) = (false, false);
         let (mut strong_low, mut strong_high) = (false, false);
         let (mut weak_low, mut weak_high) = (false, false);
         for i in 0..self.drives.len() {
             match self.drive_at(i) {
                 Drive::HiZ => {}
+                Drive::Low if self.drives[i].supply.load(SeqCst) => supply_low = true,
+                Drive::High if self.drives[i].supply.load(SeqCst) => supply_high = true,
                 Drive::Low => strong_low = true,
                 Drive::High => strong_high = true,
                 Drive::WeakLow => weak_low = true,
@@ -1308,15 +1329,16 @@ impl FanIn {
             Drive::WeakHigh => weak_high = true,
             _ => {}
         }
-        if strong_low || strong_high {
-            let fought = strong_low && strong_high;
-            (Level::from_bool(strong_high && !strong_low), fought)
-        } else if weak_low || weak_high {
-            let fought = weak_low && weak_high;
-            (Level::from_bool(weak_high && !weak_low), fought)
-        } else {
-            (Level::Low, true)
+        for (low, high) in [
+            (supply_low, supply_high),
+            (strong_low, strong_high),
+            (weak_low, weak_high),
+        ] {
+            if low || high {
+                return (Level::from_bool(high && !low), low && high);
+            }
         }
+        (Level::Low, true)
     }
 
     /// The level of the net under the given resolution.
@@ -1343,7 +1365,7 @@ impl FanIn {
     /// whose reset state is "nobody is driving".
     pub fn clear_to(&self, drive: Drive) {
         for d in self.drives.iter() {
-            d.store(drive.code(), SeqCst);
+            d.code.store(drive.code(), SeqCst);
         }
     }
 
@@ -1375,7 +1397,9 @@ impl FanIn {
     pub fn restore(&self, state: &[(WireId, Level)]) {
         for (id, level) in state {
             if let Some(i) = self.index_of(*id) {
-                self.drives[i].store(Drive::strong(*level).code(), SeqCst);
+                self.drives[i]
+                    .code
+                    .store(Drive::strong(*level).code(), SeqCst);
             }
         }
     }
@@ -1384,7 +1408,7 @@ impl FanIn {
     pub fn restore_drives(&self, state: &[(WireId, Drive)]) {
         for (id, drive) in state {
             if let Some(i) = self.index_of(*id) {
-                self.drives[i].store(drive.code(), SeqCst);
+                self.drives[i].code.store(drive.code(), SeqCst);
             }
         }
     }
@@ -1917,6 +1941,37 @@ impl WireSource {
     #[inline]
     pub fn wire(&self) -> &Arc<Wire> {
         &self.wire
+    }
+
+    /// Mark this source as a contact to a supply rail on a resolved net.
+    ///
+    /// Call once during board wiring, before the source starts driving.
+    /// [`Drive::High`] and [`Drive::Low`] then beat a push-pull output without
+    /// contention. Opposing supplies still contend. Weak drives remain weak
+    /// and [`WireSource::release`] opens the contact.
+    ///
+    /// The mark belongs to this source on this wire, including all clones.
+    /// It survives reset and comes from the same wiring on snapshot restore.
+    /// Returns true if marked (including an existing mark), false for a
+    /// per-sink wire, an undeclared source or a source already driving
+    /// without a mark.
+    pub fn mark_supply(&self) -> bool {
+        if !self.wire.mode().is_resolved() {
+            return false;
+        }
+        let inputs = self.wire.inputs();
+        let Some(i) = inputs.index_of(self.id) else {
+            return false;
+        };
+        let slot = &inputs.drives[i];
+        if slot.supply.load(SeqCst) {
+            return true;
+        }
+        if !inputs.drive_at(i).is_hiz() {
+            return false;
+        }
+        slot.supply.store(true, SeqCst);
+        true
     }
 
     /// Drive `level`. Returns whether it changed, as [`Wire::set`] does.
