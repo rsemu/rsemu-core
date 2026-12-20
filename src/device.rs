@@ -34,7 +34,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use crate::clock::ClockControl;
+use crate::clock::{ClockControl, DomainId};
 use crate::error::{Error, Result};
 use crate::hosts::HostObjects;
 use crate::props::{Props, ValueKind};
@@ -1152,6 +1152,17 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// otherwise.
     fn is_lazy(&self) -> bool {
         false
+    }
+
+    /// An existing domain for lazy catch-up when the device has no clock
+    /// declaration of its own. The realizer asks once after binding.
+    ///
+    /// A peripheral may count ticks on a shared oscillator or a sibling's
+    /// clock without adding a domain to the machine's saved clock tree.
+    /// Return a handle from this machine's clock forest. A declared clock
+    /// always takes precedence. This choice only affects lazy scheduling.
+    fn lazy_domain(&self) -> Option<DomainId> {
+        None
     }
 
     /// The tick, in the device's own clock domain, that it has simulated up to.

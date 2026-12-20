@@ -1556,13 +1556,20 @@ impl<'a> Realizer<'a> {
             }
             let mut lazy = None;
             if built.device.is_lazy() {
-                let domain = built.domain.ok_or_else(|| {
-                    config(
-                        built.path.clone(),
-                        "a device that is advanced on access needs a clock domain: its tick is \
-                         counted in one, and catch-up has no target without it",
-                    )
-                })?;
+                let domain = built
+                    .domain
+                    .or_else(|| built.device.lazy_domain())
+                    .ok_or_else(|| {
+                        config(
+                            built.path.clone(),
+                            "a device that is advanced on access needs a clock domain: its tick is \
+                             counted in one, and catch-up has no target without it",
+                        )
+                    })?;
+                sched
+                    .forest()
+                    .domain(domain)
+                    .map_err(|e| config(built.path.clone(), e.to_string()))?;
                 let id = sched.add_lazy_device(
                     domain,
                     Box::new(LazyAdapter::new(

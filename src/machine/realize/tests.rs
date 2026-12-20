@@ -1454,6 +1454,87 @@ machine "m" {
     assert_eq!(machine.clocks().ticks(t).unwrap(), 125);
 }
 
+#[derive(Debug, Default)]
+struct Sampler {
+    source: Mutex<Option<DomainId>>,
+    tick: AtomicU64,
+}
+
+impl Device for Sampler {
+    fn class(&self) -> &'static DeviceClass {
+        &SAMPLER_CLASS
+    }
+    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn reset(&self, _kind: ResetKind) {
+        self.tick.store(0, Relaxed);
+    }
+    fn is_lazy(&self) -> bool {
+        true
+    }
+    fn lazy_domain(&self) -> Option<DomainId> {
+        *self.source.lock()
+    }
+    fn current_tick(&self) -> u64 {
+        self.tick.load(Relaxed)
+    }
+    fn advance_to(&self, tick: u64) {
+        self.tick.store(tick, Relaxed);
+    }
+}
+
+impl Instance for Sampler {
+    fn bind(&self, ctx: &BindCtx<'_>) -> Result<()> {
+        *self.source.lock() = ctx.peer("timer")?.domain();
+        Ok(())
+    }
+}
+
+static SAMPLER_CLASS: DeviceClass = DeviceClass {
+    name: "test.sampler",
+    version: 1,
+    summary: "sample on the timer's clock unless given a dedicated clock",
+    properties: &[],
+    construct: |_| Ok(Box::<Sampler>::default()),
+};
+
+#[test]
+fn lazy_devices_share_a_clock_unless_they_declare_one() {
+    const M: &str = r#"
+machine "m" {
+  osc master = 1000000 Hz
+  object timer "test.timer" { clock = master / 4 }
+  object shared "test.sampler" { }
+  object dedicated "test.sampler" { clock = master / 8 }
+}
+"#;
+    let mut classes = registry();
+    classes.add(&SAMPLER_CLASS).unwrap();
+    let options = BuildOptions::new()
+        .with_bindings(bindings().with("test.sampler", |_| Ok(Arc::new(Sampler::default()))));
+    let mut machine = build("m.machine", M, &classes, &options).unwrap();
+    assert_eq!(machine.clocks().domain_count(), 3);
+    let shared = machine.device("shared").unwrap();
+    assert!(shared.domain().is_none());
+    assert_eq!(
+        machine
+            .scheduler()
+            .lazy_domain(shared.lazy().unwrap())
+            .unwrap(),
+        machine.device("timer").unwrap().domain().unwrap()
+    );
+    machine.run_for(a_millisecond()).unwrap();
+    machine.scheduler().sync_every_lazy_device().unwrap();
+    for (name, ticks) in [("shared", 250), ("dedicated", 125)] {
+        assert_eq!(machine.device(name).unwrap().device().current_tick(), ticks);
+    }
+
+    let missing = M.replace("clock = master / 4", "");
+    let err = build("m.machine", &missing, &classes, &options).unwrap_err();
+    assert!(err.to_string().contains("needs a clock domain"), "{err}");
+}
+
 #[test]
 fn a_cpu_with_no_address_space_is_refused_at_bind() {
     const M: &str = r#"
