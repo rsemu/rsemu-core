@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.10](https://github.com/rsemu/rsemu-core/compare/v0.2.9...v0.2.10) - 2026-12-21
+
+### Added
+
+- *(exec)* let a consumer observe the guest's loads and stores
 ## [0.2.9](https://github.com/rsemu/rsemu-core/compare/v0.2.8...v0.2.9) - 2026-12-20
 
 ### Added
