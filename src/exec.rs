@@ -47,6 +47,7 @@
 //! | [`SYSCALL`](ExitReason::SYSCALL) | *past* the instruction | resuming continues the program |
 //! | [`BREAKPOINT`](ExitReason::BREAKPOINT) | *at* the instruction | a debugger reports the address it stopped on |
 //! | [`FAULT`](ExitReason::FAULT) | *at* the instruction | map the missing page, resume, and the access happens |
+//! | [`WATCH`](ExitReason::WATCH) | *after* the instruction | the access an observer stopped on has happened |
 //!
 //! Leaving a syscall's program counter *past* the instruction is a deliberate
 //! choice and the opposite of the obvious one. It makes **resuming**
@@ -60,6 +61,15 @@
 //! accelerated vCPU is past the trap by the time the host sees it, so this
 //! convention is the one both engines can honour.
 //!
+//! # Watching what the guest reads and writes
+//!
+//! [`observe`] is the other thing a core can be asked for besides an exit: a
+//! record of each data access its guest makes, handed to an observer the
+//! consumer attaches with [`ExitingCore::set_access_watch`]. It is opt-in, a
+//! core that cannot do it says so ([`ExitingCore::observable_accesses`]), and
+//! an observer that wants the core to *stop* on an access gets
+//! [`ExitReason::WATCH`].
+//!
 //! # A syscall exit is a safe point
 //!
 //! Worth stating, because it is what makes a mid-process snapshot possible at
@@ -71,6 +81,10 @@
 //! of what it was in the middle of doing, which is the consumer's to keep.
 
 use crate::sched::{Budget, Consumed};
+
+pub mod observe;
+
+use observe::{AccessKinds, AccessWatch};
 
 /// Why a core stopped before its budget ran out.
 ///
@@ -143,6 +157,24 @@ impl ExitReason {
     /// the guest did and this is something we did.
     pub const INTERNAL: ExitReason = ExitReason(7);
 
+    /// An [observer](observe::AccessObserver) asked the core to stop on a
+    /// memory access it was shown ([`observe::Verdict::Stop`]).
+    ///
+    /// Raised when the instruction that made the access is **complete**, so
+    /// the access has happened and the core's program counter is wherever
+    /// that instruction left it — past it, or at its target if it was a
+    /// `call` whose push was the access. [`Exit::pc`] and [`Exit::len`] name
+    /// the instruction, [`Exit::address`] and [`Exit::access`] the first
+    /// access the observer stopped on, and [`Exit::detail`] that access's
+    /// width in bytes; the bytes themselves went to the observer.
+    /// [`Exit::resume_pc`] cannot know where a completed instruction went:
+    /// ask [`ExitingCore::pc`].
+    ///
+    /// **The exit mask is not consulted**: a core raises this only because
+    /// an observer the consumer attached asked for it, and attaching one is
+    /// the request — the rule a host-armed breakpoint follows.
+    pub const WATCH: ExitReason = ExitReason(8);
+
     /// Whether this reason can be named in an [`ExitMask`].
     #[must_use]
     pub const fn is_maskable(self) -> bool {
@@ -162,6 +194,7 @@ impl ExitReason {
             5 => Some("mmio"),
             6 => Some("shutdown"),
             7 => Some("internal"),
+            8 => Some("watch"),
             _ => None,
         }
     }
@@ -464,6 +497,45 @@ pub trait ExitingCore: Send + Sync + ::core::fmt::Debug {
 
     /// Set the stack pointer.
     fn set_sp(&self, sp: u64);
+
+    /// Which of the guest's memory accesses this core can report to an
+    /// [observer](observe::AccessObserver), **as it is configured now**.
+    ///
+    /// [`AccessKinds::NONE`] — the default, and the answer of every core
+    /// that has not implemented [`observe`] — means
+    /// [`set_access_watch`](ExitingCore::set_access_watch) will refuse. A
+    /// core may report stores and not loads. The answer covers the engine as
+    /// well as the core: one that can only observe while interpreting either
+    /// interprets while a watch is attached, and says yes, or says no.
+    fn observable_accesses(&self) -> AccessKinds {
+        AccessKinds::NONE
+    }
+
+    /// Attach `watch`, replacing any other, or detach with `None`.
+    ///
+    /// Returns whether the request is now in force. `false` means the core
+    /// reports **nothing** and is as it was: it cannot observe a kind the
+    /// set arms ([`observable_accesses`](ExitingCore::observable_accesses)),
+    /// which is always so for the default implementation and a set that arms
+    /// anything. Detaching always succeeds, and so does attaching an empty
+    /// set, which watches nothing.
+    ///
+    /// Takes effect at the next instruction. To change the armed ranges,
+    /// attach again with the new set ([`AccessWatch::with_set`]); a
+    /// translating engine drops the translations the change makes stale, so
+    /// this is cheap beside running and not something to do per instruction.
+    ///
+    /// Configuration, like the exit mask: a reset does not detach it and a
+    /// snapshot does not carry it.
+    #[must_use = "a core that cannot observe refuses, and then reports nothing"]
+    fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        watch.is_none_or(|watch| watch.set().is_empty())
+    }
+
+    /// The watch attached now, if any.
+    fn access_watch(&self) -> Option<AccessWatch> {
+        None
+    }
 }
 
 #[cfg(test)]
