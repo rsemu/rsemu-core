@@ -36,6 +36,8 @@ use alloc::vec::Vec;
 
 use crate::clock::{ClockControl, DomainId};
 use crate::error::{Error, Result};
+use crate::exec::Exit;
+use crate::exec::observe::{AccessKinds, AccessWatch};
 use crate::hosts::HostObjects;
 use crate::props::{Props, ValueKind};
 use crate::sched::{Budget, Consumed, LazyHandle, LiveCounter, TickCursor};
@@ -834,6 +836,77 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// rather than guest state: never serialized, and not reset by
     /// [`reset`](Device::reset).
     fn exceptions(&self) -> Option<Vec<crate::trace::ExceptionCount>> {
+        None
+    }
+
+    /// Which of its guest's memory accesses this device can report to an
+    /// [observer](crate::exec::observe::AccessObserver) while the machine
+    /// runs it, as it is configured now.
+    ///
+    /// [`AccessKinds::NONE`] — the default — is the answer of everything
+    /// that is not a processor and of a processor that cannot observe, and
+    /// means [`attach_access_watch`](Device::attach_access_watch) refuses.
+    /// A core that implements
+    /// [`ExitingCore`](crate::exec::ExitingCore) forwards to its
+    /// [`observable_accesses`](crate::exec::ExitingCore::observable_accesses).
+    ///
+    /// This and the two methods after it are the route from a machine to the
+    /// [access-watch seam](crate::exec::observe), for the host that holds a
+    /// [`Machine`](crate::machine::Machine) and reaches its processors only
+    /// as `dyn Device` — a debugger serving read and access watchpoints.
+    /// They are on `Device` for the reason
+    /// [`set_spin_detector`](Device::set_spin_detector) is, and are the
+    /// same shape: a host hands every processor something to report to. An
+    /// [`Export`] is a handle one *device* takes from another at bind time,
+    /// and an accessor to the whole `ExitingCore` would hand a machine-level
+    /// host `run_to_exit` and `set_pc` on a core the scheduler is running.
+    /// The names differ from `ExitingCore`'s on purpose: a core implements
+    /// both traits, and one name on both would make every existing
+    /// `core.set_access_watch(..)` ambiguous.
+    fn access_watch_kinds(&self) -> AccessKinds {
+        AccessKinds::NONE
+    }
+
+    /// Attach `watch` to this device's guest, replacing any other, or detach
+    /// with `None`:
+    /// [`ExitingCore::set_access_watch`](crate::exec::ExitingCore::set_access_watch)
+    /// for a core the machine runs, with that method's contract and return
+    /// value. The default refuses anything that arms an address.
+    ///
+    /// A host goes through
+    /// [`Machine::attach_access_watch`](crate::machine::Machine::attach_access_watch),
+    /// which also has the machine's run loop return when an observer stops
+    /// a core.
+    ///
+    /// Like [`set_spin_detector`](Device::set_spin_detector), wiring rather
+    /// than guest state: it survives [`reset`](Device::reset) and a snapshot
+    /// restore, and it is never serialized.
+    #[must_use = "a device that cannot observe refuses, and then reports nothing"]
+    fn attach_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        watch.is_none_or(|watch| watch.set().is_empty())
+    }
+
+    /// The [`WATCH`](crate::exec::ExitReason::WATCH) exit this device's last
+    /// [`run`](Device::run) call ended on, **clearing it**: the stop an
+    /// observer asked for with
+    /// [`Verdict::Stop`](crate::exec::observe::Verdict::Stop).
+    ///
+    /// [`ExitingCore::run_to_exit`](crate::exec::ExitingCore::run_to_exit)
+    /// returns that exit; `run` returns a tick count and nothing else, so
+    /// this is where the exit goes instead. The [module
+    /// docs](crate::exec::observe#stopping-a-core-the-machine-runs) say
+    /// exactly what a core does inside `run` to honour a stop; in short it
+    /// keeps the exit for this method, ends its turn at that instruction
+    /// ([`TickCursor::end_turn`]) and returns. The exit is the one
+    /// `run_to_exit` would have returned: [`Exit::pc`] names the instruction,
+    /// which is complete, and the core stands wherever it left it.
+    ///
+    /// A stop nobody takes is replaced by the next. Neither guest state nor
+    /// configuration: not serialized, and a stop still held when the watch
+    /// is detached is the caller's to discard.
+    ///
+    /// `None` — the default — for a device that has not stopped for one.
+    fn take_access_stop(&self) -> Option<Exit> {
         None
     }
 

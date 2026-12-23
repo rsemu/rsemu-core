@@ -2183,6 +2183,54 @@ impl TickCursor {
         true
     }
 
+    /// End **this runnable's own turn** at `now`, the tick it has just
+    /// finished an instruction on: the round closes at that instant, as it
+    /// does at a stop [`TickCursor::settle`] hands out.
+    ///
+    /// For a core that has to hand control back to whoever drives the
+    /// machine at one particular instruction and cannot say so through its
+    /// return value, because [`Runnable::run`] reports only what was
+    /// consumed: a core whose memory-access observer asked it to stop
+    /// ([`Device::take_access_stop`](crate::device::Device::take_access_stop))
+    /// is the case. The core calls this at the instruction boundary, stops
+    /// executing, and reports the ticks up to `now` as consumed, carrying
+    /// any overrun as it does for the end of a budget. Every runnable still
+    /// to take its turn then executes up to that instant and no further,
+    /// and the machine's boundary work happens there — what
+    /// [`TurnEnder::end_executing`] does for a request filed from outside
+    /// the runnable, asked by the runnable itself and without waiting for
+    /// its next access.
+    ///
+    /// `now` is the runnable's own position, as it would publish it
+    /// ([`TickCursor::settle`]'s `now`).
+    ///
+    /// Returns whether the round was told to end there. `false` — outside a
+    /// deterministic round's `run` call, and for a runnable that did not
+    /// call [`TickCursor::stop_at_new_events`] and so has no stop view to
+    /// end a turn with — means the round ends where it was planned to: the core still returns
+    /// short, the runnables after it run the round out, and the core makes
+    /// up what it did not execute in the rounds that follow, as one that
+    /// returned short for a raised [`ExitFlag`] does. `true` at or past the
+    /// end of the budget ends the round where it was ending anyway.
+    ///
+    /// Costs nothing until it is called: a core calls it once, on the cold
+    /// path it stops on. It takes the stop view's leaf locks, so a caller
+    /// holds no [leaf](crate::sync::LockRank::LEAF) of its own across it —
+    /// the rule [`TickCursor::stops`] already sets.
+    #[cold]
+    pub fn end_turn(&self, now: u64) -> bool {
+        if !self.yield_turn() {
+            return false;
+        }
+        // The request is taken at a look at the stops; make that look here,
+        // so the turn ends on this instruction and not at the core's next
+        // access.
+        if let Some(stops) = self.stops() {
+            let _ = stops.settle_touched(now);
+        }
+        true
+    }
+
     /// [`TickCursor::yield_turn`], for a clock change this runnable has just
     /// asked for ([`ClockControl::ending_turns`]): the instant its turn ends
     /// at is also the one the change is applied at.

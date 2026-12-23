@@ -6339,3 +6339,154 @@ fn reusable_cursors_stay_with_their_runnable_and_leave_no_live_view() {
         }
     }
 }
+
+/// A processor of `width`-cycle instructions that ends its own turn after
+/// the instruction finishing on cycle `at` ([`TickCursor::end_turn`]), as a
+/// core does for a stop its access observer asked for.
+struct SelfEnding {
+    cursor: Arc<Mutex<Option<TickCursor>>>,
+    at: u64,
+    width: u64,
+    ticks: u64,
+    debt: u64,
+    /// What `end_turn` answered, once it has been asked.
+    ended: Arc<Mutex<Option<bool>>>,
+}
+
+impl Runnable for SelfEnding {
+    fn run(&mut self, budget: Budget) -> Consumed {
+        let cursor = self.cursor.lock().clone().expect("a cursor");
+        if self.debt >= budget.ticks {
+            self.debt -= budget.ticks;
+            return Consumed::new(budget.ticks);
+        }
+        let allowance = budget.ticks - self.debt;
+        let mut used = 0;
+        while used < allowance {
+            used += self.width;
+            self.ticks += self.width;
+            if self.ticks == self.at {
+                *self.ended.lock() = Some(cursor.end_turn(self.ticks));
+                // Stop executing whatever the answer was.
+                let owed = self.debt;
+                self.debt = used.saturating_sub(allowance);
+                return Consumed::new(owed + used.min(allowance));
+            }
+        }
+        let owed = self.debt;
+        self.debt = used - allowance;
+        Consumed::new(owed + allowance)
+    }
+}
+
+/// [`rerate_scheduler`] with a [`SelfEnding`] core on `sysclk` and a plain
+/// one on `pclk` after it; `lazy` gives the machine a quiet lazy device and
+/// so a stop view, `stops` has the core ask for one.
+fn self_ending(
+    at: u64,
+    width: u64,
+    lazy: bool,
+    stops: bool,
+) -> (Scheduler, DomainId, DomainId, Arc<Mutex<Option<bool>>>) {
+    let (mut sched, sys, pclk) = rerate_scheduler();
+    if lazy {
+        sched.add_lazy_device(pclk, Box::new(Ppu::default()));
+    }
+    let cursor = Arc::new(Mutex::new(None));
+    let ended = Arc::new(Mutex::new(None));
+    let id = sched.add_runnable(
+        sys,
+        Box::new(SelfEnding {
+            cursor: Arc::clone(&cursor),
+            at,
+            width,
+            ticks: 0,
+            debt: 0,
+            ended: Arc::clone(&ended),
+        }),
+    );
+    sched.add_runnable(pclk, Box::new(Cpu::default()));
+    let live = sched.runnable_cursor(id).expect("just registered");
+    if stops {
+        live.stop_at_new_events();
+    }
+    *cursor.lock() = Some(live);
+    (sched, sys, pclk, ended)
+}
+
+#[test]
+fn a_runnable_that_ends_its_own_turn_closes_the_round_at_that_instruction() {
+    // With a lazily-advanced device on the machine and without one: a
+    // runnable that asked for stops has a stop view either way.
+    for lazy in [true, false] {
+        a_turn_ends_at(lazy);
+    }
+}
+
+fn a_turn_ends_at(lazy: bool) {
+    let (mut sched, sys, pclk, ended) = self_ending(4_000, 1, lazy, true);
+    let before = sched.mid_round_stops();
+    let report = sched.run_quantum().unwrap();
+    assert_eq!(*ended.lock(), Some(true));
+    assert_eq!(sched.forest().ticks(sys).unwrap(), 4_000);
+    assert_eq!(
+        report.to,
+        sched.forest().global_time_of_tick(sys, 4_000).unwrap(),
+        "the round closed at the instruction"
+    );
+    assert_eq!(sched.now(), report.to);
+    // The runnable after it ran up to that instant and no further.
+    assert_eq!(sched.forest().ticks(pclk).unwrap(), 1_000);
+    assert_eq!(sched.mid_round_stops(), before + 1);
+    // And nothing is owed: the run goes on from there to the same place a
+    // run that never stopped reaches.
+    sched.run_until(GlobalTime::from_nanos(1_000_000)).unwrap();
+    assert_eq!(sched.forest().ticks(sys).unwrap(), 16_000);
+    assert_eq!(sched.forest().ticks(pclk).unwrap(), 4_000);
+}
+
+#[test]
+fn a_turn_ended_inside_a_long_instruction_carries_the_overrun() {
+    // Three-cycle instructions: the one that ends the turn finishes on
+    // cycle 3 999, and the round closes there, on its boundary.
+    let (mut sched, sys, _, ended) = self_ending(3_999, 3, true, true);
+    let report = sched.run_quantum().unwrap();
+    assert_eq!(*ended.lock(), Some(true));
+    assert_eq!(sched.forest().ticks(sys).unwrap(), 3_999);
+    assert_eq!(
+        report.to,
+        sched.forest().global_time_of_tick(sys, 3_999).unwrap()
+    );
+}
+
+#[test]
+fn ending_a_turn_with_no_stop_view_returns_short_and_is_made_up() {
+    // A core that never asked for stops: nothing ends the round early, the
+    // core just stands where it stopped and the next rounds hand it what it
+    // did not execute.
+    for (lazy, stops) in [(false, false), (true, false)] {
+        let (mut sched, sys, pclk, ended) = self_ending(4_000, 1, lazy, stops);
+        let planned = {
+            let (mut plain, ..) = self_ending(u64::MAX, 1, lazy, stops);
+            plain.run_quantum().unwrap().to
+        };
+        let report = sched.run_quantum().unwrap();
+        assert_eq!(*ended.lock(), Some(false), "lazy {lazy}, stops {stops}");
+        assert_eq!(report.to, planned, "the round ended where it was planned");
+        assert_eq!(sched.forest().ticks(sys).unwrap(), 4_000);
+        assert!(sched.forest().ticks(pclk).unwrap() > 1_000);
+        sched.run_until(GlobalTime::from_nanos(2_000_000)).unwrap();
+        assert_eq!(sched.forest().ticks(sys).unwrap(), 32_000);
+        assert_eq!(sched.forest().ticks(pclk).unwrap(), 8_000);
+    }
+}
+
+#[test]
+fn ending_a_turn_outside_a_run_call_does_nothing() {
+    let (mut sched, sys, _, _) = self_ending(u64::MAX, 1, true, true);
+    let cursor = sched.runnable_cursor(RunnableId(0)).expect("registered");
+    assert!(!cursor.end_turn(0));
+    sched.run_until(GlobalTime::from_nanos(1_000_000)).unwrap();
+    assert!(!cursor.end_turn(16_000));
+    assert_eq!(sched.forest().ticks(sys).unwrap(), 16_000);
+}

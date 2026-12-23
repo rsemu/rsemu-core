@@ -94,6 +94,8 @@ use crate::clock::{ClockForest, DomainId, GlobalTime, OscillatorId, RateRequest}
 use crate::device::{Deferred, Device, DeviceClass, ExportId, ResetKind};
 use crate::entropy::EntropyMeter;
 use crate::error::{Error, Result};
+use crate::exec::Exit;
+use crate::exec::observe::AccessWatch;
 use crate::machine::builtin::Rail;
 use crate::machine::realize::Instance;
 use crate::nvram::BatteryRam;
@@ -417,6 +419,32 @@ pub struct Machine {
     /// the machine was built with. Shared, because a front end building many
     /// machines builds the table once; not machine state, never snapshotted.
     migrations: Arc<Migrations>,
+    /// The devices a host attached an access watch to through
+    /// [`Machine::attach_access_watch`], by index, ascending: the ones a
+    /// round's close asks for a stop.
+    ///
+    /// Empty is the ordinary case and costs one test per scheduling round.
+    /// A property of the run, like the spin detector: not in
+    /// [`MachineParts`], in no snapshot, and not in the state hash.
+    watched: Vec<usize>,
+    /// The stops taken from those devices and not yet handed to the host
+    /// ([`Machine::take_access_stops`]).
+    access_stops: Vec<AccessStop>,
+}
+
+/// A processor that stopped because an
+/// [observer](crate::exec::observe::AccessObserver) asked it to: what
+/// [`Machine::take_access_stops`] hands a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AccessStop {
+    /// The device that stopped, as an index into [`Machine::devices`].
+    pub device: usize,
+    /// Its [`WATCH`](crate::exec::ExitReason::WATCH) exit: the instruction
+    /// and the first access the observer stopped on, exactly as
+    /// [`ExitingCore::run_to_exit`](crate::exec::ExitingCore::run_to_exit)
+    /// would have returned it. The instruction is complete.
+    pub exit: Exit,
 }
 
 /// The parts a realizer hands to [`Machine::assemble`].
@@ -467,6 +495,8 @@ impl Machine {
             shape: parts.shape,
             deferred: parts.deferred,
             reset_request: parts.reset_request,
+            watched: Vec::new(),
+            access_stops: Vec::new(),
             requested_resets: 0,
             last_requested_reset: None,
             recorder: None,
@@ -800,6 +830,7 @@ impl Machine {
         self.sched.apply_clock_requests()?;
         self.dispatch(&report)?;
         crate::trace::quantum_report(&report);
+        self.collect_access_stops();
         self.take_reset_request();
         Ok(report)
     }
@@ -926,11 +957,22 @@ impl Machine {
             // The same boundary `run_quantum` honours a board reset at: a run
             // driven by `run_until`/`run_for` -- the CLI's, a frontend's --
             // must reboot when the board says so too.
+            // A processor an observer stopped has ended its turn, and with
+            // it the round: taken here, before a reset the same round asked
+            // for can run over the core that stopped.
+            let stopped = self.collect_access_stops();
             self.take_reset_request();
             // Budget mode. One `Option` test per round when nothing is armed,
             // which is the same price the recorder already pays.
             if let Some(stuck) = self.spin_stop() {
                 return Err(stuck);
+            }
+            if stopped {
+                // Short of the deadline, and with every device on the
+                // present, as at the bottom of this function: the host is
+                // about to look.
+                self.sched.sync_every_lazy_device()?;
+                return Ok(());
             }
             // A round that ended early behind an instant an earlier call
             // stopped at moves where the machine has been run to and not
@@ -963,6 +1005,114 @@ impl Machine {
         // change nothing the next call would not have.
         self.sched.sync_every_lazy_device()?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // watching the guest's memory accesses
+    // -----------------------------------------------------------------
+
+    /// Attach `watch` to the device at index `device` of
+    /// [`Machine::devices`], replacing any other, or detach with `None` —
+    /// [`Device::attach_access_watch`], and its return value: whether the
+    /// request is now in force. `false` for a device that cannot observe a
+    /// kind the set arms ([`Device::access_watch_kinds`]) and for an index
+    /// that names no device; the device then reports nothing.
+    ///
+    /// This is how a machine-level host — a debugger serving write, read and
+    /// access watchpoints — reaches the [access-watch
+    /// seam](crate::exec::observe). The observer is called for each covered
+    /// access as [`observe`](crate::exec::observe) describes, and one that
+    /// answers [`Verdict::Stop`](crate::exec::observe::Verdict::Stop) stops
+    /// the run:
+    ///
+    /// * the processor finishes the instruction, ends its turn there, and
+    ///   the scheduling round closes at that instant;
+    /// * [`run_until`](Machine::run_until), [`run_for`](Machine::run_for)
+    ///   and [`step_until`](Machine::step_until) **return `Ok` at that
+    ///   round's close, short of their deadline**, with every device caught
+    ///   up to it; [`run_quantum`](Machine::run_quantum) returns as it
+    ///   always does;
+    /// * [`take_access_stops`](Machine::take_access_stops) says which
+    ///   processor stopped and on what.
+    ///
+    /// So a host that attached a watch asks `take_access_stops` after every
+    /// run call, and a host that attached none sees no difference at all:
+    /// nothing is asked of any device while no watch is attached here.
+    ///
+    /// # Where exactly the machine stops
+    ///
+    /// The processor that stopped stands on the boundary after the
+    /// instruction that made the access — that much holds in every threading
+    /// mode and is a function of the machine and the watch alone. The rest of
+    /// the machine stands where the round closed. Under
+    /// [`ThreadingMode::Deterministic`](crate::sched::ThreadingMode::Deterministic),
+    /// for a core that ends its turn
+    /// ([`TickCursor::end_turn`](crate::sched::TickCursor::end_turn) answered
+    /// `true`), that is the same instant: virtual time, every device and
+    /// every processor still to take its turn in that round are there, and
+    /// only a processor that had *already* taken its turn stands at the end
+    /// of the round as it was planned, up to one quantum further on. Where
+    /// the core could not end its turn — a round under
+    /// [`ThreadingMode::Parallel`](crate::sched::ThreadingMode::Parallel),
+    /// a core that takes no stop view — the round runs out as planned, so
+    /// virtual time and every other processor are up to one quantum past the
+    /// stop and the stopped core makes the difference up when it is run
+    /// again. A host that needs every processor on the stopping instruction
+    /// steps a tick at a time ([`step_until`](Machine::step_until)), as it
+    /// does for a breakpoint; one processor then retires at most one
+    /// instruction per call.
+    ///
+    /// A watch a host attaches to the device directly still stops the core,
+    /// but the machine does not look for the stop and its run calls do not
+    /// return for it.
+    ///
+    /// Wiring, like the spin detector: a reset does not detach a watch, a
+    /// snapshot does not carry one, and a restore leaves it attached.
+    /// Detaching discards a stop the device was still holding.
+    #[must_use = "a device that cannot observe refuses, and then reports nothing"]
+    pub fn attach_access_watch(&mut self, device: usize, watch: Option<AccessWatch>) -> bool {
+        let Some(entry) = self.devices.get(device) else {
+            return false;
+        };
+        let armed = watch.as_ref().is_some_and(|w| !w.set().is_empty());
+        let accepted = entry.device.attach_access_watch(watch);
+        let slot = self.watched.binary_search(&device);
+        match (armed && accepted, slot) {
+            (true, Err(at)) => self.watched.insert(at, device),
+            (false, Ok(at)) => {
+                self.watched.remove(at);
+                // Whatever it stopped on belonged to the watch that is gone.
+                let _ = entry.device.take_access_stop();
+            }
+            _ => {}
+        }
+        accepted
+    }
+
+    /// The processors an observer has stopped since this was last called,
+    /// oldest first, leaving none.
+    ///
+    /// One entry per processor per scheduling round at most; several
+    /// processors can stop in one round, in the order of
+    /// [`Machine::devices`]. See
+    /// [`attach_access_watch`](Machine::attach_access_watch).
+    pub fn take_access_stops(&mut self) -> Vec<AccessStop> {
+        ::core::mem::take(&mut self.access_stops)
+    }
+
+    /// Ask every watched device whether its turn ended on a stop, and keep
+    /// what they answer. Whether any did.
+    fn collect_access_stops(&mut self) -> bool {
+        if self.watched.is_empty() {
+            return false;
+        }
+        let before = self.access_stops.len();
+        for &device in &self.watched {
+            if let Some(exit) = self.devices[device].device.take_access_stop() {
+                self.access_stops.push(AccessStop { device, exit });
+            }
+        }
+        self.access_stops.len() != before
     }
 
     // -----------------------------------------------------------------

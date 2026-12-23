@@ -2066,3 +2066,413 @@ fn input_posted_after_a_declined_round_lands_on_the_frontier() {
         );
     }
 }
+
+// -----------------------------------------------------------------
+// the access watch, from a machine (`exec::observe`)
+// -----------------------------------------------------------------
+
+use crate::exec::observe::{
+    AccessKinds, AccessObserver, AccessWatch, MemAccess, MemAccessKind, Verdict, WatchSet,
+};
+use crate::exec::{Access, Exit, ExitReason};
+use crate::machine::AccessStop;
+use crate::sched::TickCursor;
+
+/// A core as `exec::observe` asks a CPU crate to write one, reduced to what
+/// the seam needs: every tick is one instruction, the instruction at `pc`
+/// stores one byte at address `pc`, and `pc` starts at zero — so the
+/// instruction count, the program counter and the core's own tick are one
+/// number.
+#[derive(Debug, Default)]
+struct WatchedCpu {
+    pc: AtomicU64,
+    watch: Mutex<Option<AccessWatch>>,
+    stop: Mutex<Option<Exit>>,
+    cursor: Mutex<Option<TickCursor>>,
+}
+
+impl Device for WatchedCpu {
+    fn class(&self) -> &'static DeviceClass {
+        &WATCHED_CLASS
+    }
+    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn reset(&self, _kind: ResetKind) {
+        // Guest state only: the watch and a stop it asked for stay.
+        self.pc.store(0, Relaxed);
+    }
+    fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        w.write_u64(self.pc.load(Relaxed))
+    }
+    fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        self.pc.store(r.read_u64()?, Relaxed);
+        Ok(())
+    }
+    fn is_runnable(&self) -> bool {
+        true
+    }
+    fn attach_cursor(&self, cursor: TickCursor) {
+        cursor.stop_at_new_events();
+        *self.cursor.lock() = Some(cursor);
+    }
+
+    fn run(&self, budget: Budget) -> Consumed {
+        let watch = self.watch.lock().clone();
+        let mut pc = self.pc.load(Relaxed);
+        let mut used = 0;
+        while used < budget.ticks {
+            let access = MemAccess::scalar(MemAccessKind::Store, pc, pc, 1, pc & 0xff);
+            pc += 1;
+            used += 1;
+            let verdict = watch
+                .as_ref()
+                .map_or(Verdict::Continue, |watch| watch.report(&access));
+            if verdict.is_stop() {
+                // The recipe, in order: keep the exit, end the turn at this
+                // instruction's boundary, execute no more.
+                *self.stop.lock() = Some(
+                    Exit::new(ExitReason::WATCH, access.pc(), 1)
+                        .with_detail(u64::from(access.width()))
+                        .with_access(access.address(), access.kind().access()),
+                );
+                // Cloned out: `end_turn` takes leaf locks of its own.
+                let cursor = self.cursor.lock().clone();
+                if let Some(cursor) = cursor {
+                    let _ = cursor.end_turn(pc);
+                }
+                break;
+            }
+        }
+        self.pc.store(pc, Relaxed);
+        Consumed::new(used)
+    }
+
+    fn access_watch_kinds(&self) -> AccessKinds {
+        AccessKinds::STORE
+    }
+    fn attach_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        let watch = watch.filter(|watch| !watch.set().is_empty());
+        if watch
+            .as_ref()
+            .is_some_and(|watch| !AccessKinds::STORE.contains(watch.set().kinds()))
+        {
+            *self.watch.lock() = None;
+            return false;
+        }
+        *self.watch.lock() = watch;
+        true
+    }
+    fn take_access_stop(&self) -> Option<Exit> {
+        self.stop.lock().take()
+    }
+}
+
+impl Instance for WatchedCpu {}
+
+static WATCHED_CLASS: DeviceClass = DeviceClass {
+    name: "test.watched",
+    version: 1,
+    summary: "test-only core that reports its stores to an access watch",
+    properties: &[],
+    construct: |_| Ok(Box::<WatchedCpu>::default()),
+};
+
+/// Stops the core on a store to one of `at`, and keeps what it was shown.
+#[derive(Debug, Default)]
+struct StopOn {
+    at: Vec<u64>,
+    seen: Mutex<Vec<MemAccess>>,
+}
+
+impl AccessObserver for StopOn {
+    fn access(&self, access: &MemAccess) -> Verdict {
+        self.seen.lock().push(*access);
+        if self.at.contains(&access.address()) {
+            Verdict::Stop
+        } else {
+            Verdict::Continue
+        }
+    }
+}
+
+/// Two watchable cores, `a` then `b`, each at 250 kHz, and a 1 ms quantum:
+/// 250 instructions a round.
+fn watched(extra: &str) -> Machine {
+    let source = alloc::format!(
+        r#"
+machine "w" {{
+  osc master = 1000000 Hz
+  quantum = 1ms
+  {extra}
+  object a "test.watched" {{ clock = master / 4 }}
+  object b "test.watched" {{ clock = master / 4 }}
+}}
+"#
+    );
+    let mut classes = registry();
+    classes.add(&WATCHED_CLASS).unwrap();
+    let options = BuildOptions::new()
+        .with_bindings(bindings().with("test.watched", |_| Ok(Arc::new(WatchedCpu::default()))));
+    match build("w.machine", &source, &classes, &options) {
+        Ok(m) => m,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Watch stores to `range` on the device at `path`, stopping on `at`.
+fn watch_stores(
+    machine: &mut Machine,
+    path: &str,
+    range: ::core::ops::Range<u64>,
+    at: &[u64],
+) -> Arc<StopOn> {
+    let observer = Arc::new(StopOn {
+        at: at.to_vec(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut set = WatchSet::new();
+    set.watch(AccessKinds::STORE, range);
+    let index = machine.device_index(path).expect("the device");
+    assert!(machine.attach_access_watch(index, Some(AccessWatch::new(set, observer.clone()))));
+    observer
+}
+
+fn instructions(machine: &Machine, path: &str) -> u64 {
+    let entry = machine.device(path).expect("the device");
+    machine.clocks().ticks(entry.domain().unwrap()).unwrap()
+}
+
+fn the_stop(device: usize, pc: u64) -> AccessStop {
+    AccessStop {
+        device,
+        exit: Exit::new(ExitReason::WATCH, pc, 1)
+            .with_detail(1)
+            .with_access(pc, Access::Write),
+    }
+}
+
+#[test]
+fn a_device_that_is_not_a_watchable_core_refuses_a_watch_and_stops_for_nothing() {
+    let mut machine = toy();
+    let cpu = machine.device_index("cpu").unwrap();
+    let device = Arc::clone(machine.devices()[cpu].device());
+    assert_eq!(device.access_watch_kinds(), AccessKinds::NONE);
+    assert_eq!(device.take_access_stop(), None);
+    let observer: Arc<dyn AccessObserver> = Arc::new(StopOn::default());
+    let armed = AccessWatch::everything(AccessKinds::STORE, observer.clone());
+    assert!(!device.attach_access_watch(Some(armed.clone())));
+    assert!(!machine.attach_access_watch(cpu, Some(armed.clone())));
+    // Detaching and an empty set are always accepted: they watch nothing.
+    assert!(machine.attach_access_watch(cpu, None));
+    assert!(machine.attach_access_watch(cpu, Some(armed.with_set(WatchSet::new()))));
+    // An index that names no device is refused, not a panic.
+    assert!(!machine.attach_access_watch(usize::MAX, Some(armed)));
+    assert!(!machine.attach_access_watch(usize::MAX, None));
+
+    machine.run_for(a_millisecond()).expect("runs");
+    assert_eq!(machine.now(), a_millisecond());
+    assert!(machine.take_access_stops().is_empty());
+}
+
+#[test]
+fn a_stop_an_observer_asks_for_ends_the_run_at_that_instruction() {
+    let mut machine = watched("");
+    let a = machine.device_index("a").unwrap();
+    let observer = watch_stores(&mut machine, "a", 90..110, &[100]);
+
+    // Two milliseconds asked for; the store to 100 is the 101st instruction.
+    machine
+        .run_for(a_millisecond().saturating_add(a_millisecond()))
+        .expect("runs");
+    assert_eq!(machine.take_access_stops(), [the_stop(a, 100)]);
+    assert_eq!(instructions(&machine, "a"), 101);
+    let domain = machine.device("a").unwrap().domain().unwrap();
+    assert_eq!(
+        machine.now(),
+        machine.clocks().global_time_of_tick(domain, 101).unwrap(),
+        "the round closed on the instruction boundary"
+    );
+    // `b` had its turn after `a`, and ran to that instant and no further.
+    assert_eq!(instructions(&machine, "b"), 101);
+    // The observer saw the armed range up to the stop, and nothing else.
+    let seen: Vec<u64> = observer
+        .seen
+        .lock()
+        .iter()
+        .map(MemAccess::address)
+        .collect();
+    assert_eq!(seen, (90..=100).collect::<Vec<_>>());
+
+    // Taken once; and resuming carries on from the next instruction with
+    // nothing pending, to exactly where an unwatched machine gets to.
+    assert!(machine.take_access_stops().is_empty());
+    machine.run_until(a_millisecond()).expect("resumes");
+    assert_eq!(machine.now(), a_millisecond());
+    assert!(machine.take_access_stops().is_empty());
+    assert_eq!(instructions(&machine, "a"), 250);
+    assert_eq!(instructions(&machine, "b"), 250);
+    assert_eq!(observer.seen.lock().len(), 20);
+}
+
+#[test]
+fn a_core_that_already_took_its_turn_stands_at_the_planned_end_of_the_round() {
+    let mut machine = watched("");
+    let b = machine.device_index("b").unwrap();
+    let _observer = watch_stores(&mut machine, "b", 100..101, &[100]);
+    machine.run_for(a_millisecond()).expect("runs");
+    assert_eq!(machine.take_access_stops(), [the_stop(b, 100)]);
+    // `b` is on its instruction and so is virtual time; `a` ran first and
+    // is where the round was going to end.
+    assert_eq!(instructions(&machine, "b"), 101);
+    let domain = machine.device("b").unwrap().domain().unwrap();
+    assert_eq!(
+        machine.now(),
+        machine.clocks().global_time_of_tick(domain, 101).unwrap()
+    );
+    // Nothing is lost or run twice: the millisecond ends where it always did.
+    machine.run_until(a_millisecond()).expect("resumes");
+    assert_eq!(machine.now(), a_millisecond());
+    assert_eq!(instructions(&machine, "a"), 250);
+    assert_eq!(instructions(&machine, "b"), 250);
+}
+
+#[test]
+fn two_cores_that_stop_in_one_round_are_both_reported_in_device_order() {
+    let mut machine = watched("");
+    let (a, b) = (
+        machine.device_index("a").unwrap(),
+        machine.device_index("b").unwrap(),
+    );
+    let _first = watch_stores(&mut machine, "a", 0..300, &[100]);
+    let _second = watch_stores(&mut machine, "b", 0..300, &[40]);
+    machine.run_for(a_millisecond()).expect("runs");
+    // `a` closed the round at its 101st instruction; `b`, running up to
+    // there, stopped at its 41st.
+    assert_eq!(
+        machine.take_access_stops(),
+        [the_stop(a, 100), the_stop(b, 40)]
+    );
+    assert_eq!(instructions(&machine, "a"), 101);
+    assert_eq!(instructions(&machine, "b"), 41);
+    machine.run_until(a_millisecond()).expect("resumes");
+    assert_eq!(instructions(&machine, "a"), 250);
+    assert_eq!(instructions(&machine, "b"), 250);
+}
+
+#[test]
+fn every_stop_is_its_own_return_and_run_quantum_reports_them_too() {
+    let mut machine = watched("");
+    let a = machine.device_index("a").unwrap();
+    let _observer = watch_stores(&mut machine, "a", 0..1000, &[10, 11, 300]);
+    let mut stops = Vec::new();
+    let mut calls = 0;
+    while machine.now() < a_millisecond() {
+        machine.run_until(a_millisecond()).expect("runs");
+        stops.extend(machine.take_access_stops());
+        calls += 1;
+    }
+    assert_eq!(stops, [the_stop(a, 10), the_stop(a, 11)]);
+    assert_eq!(calls, 3, "two stops, then the rest of the millisecond");
+    // The same through `run_quantum`, which returns every round anyway.
+    machine.run_quantum().expect("runs");
+    assert_eq!(machine.take_access_stops(), [the_stop(a, 300)]);
+    assert_eq!(instructions(&machine, "a"), 301);
+}
+
+#[test]
+fn stepping_a_tick_at_a_time_stops_every_core_on_the_instruction() {
+    let mut machine = watched("");
+    let a = machine.device_index("a").unwrap();
+    let _observer = watch_stores(&mut machine, "a", 100..101, &[100]);
+    let domain = machine.device("a").unwrap().domain().unwrap();
+    let mut steps = 0u64;
+    let stops = loop {
+        // The next tick of the cores' clock, as a debugger asks for it.
+        let next = machine
+            .clocks()
+            .global_time_of_tick(domain, instructions(&machine, "a") + 1)
+            .unwrap();
+        machine.step_until(next).expect("steps");
+        steps += 1;
+        let stops = machine.take_access_stops();
+        if !stops.is_empty() {
+            break stops;
+        }
+    };
+    assert_eq!(stops, [the_stop(a, 100)]);
+    assert_eq!(steps, 101, "one instruction a step");
+    assert_eq!(instructions(&machine, "a"), 101);
+    assert_eq!(instructions(&machine, "b"), 101);
+}
+
+#[test]
+fn a_watch_survives_a_reset_and_a_restore_and_detaching_ends_it() {
+    let mut machine = watched("");
+    let a = machine.device_index("a").unwrap();
+    let observer = watch_stores(&mut machine, "a", 100..101, &[100]);
+    let saved = machine.save().expect("saves");
+
+    machine.run_for(a_millisecond()).expect("runs");
+    assert_eq!(machine.take_access_stops(), [the_stop(a, 100)]);
+
+    // Configuration, not guest state: still attached after a reset…
+    machine.reset(ResetKind::Cold);
+    machine.run_for(a_millisecond()).expect("runs");
+    assert_eq!(machine.take_access_stops(), [the_stop(a, 100)]);
+    // …and after a snapshot taken before any of it is loaded back.
+    machine.load(&saved).expect("loads");
+    machine.run_for(a_millisecond()).expect("runs");
+    assert_eq!(machine.take_access_stops(), [the_stop(a, 100)]);
+    assert_eq!(observer.seen.lock().len(), 3);
+
+    // Detached, the machine runs as if it had never been watched, and a
+    // stop the core was still holding is discarded with the watch.
+    let device = Arc::clone(machine.devices()[a].device());
+    machine.reset(ResetKind::Cold);
+    let _ = device.run(Budget::of(200));
+    assert!(machine.attach_access_watch(a, None));
+    assert_eq!(device.take_access_stop(), None);
+    let before = machine.now();
+    machine.run_for(a_millisecond()).expect("runs");
+    assert_eq!(machine.now(), before.saturating_add(a_millisecond()));
+    assert!(machine.take_access_stops().is_empty());
+    assert_eq!(observer.seen.lock().len(), 4);
+}
+
+#[test]
+fn a_watch_attached_behind_the_machines_back_stops_the_core_and_not_the_run() {
+    let mut machine = watched("");
+    let a = machine.device_index("a").unwrap();
+    let device = Arc::clone(machine.devices()[a].device());
+    let observer: Arc<dyn AccessObserver> = Arc::new(StopOn {
+        at: alloc::vec![100],
+        seen: Mutex::new(Vec::new()),
+    });
+    assert!(
+        device.attach_access_watch(Some(AccessWatch::everything(AccessKinds::STORE, observer)))
+    );
+    machine.run_for(a_millisecond()).expect("runs");
+    assert_eq!(machine.now(), a_millisecond());
+    assert!(machine.take_access_stops().is_empty());
+    assert_eq!(device.take_access_stop(), Some(the_stop(a, 100).exit));
+    assert_eq!(instructions(&machine, "a"), 250);
+}
+
+#[test]
+fn a_stop_in_a_parallel_round_holds_the_core_and_lets_the_round_run_out() {
+    let mut machine = watched("threading parallel");
+    let a = machine.device_index("a").unwrap();
+    let _observer = watch_stores(&mut machine, "a", 100..101, &[100]);
+    machine.run_for(a_millisecond()).expect("runs");
+    // The core is on its instruction; nothing could end the round there, so
+    // the machine is at the round's planned end and still returns the stop.
+    assert_eq!(machine.take_access_stops(), [the_stop(a, 100)]);
+    assert_eq!(machine.now(), a_millisecond());
+    assert_eq!(instructions(&machine, "a"), 101);
+    assert_eq!(instructions(&machine, "b"), 250);
+    // What it did not execute is made up by the round it is next run in.
+    machine.run_quantum().expect("resumes");
+    assert_eq!(instructions(&machine, "a"), 500);
+    assert_eq!(instructions(&machine, "b"), 500);
+}

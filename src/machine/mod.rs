@@ -100,7 +100,7 @@ mod tests;
 pub use crate::machine::ast::SourceUnit;
 pub use crate::machine::compose::{BuiltinImage, Catalog, CatalogEntry, GeneratedFirmware};
 pub use crate::machine::diag::Diagnostic;
-pub use crate::machine::machine::Machine;
+pub use crate::machine::machine::{AccessStop, Machine};
 pub use crate::machine::parser::parse;
 pub use crate::machine::rational::Rational;
 pub use crate::machine::realize::{

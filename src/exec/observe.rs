@@ -131,6 +131,112 @@
 //! reset does not detach it and a snapshot does not carry it, because the
 //! consumer that attached it is the one still there afterwards.
 //!
+//! # Stopping a core the machine runs
+//!
+//! Everything above is said of a core its consumer drives itself, through
+//! [`ExitingCore::run_to_exit`](super::ExitingCore::run_to_exit), which
+//! returns the [`WATCH`](super::ExitReason::WATCH) exit. A core inside a
+//! [`Machine`](crate::machine::Machine) is driven by the scheduler through
+//! [`Device::run`](crate::device::Device::run), which returns a tick count,
+//! and its host holds it as a `dyn Device`. Three defaulted methods on
+//! [`Device`](crate::device::Device) carry the seam across —
+//! [`access_watch_kinds`](crate::device::Device::access_watch_kinds),
+//! [`attach_access_watch`](crate::device::Device::attach_access_watch) and
+//! [`take_access_stop`](crate::device::Device::take_access_stop) — and
+//! [`Machine::attach_access_watch`](crate::machine::Machine::attach_access_watch)
+//! is what a host calls.
+//!
+//! ## What a CPU crate does
+//!
+//! A core that already implements the seam on
+//! [`ExitingCore`](super::ExitingCore) adds this to its `Device` impl, and
+//! nothing to its access path:
+//!
+//! 1. **Forward the two configuration methods** to the `ExitingCore` ones:
+//!    `access_watch_kinds` to
+//!    [`observable_accesses`](super::ExitingCore::observable_accesses),
+//!    `attach_access_watch` to
+//!    [`set_access_watch`](super::ExitingCore::set_access_watch).
+//! 2. **Stop inside `Device::run` where `run_to_exit` would have returned.**
+//!    The loop behind `run` reaches the same instruction boundary with the
+//!    same `WATCH` exit in hand, and until now had nowhere to put it. There,
+//!    and only there — on the path that is already cold:
+//!    * keep the [`Exit`](super::Exit), replacing one not yet taken;
+//!    * call [`TickCursor::end_turn`](crate::sched::TickCursor::end_turn)
+//!      with the core's own position after that instruction, on the cursor
+//!      [`Device::attach_cursor`](crate::device::Device::attach_cursor)
+//!      handed it. This is what closes the scheduling round on the
+//!      instruction; a core with no cursor skips it. It takes leaf locks,
+//!      as [`TickCursor::stops`](crate::sched::TickCursor::stops) does, so
+//!      it is called where that one may be;
+//!    * execute nothing more in this call, **whatever `end_turn` answered**:
+//!      report the ticks consumed up to and including that instruction,
+//!      never more than the budget, and carry an overrun exactly as the
+//!      core does when a budget ends inside an instruction.
+//! 3. **Hand the exit out once** from `take_access_stop`, clearing it.
+//!
+//! The stop is not a halt: the next `run` call carries on from the next
+//! instruction with no stop pending, and stops again only if an observer
+//! asks again. Nothing here is guest state — the kept exit is not saved,
+//! and a reset neither detaches the watch nor needs to clear the exit.
+//! Exits `run` cannot deliver for other reasons are not this method's
+//! business; a `WATCH` is the only one raised without being asked for in
+//! the mask.
+//!
+//! ```text
+//! // Inside the loop behind `Device::run`; `used` counts this call's ticks.
+//! let (ticks, exit) = self.step(allowance - used);
+//! used += ticks;
+//! if let Some(exit) = exit.filter(|exit| exit.reason == ExitReason::WATCH) {
+//!     self.access_stop = Some(exit);                 // for take_access_stop
+//!     if let Some(cursor) = &self.cursor {
+//!         let _ = cursor.end_turn(self.position());  // close the round here
+//!     }
+//!     break;                                         // and execute no more
+//! }
+//! ```
+//!
+//! ## What a machine-level host does
+//!
+//! ```
+//! use rsemu_core::clock::GlobalTime;
+//! use rsemu_core::exec::observe::{AccessKinds, AccessObserver, AccessWatch, WatchSet};
+//! use rsemu_core::machine::{AccessStop, Machine};
+//! use std::sync::Arc;
+//!
+//! /// Arm a write watchpoint on `range` of every processor that can
+//! /// report stores. `observer` answers `Verdict::Stop` for the accesses
+//! /// it wants the machine to stop on.
+//! fn arm(machine: &mut Machine, observer: Arc<dyn AccessObserver>, range: core::ops::Range<u64>) {
+//!     let mut set = WatchSet::new();
+//!     set.watch(AccessKinds::STORE, range);
+//!     for index in 0..machine.devices().len() {
+//!         let device = machine.devices()[index].device();
+//!         if device.access_watch_kinds().contains(set.kinds()) {
+//!             let watch = AccessWatch::new(set.clone(), observer.clone());
+//!             assert!(machine.attach_access_watch(index, Some(watch)));
+//!         }
+//!     }
+//! }
+//!
+//! /// Run to `deadline`, or to the first watchpoint.
+//! fn resume(machine: &mut Machine, deadline: GlobalTime) -> rsemu_core::Result<Vec<AccessStop>> {
+//!     machine.run_until(deadline)?; // returns early when a core stopped
+//!     Ok(machine.take_access_stops())
+//! }
+//! ```
+//!
+//! Each [`AccessStop`](crate::machine::AccessStop) names the device and
+//! carries its exit: the instruction's address and length, the address,
+//! direction and width of the first access the observer stopped on. The
+//! bytes went to the observer, which is the host's own and can keep the
+//! whole [`MemAccess`]. The processor's program counter is past the
+//! instruction, so a debugger reports the stop and resumes with no step
+//! over. To change the armed ranges, attach again; to disarm, attach `None`.
+//! [`Machine::attach_access_watch`](crate::machine::Machine::attach_access_watch)
+//! says precisely where the rest of the machine stands when the call
+//! returns.
+//!
 //! [`ExitingCore::set_access_watch`]: super::ExitingCore::set_access_watch
 //! [`ExitingCore::observable_accesses`]: super::ExitingCore::observable_accesses
 //! [`ThreadingMode::Deterministic`]: crate::sched::ThreadingMode::Deterministic

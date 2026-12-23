@@ -68,7 +68,11 @@
 //! consumer attaches with [`ExitingCore::set_access_watch`]. It is opt-in, a
 //! core that cannot do it says so ([`ExitingCore::observable_accesses`]), and
 //! an observer that wants the core to *stop* on an access gets
-//! [`ExitReason::WATCH`].
+//! [`ExitReason::WATCH`]. A core a [`Machine`](crate::machine::Machine) runs
+//! is reached through [`Machine::attach_access_watch`] instead, and
+//! [`observe`] says what such a core does to stop.
+//!
+//! [`Machine::attach_access_watch`]: crate::machine::Machine::attach_access_watch
 //!
 //! # A syscall exit is a safe point
 //!
