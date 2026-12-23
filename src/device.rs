@@ -317,9 +317,9 @@ impl ExportId {
     /// command could work on one board and not the rest; asking every device
     /// the same question is the whole point.
     ///
-    /// The handle's type is [`dev::medium::MediaPort`](crate::dev::medium),
+    /// The handle's type is `dev::medium::MediaPort`,
     /// and it travels as `Opaque` for a reason this file cannot fix: it names
-    /// [`Medium`](crate::dev::medium::Medium), which lives behind the
+    /// `dev::medium::Medium`, which lives behind the
     /// `dev-medium` feature, and `core/` is never feature-gated
     /// (`CLAUDE.md`, *Crate shape*). A typed variant here would drag a
     /// device-layer trait into the framework to spare four downcasts on a
