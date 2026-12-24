@@ -6821,6 +6821,34 @@ impl Scheduler {
         self.frontier
     }
 
+    /// How much virtual time has elapsed that no processor has executed:
+    /// [`Scheduler::now`] less [`Scheduler::frontier`]. Zero when the
+    /// machine stands where its clock says.
+    ///
+    /// Not zero after a round was declined — a caller's deadline fell
+    /// inside it, virtual time moved to the deadline and nothing ran
+    /// ([`Scheduler::run_quantum_until`]) — and after a declined round was
+    /// then run and ended early, short of that deadline
+    /// ([`Scheduler::reached`]). The rounds that follow hand the difference
+    /// out, so an ordinary run loop never needs to ask. A debugger does:
+    /// the next fragment it steps ([`Scheduler::step_quantum_until`])
+    /// would run all of this before the one tick it asked for.
+    /// [`Machine::settle`](crate::machine::Machine::settle) runs exactly
+    /// this much and no more.
+    ///
+    /// What it does not count is a runnable that stands behind its own
+    /// clock for a reason of its own — a core that returned short of its
+    /// budget, for a stop or a raised [`ExitFlag`]. No round was declined
+    /// for that, and the core makes it up in the rounds that follow.
+    ///
+    /// Always zero under [`ThreadingMode::Accel`], which never declines a
+    /// round: virtual time there is the host's.
+    #[must_use]
+    #[inline]
+    pub const fn deferred(&self) -> GlobalTime {
+        self.now.saturating_sub(self.frontier)
+    }
+
     /// Something has just reached the machine at [`Scheduler::frontier`]
     /// from outside it — input delivered at a round top — so the interval a
     /// declined round skipped is open again: [`Scheduler::reached`] goes back

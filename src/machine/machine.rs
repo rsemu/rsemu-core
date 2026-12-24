@@ -1047,6 +1047,107 @@ impl Machine {
         Ok(())
     }
 
+    /// How much virtual time has elapsed that no processor has executed —
+    /// [`Scheduler::deferred`]. Zero when every processor stands where
+    /// [`Machine::now`] says; [`settle`](Machine::settle) makes it so.
+    #[must_use]
+    pub fn deferred(&self) -> GlobalTime {
+        self.sched.deferred()
+    }
+
+    /// Execute what a run left deferred, **without advancing virtual
+    /// time**: afterwards every processor stands at [`Machine::now`], on an
+    /// instruction boundary, and [`deferred`](Machine::deferred) is zero.
+    /// Returns whether anything was deferred; `false` means the machine
+    /// already stood there and nothing was done to it.
+    ///
+    /// # What is deferred, and why a debugger cares
+    ///
+    /// [`run_until`](Machine::run_until) does not split a scheduling round.
+    /// A deadline that falls inside one declines it: virtual time moves to
+    /// the deadline, nothing executes, and the round runs whole when more
+    /// time is asked for ([`Scheduler::run_quantum_until`]). That is what
+    /// makes [`run_for`](Machine::run_for) additive, and it costs a run
+    /// loop nothing. It costs a debugger its single step: the processors
+    /// stand up to one round behind the clock, so the
+    /// [`step_until`](Machine::step_until) of one tick that should retire
+    /// one instruction first runs everything deferred — a round's worth of
+    /// instructions for one `stepi`.
+    ///
+    /// The one way round it used to be never to defer: end every free run
+    /// on an instant no round straddles, which meant knowing the rule
+    /// rounds end by. A multiple of [`SchedulerConfig::quantum`] counted
+    /// from the origin is such an instant and stays one —
+    /// that much is contract, written on that field — but it is not the
+    /// whole rule (a quantum that is a whole number of nanoseconds has its
+    /// grid counted in nanoseconds), and a host should not have to repeat
+    /// it. So: run to whatever deadline suits, and call this before
+    /// stepping.
+    ///
+    /// # What it does
+    ///
+    /// Runs the fragment of the declined round that lies before
+    /// [`Machine::now`], as [`step_until`](Machine::step_until) would run
+    /// it if it could be asked for a deadline of *now* — the same budgets,
+    /// the same boundary work, events dispatched, stops and reset requests
+    /// taken — and repeats while a fragment ends early, at an event a
+    /// device took on inside it, until the processors are level with the
+    /// clock. Virtual time does not move. Like `step_until` it puts a
+    /// scheduling boundary where the caller stood rather than where the
+    /// machine would have put one, so it is **for a debugger, and not
+    /// additive**: a run that is settled part way is not comparable,
+    /// instruction for instruction, with one that is not. A run that is
+    /// never stepped has no reason to call it.
+    ///
+    /// # When it returns early
+    ///
+    /// A processor an access watch stops inside the fragment ends it, as it
+    /// ends any run: this returns `true` with
+    /// [`take_access_stops`](Machine::take_access_stops) holding the stop
+    /// and, when the stop closed the round short of the clock,
+    /// [`deferred`](Machine::deferred) still above zero. Calling it again
+    /// carries on.
+    ///
+    /// # What it does not do
+    ///
+    /// Bring level a processor that stands behind its clock for a reason of
+    /// its own: one that returned short for a stop in a round that could
+    /// not end there (see
+    /// [`attach_access_watch`](Machine::attach_access_watch)). No round was
+    /// declined for that, [`deferred`](Machine::deferred) does not count it,
+    /// and running such a core on is resuming it, which is the caller's
+    /// decision. Under
+    /// [`ThreadingMode::Accel`](crate::sched::ThreadingMode::Accel) nothing
+    /// is ever deferred and this always answers `false`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Machine::run_quantum`].
+    ///
+    /// [`SchedulerConfig::quantum`]: crate::sched::SchedulerConfig::quantum
+    pub fn settle(&mut self) -> Result<bool> {
+        if self.sched.deferred() == GlobalTime::ZERO {
+            return Ok(false);
+        }
+        let now = self.sched.now();
+        while self.sched.deferred() != GlobalTime::ZERO {
+            let before = self.sched.frontier();
+            let (report, stopped) = self.round(now, Stepping::Fragment)?;
+            debug_assert_eq!(self.sched.now(), now, "settling moves no clock");
+            // A fragment that neither moved the frontier nor fired anything
+            // has nothing more to give: stop rather than spin. Not reached
+            // by a scheduler that keeps its own rules — a fragment ends at
+            // `now` or, early, further on than it began.
+            let moved = self.sched.frontier() != before || !report.fired.is_empty();
+            if stopped || !moved {
+                break;
+            }
+        }
+        // The host is about to look, as after any run.
+        self.sched.sync_every_lazy_device()?;
+        Ok(true)
+    }
+
     // -----------------------------------------------------------------
     // watching the guest's memory accesses
     // -----------------------------------------------------------------

@@ -2858,3 +2858,148 @@ fn a_refusal_in_a_parallel_round_holds_the_core_on_its_instruction() {
     assert_eq!(instructions(&machine, "a"), 500);
     assert_eq!(instructions(&machine, "b"), 500);
 }
+
+// -----------------------------------------------------------------
+// settling a machine a run left behind its clock (`Machine::settle`)
+// -----------------------------------------------------------------
+
+fn four_tenths() -> crate::clock::GlobalTime {
+    crate::clock::GlobalTime::from_nanos(400_000)
+}
+
+fn settles_what_a_declined_round_deferred(threading: &str) {
+    let mut machine = watched(threading);
+    assert_eq!(machine.deferred(), crate::clock::GlobalTime::ZERO);
+    assert!(!machine.settle().expect("nothing to do"));
+
+    // Four tenths of a one-millisecond round: declined. The clock moved
+    // and no processor did.
+    machine.run_until(four_tenths()).expect("runs");
+    assert_eq!(machine.now(), four_tenths());
+    assert_eq!(instructions(&machine, "a"), 0);
+    assert_eq!(machine.deferred(), four_tenths());
+
+    // Settled: every processor is where the clock says, the clock where
+    // it was.
+    assert!(machine.settle().expect("settles"));
+    assert_eq!(machine.now(), four_tenths());
+    assert_eq!(machine.deferred(), crate::clock::GlobalTime::ZERO);
+    assert_eq!(instructions(&machine, "a"), 100);
+    assert_eq!(instructions(&machine, "b"), 100);
+    // Idempotent, and it says so.
+    let hash = machine.nondeterministic_state_hash().expect("hashes");
+    assert!(!machine.settle().expect("nothing to do"));
+    assert_eq!(machine.nondeterministic_state_hash().expect("hashes"), hash);
+
+    // The point of it: the step that follows is one instruction.
+    let next = tick_of(&machine, "a", 101);
+    machine.step_until(next).expect("steps");
+    assert_eq!(instructions(&machine, "a"), 101);
+    assert_eq!(instructions(&machine, "b"), 101);
+
+    // And nothing is lost or run twice by having settled.
+    machine.run_until(a_millisecond()).expect("resumes");
+    assert_eq!(machine.now(), a_millisecond());
+    assert_eq!(machine.deferred(), crate::clock::GlobalTime::ZERO);
+    assert_eq!(instructions(&machine, "a"), 250);
+    assert_eq!(instructions(&machine, "b"), 250);
+}
+
+#[test]
+fn settling_runs_the_deferred_fragment_and_moves_no_clock() {
+    settles_what_a_declined_round_deferred("");
+}
+
+#[test]
+fn settling_does_the_same_under_parallel_threading() {
+    settles_what_a_declined_round_deferred("threading parallel");
+}
+
+/// What `settle` is for, shown by leaving it out.
+#[test]
+fn unsettled_a_single_step_runs_everything_that_was_deferred() {
+    for threading in ["", "threading parallel"] {
+        let mut machine = watched(threading);
+        machine.run_until(four_tenths()).expect("runs");
+        let next = tick_of(&machine, "a", 101);
+        machine.step_until(next).expect("steps");
+        assert_eq!(
+            instructions(&machine, "a"),
+            101,
+            "a hundred and one for one step"
+        );
+    }
+}
+
+#[test]
+fn a_run_that_ends_on_a_round_boundary_defers_nothing() {
+    let mut machine = watched("");
+    machine.run_until(a_millisecond()).expect("runs");
+    assert_eq!(machine.deferred(), crate::clock::GlobalTime::ZERO);
+    assert!(!machine.settle().expect("nothing to do"));
+    // Past a boundary and into the next round: only the tail is deferred.
+    let later = tick_of(&machine, "a", 350);
+    machine.run_until(later).expect("runs");
+    assert_eq!(machine.deferred(), later.saturating_sub(a_millisecond()));
+    assert_eq!(instructions(&machine, "a"), 250);
+    assert!(machine.settle().expect("settles"));
+    assert_eq!(instructions(&machine, "a"), 350);
+    assert_eq!(instructions(&machine, "b"), 350);
+}
+
+#[test]
+fn a_watch_that_stops_a_core_inside_the_fragment_ends_the_settle_there() {
+    let mut machine = watched("");
+    let a = machine.device_index("a").unwrap();
+    let _observer = watch_stores(&mut machine, "a", 0..1000, &[50]);
+    machine.run_until(four_tenths()).expect("runs");
+    assert!(machine.take_access_stops().is_empty());
+
+    assert!(machine.settle().expect("settles as far as the stop"));
+    assert_eq!(machine.take_access_stops(), [the_stop(a, 50)]);
+    assert_eq!(machine.now(), four_tenths());
+    assert_eq!(instructions(&machine, "a"), 51);
+    assert_eq!(instructions(&machine, "b"), 51);
+    assert_eq!(
+        machine.deferred(),
+        four_tenths().saturating_sub(tick_of(&machine, "a", 51))
+    );
+
+    // Asked again, it carries on to the clock.
+    assert!(machine.settle().expect("settles"));
+    assert!(machine.take_access_stops().is_empty());
+    assert_eq!(machine.deferred(), crate::clock::GlobalTime::ZERO);
+    assert_eq!(instructions(&machine, "a"), 100);
+    assert_eq!(instructions(&machine, "b"), 100);
+}
+
+/// On a board with lazily-advanced devices, events and a wire between
+/// them: settling leaves the clock alone, levels the machine with it, and
+/// costs no tick of any domain by the time the run is over.
+#[test]
+fn settling_a_board_with_devices_and_events_loses_no_time() {
+    let at = crate::clock::GlobalTime::from_nanos;
+    let ticks = |machine: &Machine| {
+        let clocks = machine.clocks();
+        let domains = machine.devices().iter().filter_map(DeviceEntry::domain);
+        domains
+            .map(|domain| clocks.ticks(domain).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut plain = toy_with_a_millisecond_quantum();
+    plain.run_until(at(3_000_000)).expect("runs");
+
+    let mut settled = toy_with_a_millisecond_quantum();
+    for deadline in [at(400_000), at(1_700_000), at(2_050_000)] {
+        settled.run_until(deadline).expect("runs");
+        assert_ne!(settled.deferred(), crate::clock::GlobalTime::ZERO);
+        assert!(settled.settle().expect("settles"));
+        assert_eq!(settled.now(), deadline);
+        assert_eq!(settled.deferred(), crate::clock::GlobalTime::ZERO);
+        assert!(!settled.settle().expect("nothing left"));
+    }
+    settled.run_until(at(3_000_000)).expect("runs");
+    assert_eq!(settled.now(), plain.now());
+    assert_eq!(settled.deferred(), crate::clock::GlobalTime::ZERO);
+    assert_eq!(ticks(&settled), ticks(&plain));
+}
