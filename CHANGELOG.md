@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.13](https://github.com/rsemu/rsemu-core/compare/v0.2.12...v0.2.13) - 2026-12-24
+
+### Added
+
+- *(device)* a core-owned bit-band export a debugger can ask any core for
 ## [0.2.12](https://github.com/rsemu/rsemu-core/compare/v0.2.11...v0.2.12) - 2026-12-24
 
 ### Added
