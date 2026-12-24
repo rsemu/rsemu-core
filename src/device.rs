@@ -441,6 +441,22 @@ impl ExportId {
     /// cells the hardware would have lost.
     pub const BATTERY_RAM: ExportId = ExportId(28);
 
+    /// The bit-band alias windows a core decodes: which addresses it turns
+    /// into single bits of other addresses before the bus is reached.
+    /// Transported as [`Export::Opaque`] carrying
+    /// [`BitBands`](crate::bitband::BitBands), which is plain data.
+    ///
+    /// Published by a core that has the windows — an ARM M-profile part with
+    /// bit-banding is the case it exists for — and by nothing else, so the
+    /// absence of an answer is the answer "no alias here". Read by a
+    /// debugger stub or a monitor, which hold a `dyn Device` and name no CPU
+    /// family ([`BitBands::of`](crate::bitband::BitBands::of)): a core
+    /// reports an access through an alias at the alias address, and a
+    /// watchpoint on the byte behind it has to be armed on, and reported
+    /// back from, the alias words. [`core::bitband`](crate::bitband) states
+    /// the semantics.
+    pub const BIT_BAND: ExportId = ExportId(29);
+
     /// The name this id is known by, for an error message.
     ///
     /// `None` for an id nothing in this crate defines, which an embedder's own
@@ -473,6 +489,7 @@ impl ExportId {
             ExportId::NATIVE_CODE => Some("native code hook"),
             ExportId::BUS_BRIDGE => Some("bus bridge"),
             ExportId::BATTERY_RAM => Some("battery-backed RAM"),
+            ExportId::BIT_BAND => Some("bit-band alias windows"),
             _ => None,
         }
     }

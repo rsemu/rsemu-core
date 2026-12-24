@@ -22,6 +22,7 @@
 //! | `device` | the device trait, lifecycle, composition (§4.4) |
 //! | [`debug`] | register maps a debugger reads a core through, and their target descriptions |
 //! | [`dt`] | device trees: the FDT format, and the seams a device describes itself to a board's tree generator through |
+//! | [`bitband`] | the bit-band alias windows a core decodes, as a debugger asks for them |
 //! | [`entropy`] | the per-device meter of how much randomness a source has produced |
 //! | [`nvram`] | battery-backed RAM, as a front end reaches it to keep it between runs |
 //! | `props` | dynamic property values and typed extraction (§4.4) |
@@ -73,6 +74,7 @@ pub mod dev {
     pub mod medium;
 }
 
+pub mod bitband;
 pub mod clock;
 pub mod debug;
 pub mod device;
@@ -96,6 +98,7 @@ pub mod trace;
 pub mod value;
 pub mod wire;
 
+pub use bitband::{BitBandWindow, BitBands};
 pub use device::{Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind};
 pub use entropy::{EntropyMeter, EntropyReading};
 pub use error::{BusError, Error, Result};

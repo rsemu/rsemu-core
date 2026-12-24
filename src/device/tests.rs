@@ -173,9 +173,53 @@ fn a_live_counter_still_answers_as_a_cell() {
     );
 }
 
+#[derive(Debug)]
+struct BitBander(crate::bitband::BitBands);
+
+static BIT_BANDER_CLASS: DeviceClass = DeviceClass {
+    name: "test.bit-bander",
+    version: 1,
+    summary: "publishes bit-band alias windows, for the export tests",
+    properties: &[],
+    construct: |_| Err(crate::Error::State("built by the test".into())),
+};
+
+impl Device for BitBander {
+    fn class(&self) -> &'static DeviceClass {
+        &BIT_BANDER_CLASS
+    }
+    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn reset(&self, _kind: ResetKind) {}
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.0.answer(which)
+    }
+}
+
+#[test]
+fn bit_band_windows_are_asked_for_through_a_dyn_device() {
+    use crate::bitband::{BitBandWindow, BitBands};
+    let windows = BitBands::new(&[
+        BitBandWindow::new(0x2000_0000, 0x2200_0000, 0x10_0000).unwrap(),
+        BitBandWindow::new(0x4000_0000, 0x4200_0000, 0x10_0000).unwrap(),
+    ])
+    .unwrap();
+    let core: Box<dyn Device> = Box::new(BitBander(windows));
+    assert_eq!(BitBands::of(core.as_ref()), Some(windows));
+    assert!(core.export(ExportId::TIMEBASE).is_none());
+    // Every other device says "no alias here" by saying nothing.
+    let other: Box<dyn Device> = Box::new(Publisher {
+        cell: Arc::new(AtomicU64::new(0)),
+    });
+    assert_eq!(BitBands::of(other.as_ref()), None);
+}
+
 #[test]
 fn export_ids_name_themselves_for_an_error_message() {
     assert_eq!(ExportId::TIMEBASE.to_string(), "timebase");
+    assert_eq!(ExportId::BIT_BAND.to_string(), "bit-band alias windows");
+    assert_eq!(ExportId::BIT_BAND, ExportId(29));
     assert_eq!(ExportId(0x8001).to_string(), "export #32769");
     assert_eq!(ExportId(0x8001).name(), None);
     assert_eq!(
