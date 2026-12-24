@@ -850,7 +850,7 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// [`ExitingCore`](crate::exec::ExitingCore) forwards to its
     /// [`observable_accesses`](crate::exec::ExitingCore::observable_accesses).
     ///
-    /// This and the two methods after it are the route from a machine to the
+    /// This and the four methods after it are the route from a machine to the
     /// [access-watch seam](crate::exec::observe), for the host that holds a
     /// [`Machine`](crate::machine::Machine) and reaches its processors only
     /// as `dyn Device` — a debugger serving read and access watchpoints.
@@ -881,14 +881,55 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// Like [`set_spin_detector`](Device::set_spin_detector), wiring rather
     /// than guest state: it survives [`reset`](Device::reset) and a snapshot
     /// restore, and it is never serialized.
+    ///
+    /// A watch whose [before-set](AccessWatch::before_set) arms a kind
+    /// outside [`access_refuse_kinds`](Device::access_refuse_kinds) is
+    /// refused the same way.
     #[must_use = "a device that cannot observe refuses, and then reports nothing"]
     fn attach_access_watch(&self, watch: Option<AccessWatch>) -> bool {
-        watch.is_none_or(|watch| watch.set().is_empty())
+        watch.is_none_or(|watch| watch.is_empty())
     }
 
-    /// The [`WATCH`](crate::exec::ExitReason::WATCH) exit this device's last
-    /// [`run`](Device::run) call ended on, **clearing it**: the stop an
-    /// observer asked for with
+    /// Which of its guest's memory accesses this device can stop **before**
+    /// while the machine runs it, as it is configured now: the kinds a
+    /// watch's [before-set](AccessWatch::before_set) may arm.
+    ///
+    /// [`AccessKinds::NONE`] — the default — is the answer of everything
+    /// that is not a processor and of a processor that can only report an
+    /// access once it has happened: its stops all have the instruction
+    /// complete. A core that implements
+    /// [`ExitingCore`](crate::exec::ExitingCore) forwards to its
+    /// [`refusable_accesses`](crate::exec::ExitingCore::refusable_accesses),
+    /// whose documentation is the contract. This is the question a host
+    /// asks to choose, per processor, which convention its watchpoints use.
+    fn access_refuse_kinds(&self) -> AccessKinds {
+        AccessKinds::NONE
+    }
+
+    /// Arm or disarm this device's **pass**: one instruction of its guest
+    /// that no observer can refuse an access of —
+    /// [`ExitingCore::set_access_pass`](crate::exec::ExitingCore::set_access_pass)
+    /// for a core the machine runs, with that method's contract and return
+    /// value. How a host lets a processor make the access it was stopped
+    /// before ([`ExitReason::WATCH_BEFORE`](crate::exec::ExitReason::WATCH_BEFORE)).
+    ///
+    /// A host goes through
+    /// [`Machine::pass_access_stop`](crate::machine::Machine::pass_access_stop).
+    /// The default has nothing to arm: `false` for `true`, `true` for
+    /// `false`.
+    ///
+    /// Neither guest state nor wiring: never serialized, untouched by a
+    /// watch being attached or detached, and disarmed by
+    /// [`reset`](Device::reset) and by [`load`](Device::load).
+    #[must_use = "a device that cannot refuse an access has no pass to arm"]
+    fn arm_access_pass(&self, armed: bool) -> bool {
+        !armed
+    }
+
+    /// The [`WATCH`](crate::exec::ExitReason::WATCH) or
+    /// [`WATCH_BEFORE`](crate::exec::ExitReason::WATCH_BEFORE) exit this
+    /// device's last [`run`](Device::run) call ended on, **clearing it**:
+    /// the stop an observer asked for with
     /// [`Verdict::Stop`](crate::exec::observe::Verdict::Stop).
     ///
     /// [`ExitingCore::run_to_exit`](crate::exec::ExitingCore::run_to_exit)
@@ -899,7 +940,10 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// keeps the exit for this method, ends its turn at that instruction
     /// ([`TickCursor::end_turn`]) and returns. The exit is the one
     /// `run_to_exit` would have returned: [`Exit::pc`] names the instruction,
-    /// which is complete, and the core stands wherever it left it.
+    /// which is complete, and the core stands wherever it left it — or,
+    /// for `WATCH_BEFORE`, which has not made the access it names, and the
+    /// core stands on it, its turn ended on the boundary before
+    /// ([`TickCursor::end_turn_before`]).
     ///
     /// A stop nobody takes is replaced by the next. Neither guest state nor
     /// configuration: not serialized, and a stop still held when the watch

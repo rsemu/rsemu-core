@@ -2072,7 +2072,8 @@ fn input_posted_after_a_declined_round_lands_on_the_frontier() {
 // -----------------------------------------------------------------
 
 use crate::exec::observe::{
-    AccessKinds, AccessObserver, AccessWatch, MemAccess, MemAccessKind, Verdict, WatchSet,
+    AccessKinds, AccessObserver, AccessWatch, MemAccess, MemAccessKind, PendingAccess, Verdict,
+    WatchSet,
 };
 use crate::exec::{Access, Exit, ExitReason};
 use crate::machine::AccessStop;
@@ -2089,6 +2090,11 @@ struct WatchedCpu {
     watch: Mutex<Option<AccessWatch>>,
     stop: Mutex<Option<Exit>>,
     cursor: Mutex<Option<TickCursor>>,
+    /// Whether this core can stop before a store. `false` is a core
+    /// written before the before-set existed: it never looks at one.
+    refuses: bool,
+    /// The pass: the next instruction is not offered to `before`.
+    pass: crate::sync::AtomicBool,
 }
 
 impl Device for WatchedCpu {
@@ -2099,14 +2105,17 @@ impl Device for WatchedCpu {
         Ok(())
     }
     fn reset(&self, _kind: ResetKind) {
-        // Guest state only: the watch and a stop it asked for stay.
+        // Guest state only: the watch and a stop it asked for stay. The
+        // pass goes: the instruction it was armed for is gone.
         self.pc.store(0, Relaxed);
+        self.pass.store(false, Relaxed);
     }
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         w.write_u64(self.pc.load(Relaxed))
     }
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
         self.pc.store(r.read_u64()?, Relaxed);
+        self.pass.store(false, Relaxed);
         Ok(())
     }
     fn is_runnable(&self) -> bool {
@@ -2123,8 +2132,29 @@ impl Device for WatchedCpu {
         let mut used = 0;
         while used < budget.ticks {
             let access = MemAccess::scalar(MemAccessKind::Store, pc, pc, 1, pc & 0xff);
+            // Offered before it is made, unless this instruction has a
+            // pass. Refused: keep the exit, end the turn on the boundary
+            // *before* the instruction, and charge nothing for it.
+            if self.refuses
+                && !self.pass.load(Relaxed)
+                && let Some(watch) = &watch
+                && watch.offer(&PendingAccess::of(&access)).is_stop()
+            {
+                *self.stop.lock() = Some(
+                    Exit::new(ExitReason::WATCH_BEFORE, pc, 1)
+                        .with_detail(u64::from(access.width()))
+                        .with_access(access.address(), access.kind().access()),
+                );
+                let cursor = self.cursor.lock().clone();
+                if let Some(cursor) = cursor {
+                    let _ = cursor.end_turn_before(pc);
+                }
+                break;
+            }
             pc += 1;
             used += 1;
+            // Retired: a pass is spent by exactly this.
+            self.pass.store(false, Relaxed);
             let verdict = watch
                 .as_ref()
                 .map_or(Verdict::Continue, |watch| watch.report(&access));
@@ -2152,15 +2182,45 @@ impl Device for WatchedCpu {
         AccessKinds::STORE
     }
     fn attach_access_watch(&self, watch: Option<AccessWatch>) -> bool {
-        let watch = watch.filter(|watch| !watch.set().is_empty());
-        if watch
-            .as_ref()
-            .is_some_and(|watch| !AccessKinds::STORE.contains(watch.set().kinds()))
-        {
+        if !self.refuses {
+            // The core as it was written before the before-set existed,
+            // unchanged: it asks about the one set it knows.
+            let watch = watch.filter(|watch| !watch.set().is_empty());
+            if watch
+                .as_ref()
+                .is_some_and(|watch| !AccessKinds::STORE.contains(watch.set().kinds()))
+            {
+                *self.watch.lock() = None;
+                return false;
+            }
+            *self.watch.lock() = watch;
+            return true;
+        }
+        let watch = watch.filter(|watch| !watch.is_empty());
+        if watch.as_ref().is_some_and(|watch| {
+            !AccessKinds::STORE.contains(watch.set().kinds())
+                || !self
+                    .access_refuse_kinds()
+                    .contains(watch.before_set().kinds())
+        }) {
             *self.watch.lock() = None;
             return false;
         }
         *self.watch.lock() = watch;
+        true
+    }
+    fn access_refuse_kinds(&self) -> AccessKinds {
+        if self.refuses {
+            AccessKinds::STORE
+        } else {
+            AccessKinds::NONE
+        }
+    }
+    fn arm_access_pass(&self, armed: bool) -> bool {
+        if !self.refuses {
+            return !armed;
+        }
+        self.pass.store(armed, Relaxed);
         true
     }
     fn take_access_stop(&self) -> Option<Exit> {
@@ -2178,11 +2238,13 @@ static WATCHED_CLASS: DeviceClass = DeviceClass {
     construct: |_| Ok(Box::<WatchedCpu>::default()),
 };
 
-/// Stops the core on a store to one of `at`, and keeps what it was shown.
+/// Stops the core on a store to one of `at` — after it, and before it if a
+/// before-set offers it — and keeps what it was shown.
 #[derive(Debug, Default)]
 struct StopOn {
     at: Vec<u64>,
     seen: Mutex<Vec<MemAccess>>,
+    offered: Mutex<Vec<PendingAccess>>,
 }
 
 impl AccessObserver for StopOn {
@@ -2194,11 +2256,25 @@ impl AccessObserver for StopOn {
             Verdict::Continue
         }
     }
+    fn before(&self, access: &PendingAccess) -> Verdict {
+        self.offered.lock().push(*access);
+        if self.at.contains(&access.address()) {
+            Verdict::Stop
+        } else {
+            Verdict::Continue
+        }
+    }
 }
 
 /// Two watchable cores, `a` then `b`, each at 250 kHz, and a 1 ms quantum:
 /// 250 instructions a round.
 fn watched(extra: &str) -> Machine {
+    watched_cores(extra, true)
+}
+
+/// [`watched`], with cores that can stop before a store (`refuses`) or
+/// cores written before that was possible.
+fn watched_cores(extra: &str, refuses: bool) -> Machine {
     let source = alloc::format!(
         r#"
 machine "w" {{
@@ -2212,8 +2288,12 @@ machine "w" {{
     );
     let mut classes = registry();
     classes.add(&WATCHED_CLASS).unwrap();
-    let options = BuildOptions::new()
-        .with_bindings(bindings().with("test.watched", |_| Ok(Arc::new(WatchedCpu::default()))));
+    let options = BuildOptions::new().with_bindings(bindings().with("test.watched", move |_| {
+        Ok(Arc::new(WatchedCpu {
+            refuses,
+            ..WatchedCpu::default()
+        }))
+    }));
     match build("w.machine", &source, &classes, &options) {
         Ok(m) => m,
         Err(e) => panic!("{e}"),
@@ -2229,7 +2309,7 @@ fn watch_stores(
 ) -> Arc<StopOn> {
     let observer = Arc::new(StopOn {
         at: at.to_vec(),
-        seen: Mutex::new(Vec::new()),
+        ..StopOn::default()
     });
     let mut set = WatchSet::new();
     set.watch(AccessKinds::STORE, range);
@@ -2447,7 +2527,7 @@ fn a_watch_attached_behind_the_machines_back_stops_the_core_and_not_the_run() {
     let device = Arc::clone(machine.devices()[a].device());
     let observer: Arc<dyn AccessObserver> = Arc::new(StopOn {
         at: alloc::vec![100],
-        seen: Mutex::new(Vec::new()),
+        ..StopOn::default()
     });
     assert!(
         device.attach_access_watch(Some(AccessWatch::everything(AccessKinds::STORE, observer)))
@@ -2473,6 +2553,308 @@ fn a_stop_in_a_parallel_round_holds_the_core_and_lets_the_round_run_out() {
     assert_eq!(instructions(&machine, "b"), 250);
     // What it did not execute is made up by the round it is next run in.
     machine.run_quantum().expect("resumes");
+    assert_eq!(instructions(&machine, "a"), 500);
+    assert_eq!(instructions(&machine, "b"), 500);
+}
+
+// -----------------------------------------------------------------
+// stopping before the access (`exec::observe`, "Stopping before an access")
+// -----------------------------------------------------------------
+
+/// Arm the before-set of the device at `path` over `range`, refusing the
+/// stores to `at`; and the set over `seen`, stopping on nothing.
+fn refuse_stores(
+    machine: &mut Machine,
+    path: &str,
+    range: ::core::ops::Range<u64>,
+    seen: ::core::ops::Range<u64>,
+    at: &[u64],
+) -> Arc<Refuser> {
+    let observer = Arc::new(Refuser(StopOn {
+        at: at.to_vec(),
+        ..StopOn::default()
+    }));
+    let (mut set, mut before) = (WatchSet::new(), WatchSet::new());
+    set.watch(AccessKinds::STORE, seen);
+    before.watch(AccessKinds::STORE, range);
+    let index = machine.device_index(path).expect("the device");
+    let watch = AccessWatch::new(set, observer.clone()).with_before_set(before);
+    assert!(machine.attach_access_watch(index, Some(watch)));
+    observer
+}
+
+/// Refuses in `before` what [`StopOn`] lists and stops on nothing after
+/// the fact, so one observer can be armed with both sets.
+#[derive(Debug)]
+struct Refuser(StopOn);
+
+impl AccessObserver for Refuser {
+    fn access(&self, access: &MemAccess) -> Verdict {
+        self.0.seen.lock().push(*access);
+        Verdict::Continue
+    }
+    fn before(&self, access: &PendingAccess) -> Verdict {
+        self.0.before(access)
+    }
+}
+
+impl Refuser {
+    fn offered(&self) -> Vec<u64> {
+        let offered = self.0.offered.lock();
+        offered.iter().map(PendingAccess::address).collect()
+    }
+    fn seen(&self) -> Vec<u64> {
+        self.0.seen.lock().iter().map(MemAccess::address).collect()
+    }
+}
+
+fn the_refusal(device: usize, pc: u64) -> AccessStop {
+    AccessStop {
+        device,
+        exit: Exit::new(ExitReason::WATCH_BEFORE, pc, 1)
+            .with_detail(1)
+            .with_access(pc, Access::Write),
+    }
+}
+
+fn tick_of(machine: &Machine, path: &str, tick: u64) -> crate::clock::GlobalTime {
+    let domain = machine.device(path).unwrap().domain().unwrap();
+    machine.clocks().global_time_of_tick(domain, tick).unwrap()
+}
+
+#[test]
+fn a_refused_access_ends_the_run_on_the_boundary_before_the_instruction() {
+    let mut machine = watched("");
+    let a = machine.device_index("a").unwrap();
+    assert_eq!(
+        machine.devices()[a].device().access_refuse_kinds(),
+        AccessKinds::STORE
+    );
+    let observer = refuse_stores(&mut machine, "a", 90..110, 0..1000, &[100]);
+
+    machine
+        .run_for(a_millisecond().saturating_add(a_millisecond()))
+        .expect("runs");
+    let stops = machine.take_access_stops();
+    assert_eq!(stops, [the_refusal(a, 100)]);
+    assert!(stops[0].is_before());
+    // A hundred instructions retired, and the hundred-and-first — the one
+    // at 100 — not: the store was offered and never made.
+    assert_eq!(instructions(&machine, "a"), 100);
+    assert_eq!(machine.now(), tick_of(&machine, "a", 100));
+    assert_eq!(instructions(&machine, "b"), 100);
+    assert_eq!(observer.offered(), (90..=100).collect::<Vec<_>>());
+    assert_eq!(observer.seen(), (0..100).collect::<Vec<_>>());
+
+    // Resumed as it stands, it is refused again having executed nothing:
+    // a return, each time, and not a stall.
+    for _ in 0..3 {
+        machine.run_until(a_millisecond()).expect("returns");
+        assert_eq!(machine.take_access_stops(), [the_refusal(a, 100)]);
+        assert_eq!(instructions(&machine, "a"), 100);
+        assert_eq!(machine.now(), tick_of(&machine, "a", 100));
+    }
+    assert_eq!(observer.offered().len(), 11 + 3);
+
+    // With a pass, that one instruction goes through — reported after the
+    // fact, since the set covers it too — and the ones after it are
+    // offered again without the watch having been touched.
+    assert!(machine.pass_access_stop(a, true));
+    machine.run_until(a_millisecond()).expect("resumes");
+    assert!(machine.take_access_stops().is_empty());
+    assert_eq!(machine.now(), a_millisecond());
+    assert_eq!(instructions(&machine, "a"), 250);
+    assert_eq!(instructions(&machine, "b"), 250);
+    assert_eq!(observer.seen(), (0..250).collect::<Vec<_>>());
+    let offered = observer.offered();
+    assert_eq!(offered[14..], (101..110).collect::<Vec<_>>()[..]);
+}
+
+#[test]
+fn report_pass_step_retires_exactly_the_refused_instruction() {
+    let mut machine = watched("");
+    let a = machine.device_index("a").unwrap();
+    let _observer = refuse_stores(&mut machine, "a", 0..1000, 0..0, &[100, 101, 103]);
+    machine.run_for(a_millisecond()).expect("runs");
+    assert_eq!(machine.take_access_stops(), [the_refusal(a, 100)]);
+
+    // A debugger's `stepi` off the watchpoint: pass, one tick.
+    assert!(machine.pass_access_stop(a, true));
+    let next = tick_of(&machine, "a", 101);
+    machine.step_until(next).expect("steps");
+    assert!(machine.take_access_stops().is_empty());
+    assert_eq!(instructions(&machine, "a"), 101);
+    assert_eq!(instructions(&machine, "b"), 101);
+
+    // The pass was for that instruction and no other: the very next one is
+    // refused, on a step...
+    let next = tick_of(&machine, "a", 102);
+    machine.step_until(next).expect("steps");
+    assert_eq!(machine.take_access_stops(), [the_refusal(a, 101)]);
+    assert_eq!(instructions(&machine, "a"), 101);
+    // ...and a continue off it runs to the one after.
+    assert!(machine.pass_access_stop(a, true));
+    machine.run_until(a_millisecond()).expect("continues");
+    assert_eq!(machine.take_access_stops(), [the_refusal(a, 103)]);
+    assert_eq!(instructions(&machine, "a"), 103);
+
+    // A pass can be taken back, and then nothing got through.
+    assert!(machine.pass_access_stop(a, true));
+    assert!(machine.pass_access_stop(a, false));
+    machine.run_until(a_millisecond()).expect("returns");
+    assert_eq!(machine.take_access_stops(), [the_refusal(a, 103)]);
+    assert_eq!(instructions(&machine, "a"), 103);
+}
+
+#[test]
+fn the_instruction_a_run_starts_on_can_be_refused_with_nothing_executed() {
+    let mut machine = watched("");
+    let a = machine.device_index("a").unwrap();
+    let _observer = refuse_stores(&mut machine, "a", 0..1, 0..0, &[0]);
+    machine.run_for(a_millisecond()).expect("returns");
+    assert_eq!(machine.take_access_stops(), [the_refusal(a, 0)]);
+    assert_eq!(machine.now(), crate::clock::GlobalTime::ZERO);
+    assert_eq!(instructions(&machine, "a"), 0);
+    assert_eq!(instructions(&machine, "b"), 0);
+    assert!(machine.pass_access_stop(a, true));
+    machine.run_until(a_millisecond()).expect("resumes");
+    assert!(machine.take_access_stops().is_empty());
+    assert_eq!(instructions(&machine, "a"), 250);
+}
+
+/// The stop is where the guest is, not where a call ended: whole, in
+/// tenths of a millisecond, and a tick at a time.
+#[test]
+fn a_refusal_lands_on_the_same_instruction_however_the_run_is_cut() {
+    let refused = |drive: &dyn Fn(&mut Machine)| {
+        let mut machine = watched("");
+        let _observer = refuse_stores(&mut machine, "b", 0..1000, 0..0, &[137]);
+        let mut stops = Vec::new();
+        while stops.is_empty() {
+            drive(&mut machine);
+            stops = machine.take_access_stops();
+        }
+        // The core that stopped is on its instruction, and the machine has
+        // been run to that instant and no further.
+        assert_eq!(instructions(&machine, "b"), 137);
+        assert_eq!(machine.scheduler().reached(), tick_of(&machine, "b", 137));
+        (stops, instructions(&machine, "a"))
+    };
+    let whole = refused(&|machine| machine.run_for(a_millisecond()).expect("runs"));
+    let b = whole.0[0].device;
+    assert_eq!(whole.0, [the_refusal(b, 137)]);
+    // `a` takes its turn first, and had run the round out.
+    assert_eq!(whole.1, 250);
+
+    let slice = crate::clock::GlobalTime::from_nanos(100_000);
+    let sliced = refused(&|machine| machine.run_for(slice).expect("runs"));
+    assert_eq!(sliced, whole);
+
+    // A tick at a time the round is one instruction long, and it closes
+    // where it began. `b` had the first turn of that round, so nothing
+    // executed in it at all and `a` stands on the same instant.
+    let stepped = refused(&|machine| {
+        let next = tick_of(machine, "b", instructions(machine, "b") + 1);
+        machine.step_until(next).expect("steps");
+    });
+    assert_eq!(stepped.0, whole.0);
+    assert_eq!(stepped.1, 137);
+}
+
+#[test]
+fn one_core_stops_before_and_the_other_after_and_each_stop_says_which() {
+    let mut machine = watched("");
+    let (a, b) = (
+        machine.device_index("a").unwrap(),
+        machine.device_index("b").unwrap(),
+    );
+    let _before = refuse_stores(&mut machine, "a", 0..300, 0..0, &[100]);
+    let _after = watch_stores(&mut machine, "b", 0..300, &[40]);
+    machine.run_for(a_millisecond()).expect("runs");
+    let stops = machine.take_access_stops();
+    assert_eq!(stops, [the_refusal(a, 100), the_stop(b, 40)]);
+    assert_eq!(
+        stops.iter().map(AccessStop::is_before).collect::<Vec<_>>(),
+        [true, false]
+    );
+    // `a` is on its instruction, `b` past its own.
+    assert_eq!(instructions(&machine, "a"), 100);
+    assert_eq!(instructions(&machine, "b"), 41);
+}
+
+#[test]
+fn a_core_that_cannot_refuse_is_never_handed_a_before_set() {
+    // Cores written before the before-set existed: they would accept the
+    // watch — its set is empty — and never stop for it.
+    let mut machine = watched_cores("", false);
+    let a = machine.device_index("a").unwrap();
+    let device = Arc::clone(machine.devices()[a].device());
+    assert_eq!(device.access_watch_kinds(), AccessKinds::STORE);
+    assert_eq!(device.access_refuse_kinds(), AccessKinds::NONE);
+    let observer: Arc<dyn AccessObserver> = Arc::new(StopOn::default());
+    let before = AccessWatch::new(WatchSet::new(), observer.clone())
+        .with_before_set(WatchSet::everything(AccessKinds::STORE));
+    assert!(!before.is_empty());
+    assert!(
+        device.attach_access_watch(Some(before.clone())),
+        "it cannot know"
+    );
+    // The machine asks first, refuses, and leaves the core watching nothing.
+    assert!(!machine.attach_access_watch(a, Some(before.clone())));
+    assert!(!machine.pass_access_stop(a, true));
+    assert!(machine.pass_access_stop(a, false));
+    assert!(!machine.pass_access_stop(usize::MAX, true));
+    assert!(!machine.pass_access_stop(usize::MAX, false));
+    machine.run_for(a_millisecond()).expect("runs");
+    assert_eq!(machine.now(), a_millisecond());
+    assert!(machine.take_access_stops().is_empty());
+    assert_eq!(device.take_access_stop(), None);
+
+    // What it can do, it still does: the same watch after the fact.
+    let _after = watch_stores(&mut machine, "a", 0..1000, &[300]);
+    let ms = crate::clock::GlobalTime::from_nanos;
+    machine.run_until(ms(2_000_000)).expect("runs");
+    let stops = machine.take_access_stops();
+    assert_eq!(stops, [the_stop(a, 300)]);
+    assert!(!stops[0].is_before());
+    // A refused before-set takes the watch that was there with it.
+    assert!(!machine.attach_access_watch(a, Some(before)));
+    machine.run_until(ms(3_000_000)).expect("runs");
+    assert!(machine.take_access_stops().is_empty());
+    assert_eq!(instructions(&machine, "a"), 750);
+}
+
+#[test]
+fn a_pass_does_not_outlive_a_reset_or_a_restore() {
+    let mut machine = watched("");
+    let a = machine.device_index("a").unwrap();
+    let _observer = refuse_stores(&mut machine, "a", 0..1000, 0..0, &[0]);
+    let saved = machine.save().expect("saves");
+    assert!(machine.pass_access_stop(a, true));
+    machine.reset(ResetKind::Cold);
+    machine.run_for(a_millisecond()).expect("returns");
+    assert_eq!(machine.take_access_stops(), [the_refusal(a, 0)]);
+    assert!(machine.pass_access_stop(a, true));
+    machine.load(&saved).expect("loads");
+    machine.run_for(a_millisecond()).expect("returns");
+    assert_eq!(machine.take_access_stops(), [the_refusal(a, 0)]);
+    assert_eq!(instructions(&machine, "a"), 0);
+}
+
+#[test]
+fn a_refusal_in_a_parallel_round_holds_the_core_on_its_instruction() {
+    let mut machine = watched("threading parallel");
+    let a = machine.device_index("a").unwrap();
+    let _observer = refuse_stores(&mut machine, "a", 0..1000, 0..0, &[100]);
+    machine.run_for(a_millisecond()).expect("runs");
+    assert_eq!(machine.take_access_stops(), [the_refusal(a, 100)]);
+    // The core is on the instruction; the round could not end there.
+    assert_eq!(machine.now(), a_millisecond());
+    assert_eq!(instructions(&machine, "a"), 100);
+    assert_eq!(instructions(&machine, "b"), 250);
+    assert!(machine.pass_access_stop(a, true));
+    machine.run_quantum().expect("resumes");
+    assert!(machine.take_access_stops().is_empty());
     assert_eq!(instructions(&machine, "a"), 500);
     assert_eq!(instructions(&machine, "b"), 500);
 }

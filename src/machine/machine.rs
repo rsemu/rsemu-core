@@ -444,7 +444,34 @@ pub struct AccessStop {
     /// and the first access the observer stopped on, exactly as
     /// [`ExitingCore::run_to_exit`](crate::exec::ExitingCore::run_to_exit)
     /// would have returned it. The instruction is complete.
+    ///
+    /// Or its [`WATCH_BEFORE`](crate::exec::ExitReason::WATCH_BEFORE) exit,
+    /// for a stop taken ahead of the access: the instruction and the access
+    /// an observer refused, with nothing of that access made and the
+    /// processor still on the instruction.
+    /// [`is_before`](AccessStop::is_before) says which.
     pub exit: Exit,
+}
+
+impl AccessStop {
+    /// Which convention this stop used: `true` when the processor was
+    /// stopped **before** the access
+    /// ([`WATCH_BEFORE`](crate::exec::ExitReason::WATCH_BEFORE)) and stands
+    /// on the instruction, which has not made it; `false` when the
+    /// instruction is complete ([`WATCH`](crate::exec::ExitReason::WATCH))
+    /// and the processor is past it.
+    ///
+    /// A host reports the first with the program counter as it is and
+    /// resumes through
+    /// [`Machine::pass_access_stop`]; it resumes from the second with
+    /// nothing to step over. One processor can produce both, for different
+    /// accesses — an access it [cannot
+    /// refuse](crate::exec::observe::PendingAccess::can_refuse) stops it
+    /// afterwards — so this is asked of each stop and not of the device.
+    #[must_use]
+    pub fn is_before(&self) -> bool {
+        self.exit.reason == crate::exec::ExitReason::WATCH_BEFORE
+    }
 }
 
 /// The parts a realizer hands to [`Machine::assemble`].
@@ -933,40 +960,53 @@ impl Machine {
         self.reset_request.as_ref()
     }
 
+    /// One scheduling round towards `limit` and everything a round's close
+    /// owes: the report dispatched, the stops and the reset request taken.
+    /// The report, and whether a processor stopped for an access watch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Machine::run_quantum`], and a spin the detector was told to
+    /// stop the run for.
+    fn round(&mut self, limit: GlobalTime, stepping: Stepping) -> Result<(QuantumReport, bool)> {
+        self.pump_inputs()?;
+        let report = match stepping {
+            Stepping::Whole => self.sched.run_quantum_until(limit)?,
+            Stepping::Fragment => self.sched.step_quantum_until(limit)?,
+        };
+        // Before the events are dispatched: a handler that reads a lazily
+        // advanced device must see it standing on the instant that fired,
+        // not on the one the previous quantum ended at.
+        self.sched.sync_lazy_devices()?;
+        // As in [`Machine::run_quantum`]: the catch-up above is a boundary
+        // and a clock controller may have just asked for something at it.
+        self.sched.apply_clock_requests()?;
+        self.dispatch(&report)?;
+        // The scheduler channel's only hook (`core::trace`). It returns
+        // before reading the report when nothing is tracing, and is deleted
+        // outright in a build without the `trace` feature, so this loop is
+        // unchanged for everybody who is not asking a question.
+        crate::trace::quantum_report(&report);
+        // The same boundary `run_quantum` honours a board reset at: a run
+        // driven by `run_until`/`run_for` -- the CLI's, a frontend's --
+        // must reboot when the board says so too.
+        // A processor an observer stopped has ended its turn, and with
+        // it the round: taken here, before a reset the same round asked
+        // for can run over the core that stopped.
+        let stopped = self.collect_access_stops();
+        self.take_reset_request();
+        // Budget mode. One `Option` test per round when nothing is armed,
+        // which is the same price the recorder already pays.
+        if let Some(stuck) = self.spin_stop() {
+            return Err(stuck);
+        }
+        Ok((report, stopped))
+    }
+
     fn advance_to(&mut self, deadline: GlobalTime, stepping: Stepping) -> Result<()> {
         while self.sched.now() < deadline {
             let before = (self.sched.now(), self.sched.reached());
-            self.pump_inputs()?;
-            let report = match stepping {
-                Stepping::Whole => self.sched.run_quantum_until(deadline)?,
-                Stepping::Fragment => self.sched.step_quantum_until(deadline)?,
-            };
-            // Before the events are dispatched: a handler that reads a lazily
-            // advanced device must see it standing on the instant that fired,
-            // not on the one the previous quantum ended at.
-            self.sched.sync_lazy_devices()?;
-            // As in [`Machine::run_quantum`]: the catch-up above is a boundary
-            // and a clock controller may have just asked for something at it.
-            self.sched.apply_clock_requests()?;
-            self.dispatch(&report)?;
-            // The scheduler channel's only hook (`core::trace`). It returns
-            // before reading the report when nothing is tracing, and is deleted
-            // outright in a build without the `trace` feature, so this loop is
-            // unchanged for everybody who is not asking a question.
-            crate::trace::quantum_report(&report);
-            // The same boundary `run_quantum` honours a board reset at: a run
-            // driven by `run_until`/`run_for` -- the CLI's, a frontend's --
-            // must reboot when the board says so too.
-            // A processor an observer stopped has ended its turn, and with
-            // it the round: taken here, before a reset the same round asked
-            // for can run over the core that stopped.
-            let stopped = self.collect_access_stops();
-            self.take_reset_request();
-            // Budget mode. One `Option` test per round when nothing is armed,
-            // which is the same price the recorder already pays.
-            if let Some(stuck) = self.spin_stop() {
-                return Err(stuck);
-            }
+            let (report, stopped) = self.round(deadline, stepping)?;
             if stopped {
                 // Short of the deadline, and with every device on the
                 // present, as at the bottom of this function: the host is
@@ -1066,6 +1106,31 @@ impl Machine {
     /// but the machine does not look for the stop and its run calls do not
     /// return for it.
     ///
+    /// # Stopping before the access
+    ///
+    /// A watch with a
+    /// [before-set](crate::exec::observe::AccessWatch::before_set) asks for
+    /// the other convention: the processor stops **on** the instruction,
+    /// the access an observer refused not made. Everything above holds with
+    /// "the boundary after the instruction" read as "the boundary before
+    /// it": the stop is an [`AccessStop`] whose
+    /// [`is_before`](AccessStop::is_before) is `true`, and
+    /// [`pass_access_stop`](Machine::pass_access_stop) is how the host lets
+    /// the instruction happen. Such a watch is accepted only by a device
+    /// that says it can refuse every kind the before-set arms
+    /// ([`Device::access_refuse_kinds`]) — asked here, before the device
+    /// sees the watch — and a refusal leaves the device with no watch at
+    /// all. A run call that returns for such a stop may have executed
+    /// nothing, when the refused instruction was the next one, and returns
+    /// again at once if it is resumed with neither a pass nor a change to
+    /// the watch.
+    ///
+    /// Stepped a tick at a time, the round such a stop closes is the one
+    /// tick: the processors whose turn came before the stopped one's have
+    /// executed it and stand one tick on, virtual time and everything else
+    /// stand on the instruction, and the tick the stopped processor is
+    /// then passed through is one instruction of its own.
+    ///
     /// Wiring, like the spin detector: a reset does not detach a watch, a
     /// snapshot does not carry one, and a restore leaves it attached.
     /// Detaching discards a stop the device was still holding.
@@ -1074,8 +1139,24 @@ impl Machine {
         let Some(entry) = self.devices.get(device) else {
             return false;
         };
-        let armed = watch.as_ref().is_some_and(|w| !w.set().is_empty());
-        let accepted = entry.device.attach_access_watch(watch);
+        let armed = watch.as_ref().is_some_and(|w| !w.is_empty());
+        // Asked here and not left to the device: a core written before the
+        // before-set existed does not know to look at it, and would accept
+        // a watch it then never stops for.
+        let refusable = watch.as_ref().is_none_or(|w| {
+            entry
+                .device
+                .access_refuse_kinds()
+                .contains(w.before_set().kinds())
+        });
+        let accepted = if refusable {
+            entry.device.attach_access_watch(watch)
+        } else {
+            // Refused means the device reports nothing, as when it refuses
+            // for itself.
+            let _ = entry.device.attach_access_watch(None);
+            false
+        };
         let slot = self.watched.binary_search(&device);
         match (armed && accepted, slot) {
             (true, Err(at)) => self.watched.insert(at, device),
@@ -1087,6 +1168,33 @@ impl Machine {
             _ => {}
         }
         accepted
+    }
+
+    /// Arm (`true`) or disarm (`false`) the **pass** of the device at index
+    /// `device` of [`Machine::devices`] — [`Device::arm_access_pass`], and
+    /// its return value: whether the request is in force. `false` for
+    /// arming a device that refuses no access, and for an index that names
+    /// no device.
+    ///
+    /// This is how a host resumes a processor it was handed an
+    /// [`AccessStop`] for with [`is_before`](AccessStop::is_before) set.
+    /// The next instruction that processor retires is one no observer can
+    /// refuse an access of, so the access it was stopped ahead of is made;
+    /// the pass is then spent and the watch, never touched, covers the
+    /// instruction after. A client's single step is `pass_access_stop`
+    /// and one [`step_until`](Machine::step_until) of a tick; its continue
+    /// is `pass_access_stop` and [`run_until`](Machine::run_until).
+    /// [`exec::observe`](crate::exec::observe#letting-the-instruction-through)
+    /// says exactly what spends a pass and what does not.
+    ///
+    /// The processor's accesses are still reported after the fact while it
+    /// passes, so a watch that arms both of its sets over one address hears
+    /// of the access twice: refused, and then — let through — made.
+    #[must_use = "a device that cannot refuse an access has no pass to arm"]
+    pub fn pass_access_stop(&mut self, device: usize, armed: bool) -> bool {
+        self.devices
+            .get(device)
+            .is_some_and(|entry| entry.device.arm_access_pass(armed))
     }
 
     /// The processors an observer has stopped since this was last called,

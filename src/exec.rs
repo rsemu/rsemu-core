@@ -48,6 +48,7 @@
 //! | [`BREAKPOINT`](ExitReason::BREAKPOINT) | *at* the instruction | a debugger reports the address it stopped on |
 //! | [`FAULT`](ExitReason::FAULT) | *at* the instruction | map the missing page, resume, and the access happens |
 //! | [`WATCH`](ExitReason::WATCH) | *after* the instruction | the access an observer stopped on has happened |
+//! | [`WATCH_BEFORE`](ExitReason::WATCH_BEFORE) | *at* the instruction | the access an observer refused has not been made |
 //!
 //! Leaving a syscall's program counter *past* the instruction is a deliberate
 //! choice and the opposite of the obvious one. It makes **resuming**
@@ -68,7 +69,11 @@
 //! consumer attaches with [`ExitingCore::set_access_watch`]. It is opt-in, a
 //! core that cannot do it says so ([`ExitingCore::observable_accesses`]), and
 //! an observer that wants the core to *stop* on an access gets
-//! [`ExitReason::WATCH`]. A core a [`Machine`](crate::machine::Machine) runs
+//! [`ExitReason::WATCH`] — or, where the core can
+//! ([`ExitingCore::refusable_accesses`]) and the watch asks, stops it
+//! *before* the access with [`ExitReason::WATCH_BEFORE`] and lets the
+//! instruction through afterwards with [`ExitingCore::set_access_pass`].
+//! A core a [`Machine`](crate::machine::Machine) runs
 //! is reached through [`Machine::attach_access_watch`] instead, and
 //! [`observe`] says what such a core does to stop.
 //!
@@ -179,6 +184,40 @@ impl ExitReason {
     /// the request — the rule a host-armed breakpoint follows.
     pub const WATCH: ExitReason = ExitReason(8);
 
+    /// An [observer](observe::AccessObserver) **refused** a memory access
+    /// the core was about to make
+    /// ([`observe::Verdict::Stop`] from
+    /// [`AccessObserver::before`](observe::AccessObserver::before)).
+    ///
+    /// The counterpart of [`WATCH`](ExitReason::WATCH) with the stop taken
+    /// ahead of the access instead of after the instruction: the access has
+    /// **not** been made, the instruction is abandoned as for a fault the
+    /// core does not deliver, and the core's program counter is *at* the
+    /// instruction — [`ExitingCore::pc`] equals [`Exit::pc`], which
+    /// [`Exit::resume_pc`] also answers. [`Exit::len`] is the instruction's
+    /// length, [`Exit::address`] and [`Exit::access`] name the refused
+    /// access and [`Exit::detail`] is its width in bytes.
+    ///
+    /// Resumed as it is, the core is refused again on the same instruction;
+    /// [`ExitingCore::set_access_pass`] lets that one instruction through.
+    /// [`observe`](observe#stopping-before-an-access) is the contract.
+    ///
+    /// Raised only by a core that names a kind in
+    /// [`ExitingCore::refusable_accesses`], and only for a watch with a
+    /// [before-set](observe::AccessWatch::before_set). Like `WATCH`, **the
+    /// exit mask is not consulted**.
+    pub const WATCH_BEFORE: ExitReason = ExitReason(9);
+
+    /// Whether this is one of the two stops an access watch asks for —
+    /// [`WATCH`](ExitReason::WATCH) or
+    /// [`WATCH_BEFORE`](ExitReason::WATCH_BEFORE): the exits a core the
+    /// machine runs keeps for
+    /// [`Device::take_access_stop`](crate::device::Device::take_access_stop).
+    #[must_use]
+    pub const fn is_access_stop(self) -> bool {
+        self.0 == ExitReason::WATCH.0 || self.0 == ExitReason::WATCH_BEFORE.0
+    }
+
     /// Whether this reason can be named in an [`ExitMask`].
     #[must_use]
     pub const fn is_maskable(self) -> bool {
@@ -199,6 +238,7 @@ impl ExitReason {
             6 => Some("shutdown"),
             7 => Some("internal"),
             8 => Some("watch"),
+            9 => Some("watch-before"),
             _ => None,
         }
     }
@@ -531,14 +571,84 @@ pub trait ExitingCore: Send + Sync + ::core::fmt::Debug {
     ///
     /// Configuration, like the exit mask: a reset does not detach it and a
     /// snapshot does not carry it.
+    ///
+    /// A watch may also carry a
+    /// [before-set](observe::AccessWatch::before_set). The same rule holds
+    /// for it against
+    /// [`refusable_accesses`](ExitingCore::refusable_accesses): a core that
+    /// implements this method refuses a watch whose before-set arms a kind
+    /// it cannot stop ahead of, and a watch is empty only when both of its
+    /// sets are ([`AccessWatch::is_empty`]).
     #[must_use = "a core that cannot observe refuses, and then reports nothing"]
     fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
-        watch.is_none_or(|watch| watch.set().is_empty())
+        watch.is_none_or(|watch| watch.is_empty())
     }
 
     /// The watch attached now, if any.
     fn access_watch(&self) -> Option<AccessWatch> {
         None
+    }
+
+    /// Which of the guest's memory accesses this core can stop **before**
+    /// — refuse — when an [observer](observe::AccessObserver) asks, as it is
+    /// configured now: the kinds a watch's
+    /// [before-set](observe::AccessWatch::before_set) may arm.
+    ///
+    /// [`AccessKinds::NONE`] — the default, and the answer of every core
+    /// that reports accesses only after the fact — means the core has the
+    /// trap convention and no other: it never raises
+    /// [`ExitReason::WATCH_BEFORE`], and
+    /// [`set_access_watch`](ExitingCore::set_access_watch) refuses a watch
+    /// whose before-set arms anything. A consumer **asks before arming a
+    /// before-set**: a core written before the before-set existed answers
+    /// `NONE` here and does not know to refuse one.
+    ///
+    /// Independent of
+    /// [`observable_accesses`](ExitingCore::observable_accesses), and like
+    /// it the answer covers the engine: a core that can only abandon an
+    /// instruction while interpreting interprets while a before-set is
+    /// attached, and says yes, or says no. A kind named here obliges the
+    /// core to the whole of
+    /// [`observe`'s contract](observe#stopping-before-an-access),
+    /// [`set_access_pass`](ExitingCore::set_access_pass) included.
+    fn refusable_accesses(&self) -> AccessKinds {
+        AccessKinds::NONE
+    }
+
+    /// Arm (`true`) or disarm (`false`) the **pass**: while it is armed the
+    /// core refuses no access, and the core disarms it itself when it next
+    /// retires an instruction. How a consumer steps off an instruction it
+    /// was stopped on with [`ExitReason::WATCH_BEFORE`]: arm, run, and the
+    /// watch is in force again from the instruction after.
+    ///
+    /// Returns whether the request is now in force. The default — a core
+    /// that refuses nothing — has no pass to arm and answers `false` to
+    /// `true`; disarming always succeeds.
+    ///
+    /// Precisely, as [`observe`](observe#letting-the-instruction-through)
+    /// has it: an armed pass suspends
+    /// [`AccessObserver::before`](observe::AccessObserver::before) for
+    /// every access that could be refused, and nothing else — accesses are
+    /// still reported after the fact and an observer's stop on one is still
+    /// honoured. It is spent by the next instruction the core retires (one
+    /// iteration, of a repeated string instruction) or the next exception
+    /// or interrupt it delivers inside the guest, whichever comes first,
+    /// and **not** by an exit that leaves the core on the same instruction
+    /// with nothing retired — a fault, a breakpoint, a budget that ran out.
+    /// Arming it twice is arming it once.
+    ///
+    /// Not guest state and not configuration: no snapshot carries it,
+    /// attaching or detaching a watch leaves it alone, and a reset or a
+    /// snapshot load disarms it.
+    #[must_use = "a core that cannot refuse an access has no pass to arm"]
+    fn set_access_pass(&self, armed: bool) -> bool {
+        !armed
+    }
+
+    /// Whether a [pass](ExitingCore::set_access_pass) is armed: `true` from
+    /// arming it until the core spends it.
+    fn access_pass(&self) -> bool {
+        false
     }
 }
 

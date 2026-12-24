@@ -2231,6 +2231,50 @@ impl TickCursor {
         true
     }
 
+    /// End **this runnable's own turn** at `now`, the tick of an instruction
+    /// it has **not executed**: [`TickCursor::end_turn`], for a core that
+    /// stops *before* an instruction instead of after one — a core whose
+    /// memory-access observer refused an access and that abandoned the
+    /// instruction
+    /// ([`ExitReason::WATCH_BEFORE`](crate::exec::ExitReason::WATCH_BEFORE)).
+    ///
+    /// The one difference is the turn that has consumed nothing. `end_turn`
+    /// never ends a turn on the tick its call began on — the instruction it
+    /// is called after has always moved the runnable on, and a round of no
+    /// length is not something any other request may cause. A refused
+    /// instruction may well be the first of the call, and the round has to
+    /// close *there*: left to run out, every other runnable would execute
+    /// on past an instruction the stopped core is still standing on, and a
+    /// debugger stepping a tick at a time would find its core a tick behind
+    /// the clock and owed two instructions by the step after. So this ends
+    /// the turn at `now` exactly, and a round that ends where it began is
+    /// what the caller asked for: nothing executes after it, virtual time
+    /// does not move, and the machine hands the stop out
+    /// ([`Machine::take_access_stops`](crate::machine::Machine::take_access_stops)).
+    ///
+    /// `now` is the runnable's own position — the boundary before the
+    /// abandoned instruction. The core executes nothing more in the call
+    /// and reports the ticks up to `now`, which may be none.
+    ///
+    /// Returns what [`TickCursor::end_turn`] returns, on the same
+    /// conditions, and costs what it costs. A runnable that had already
+    /// taken its turn in the round stands where the round was planned to
+    /// end, as it does there.
+    #[cold]
+    pub fn end_turn_before(&self, now: u64) -> bool {
+        if !self.yield_turn() {
+            return false;
+        }
+        self.inner
+            .turns
+            .yield_exact
+            .store(true, AtomicOrdering::Relaxed);
+        if let Some(stops) = self.stops() {
+            let _ = stops.settle_touched(now);
+        }
+        true
+    }
+
     /// [`TickCursor::yield_turn`], for a clock change this runnable has just
     /// asked for ([`ClockControl::ending_turns`]): the instant its turn ends
     /// at is also the one the change is applied at.
@@ -2759,6 +2803,15 @@ impl StopView {
         if at < self.limit { at } else { u64::MAX }
     }
 
+    /// The tick a turn told to end *before the instruction at* `now` stops
+    /// at: `now` itself, the tick the call began on included
+    /// ([`TickCursor::end_turn_before`]), and `u64::MAX` at or past the
+    /// budget's end.
+    fn exactly(&self, now: u64) -> u64 {
+        let at = now.max(self.base_cursor);
+        if at < self.limit { at } else { u64::MAX }
+    }
+
     /// Look at one touched slot: lower `stop` to where its next event falls
     /// in the runnable's ticks, if that is inside the budget.
     fn look(&self, index: usize, now: u64, stop: &mut u64) {
@@ -2850,7 +2903,15 @@ impl Stops {
             // change.
             if self.turns.yield_now.load(AtomicOrdering::Relaxed) {
                 self.turns.yield_now.store(false, AtomicOrdering::Relaxed);
-                stop = stop.min(view.here(now));
+                // A turn that ends before an instruction it did not
+                // execute may end where it began
+                // ([`TickCursor::end_turn_before`]); no other may.
+                let at = if self.turns.yield_exact.swap(false, AtomicOrdering::Relaxed) {
+                    view.exactly(now)
+                } else {
+                    view.here(now)
+                };
+                stop = stop.min(at);
                 // The instruction that asked for a clock change ends here,
                 // and this is the instant the change belongs to — even when
                 // the budget ends inside that instruction and the round
@@ -2949,6 +3010,9 @@ struct Turns {
     can_yield: AtomicBool,
     /// It has been told to, and has not yet looked.
     yield_now: AtomicBool,
+    /// That request came from [`TickCursor::end_turn_before`]: the turn
+    /// ends on the tick it names even if that is the tick it began on.
+    yield_exact: AtomicBool,
     /// Some runnable was told to during this round. The round then ends
     /// where that one stopped, and nothing later moves it in again on an
     /// input's account: inputs held after this are let go at the same close.
@@ -7694,6 +7758,7 @@ impl Scheduler {
             if stops {
                 self.turns.can_yield.store(false, AtomicOrdering::Relaxed);
                 self.turns.yield_now.store(false, AtomicOrdering::Relaxed);
+                self.turns.yield_exact.store(false, AtomicOrdering::Relaxed);
                 self.turns.clock_asked.store(false, AtomicOrdering::Relaxed);
             }
             let clock_at = self.turns.clock_at.swap(0, AtomicOrdering::Relaxed);

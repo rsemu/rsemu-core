@@ -22,7 +22,9 @@
 //! [`Verdict::Stop`], and the core leaves with
 //! [`ExitReason::WATCH`](super::ExitReason::WATCH) once the instruction is
 //! complete; one that only records answers [`Verdict::Continue`] and the
-//! guest never notices.
+//! guest never notices. A watch can also ask to be consulted *before* an
+//! access, and stop the core with the access not made: see [Stopping before
+//! an access](#stopping-before-an-access).
 //!
 //! ```
 //! use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch, WatchSet};
@@ -125,11 +127,206 @@
 //! access the guest did not make. A lock the observer takes is a
 //! [leaf](crate::sync::LockRank::LEAF). An observer never changes what the
 //! guest computes, so a run with one attached is the run without it, and a
-//! replayed run reports the records it reported the first time.
+//! replayed run reports the records it reported the first time. The same
+//! holds for [`AccessObserver::before`], with one thing added: refusing an
+//! access stops the guest short of it, and whether the guest then ever
+//! makes it is the consumer's decision.
 //!
 //! The watch is *configuration*, like the [exit mask](super::ExitMask): a
 //! reset does not detach it and a snapshot does not carry it, because the
 //! consumer that attached it is the one still there afterwards.
+//!
+//! # Stopping before an access
+//!
+//! Everything above reports an access that has happened, and
+//! [`Verdict::Stop`] from [`AccessObserver::access`] stops the core with the
+//! instruction complete — a *trap*, the convention of an x86 data
+//! breakpoint. Two consumers need the other convention, the stop taken
+//! **in place of** the access with the program counter still on the
+//! instruction: a debugger whose client expects an Arm watchpoint, which is
+//! reported before the instruction takes effect and stepped over by the
+//! client itself; and an embedder that wants to *refuse* an access — a
+//! region it write-protects and decides about one access at a time.
+//!
+//! That is a second, independent set on the same watch, the **before-set**
+//! ([`AccessWatch::with_before_set`]), and a second method on the same
+//! observer, [`AccessObserver::before`]:
+//!
+//! ```
+//! use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch, WatchSet};
+//! use rsemu_core::exec::{ExitReason, ExitingCore};
+//! use rsemu_core::sched::Budget;
+//! use std::sync::Arc;
+//!
+//! /// Run to the first store into `page`, stopping before it is made, and
+//! /// then let that one instruction through.
+//! fn first_store_into(core: &dyn ExitingCore, page: core::ops::Range<u64>) -> Option<u64> {
+//!     if !core.refusable_accesses().contains(AccessKinds::STORE) {
+//!         return None; // this core can only say so afterwards
+//!     }
+//!     let mut before = WatchSet::new();
+//!     before.watch(AccessKinds::STORE, page);
+//!     // `AccessLog` keeps the default `before`, which refuses everything
+//!     // the before-set covers.
+//!     let watch = AccessWatch::new(WatchSet::new(), Arc::new(AccessLog::new()));
+//!     assert!(core.set_access_watch(Some(watch.with_before_set(before))));
+//!     loop {
+//!         match core.run_to_exit(Budget::of(1_000_000)).exit {
+//!             Some(exit) if exit.reason == ExitReason::WATCH_BEFORE => {
+//!                 assert_eq!(core.pc(), exit.pc); // nothing of it has happened
+//!                 assert!(core.set_access_pass(true)); // let this one through
+//!                 return Some(exit.address);
+//!             }
+//!             Some(_) => return None,
+//!             None => {}
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! ## The two sets
+//!
+//! | | the set ([`AccessWatch::set`]) | the before-set ([`AccessWatch::before_set`]) |
+//! | --- | --- | --- |
+//! | the observer is called | after the access, [`access`](AccessObserver::access) | before it, [`before`](AccessObserver::before) |
+//! | with | a [`MemAccess`] | a [`PendingAccess`] — a load has no bytes yet |
+//! | [`Verdict::Stop`] means | finish the instruction, then stop | do not make the access; stop now |
+//! | the exit | [`WATCH`], core past the instruction | [`WATCH_BEFORE`], core on the instruction |
+//! | a core says it can with | [`observable_accesses`] | [`refusable_accesses`] |
+//!
+//! The choice is per address and per kind, because each set is a
+//! [`WatchSet`] of its own, and **both may cover the same access**: it is
+//! then offered to `before`, and — if it is let through — made, and reported
+//! to `access` like any other. A watch built by [`AccessWatch::new`] has an
+//! empty before-set and behaves exactly as it always did.
+//!
+//! ## What a core does with the before-set
+//!
+//! * **An access is offered at the moment the core would make it**, and
+//!   only if it would: every check the core makes before it moves a byte —
+//!   translation, permission, alignment, a segment limit — has passed, and
+//!   a conditional store that is not going to write (a failed
+//!   store-exclusive, a compare-and-exchange that did not match) is not
+//!   offered. An access that faults takes its fault and is never offered.
+//!   So [`PendingAccess::physical`] is known where the core translates, and
+//!   a store's [`bytes`](PendingAccess::bytes) are the bytes it is about to
+//!   write. A load's bytes are not known and the core does not peek: a peek
+//!   at a device register is an access the guest did not make.
+//! * **The offer is one call per record.** What would be one [`MemAccess`]
+//!   is one [`PendingAccess`], with the same instruction address, address,
+//!   physical address and width, in the same order. An access wider than
+//!   [`MemAccess::MAX_WIDTH`] is offered as its consecutive pieces, in
+//!   ascending order, **all of them before any byte of it moves**.
+//! * **A refused access is not made, and the instruction is abandoned** as
+//!   the core abandons one for a synchronous data fault at that access that
+//!   it does not deliver — a data abort, a page fault with
+//!   [`FAULT`](super::ExitReason::FAULT) in the mask. The core leaves with
+//!   [`WATCH_BEFORE`]; its program counter is **on** the instruction
+//!   ([`ExitingCore::pc`] equals [`Exit::pc`](super::Exit::pc)); every
+//!   register is as that fault would leave it, which is restartable by the
+//!   architecture's own rule — no writeback, no flags, no link register;
+//!   and nothing the refused access or any later one of the instruction
+//!   would have done has been done. The attempt costs what the core
+//!   charges an instruction it abandons for that fault — nothing, on a core
+//!   that counts retired instructions — so the core's position in time is
+//!   the boundary before the instruction.
+//! * **Which access the exit names.** The one that was refused: the first
+//!   access of the instruction, in program order, that the before-set
+//!   covers and the observer answered [`Verdict::Stop`] for.
+//!   [`Exit::address`](super::Exit::address),
+//!   [`Exit::access`](super::Exit::access) and
+//!   [`Exit::detail`](super::Exit::detail) (its width) describe it, as they
+//!   do for [`WATCH`]; the whole [`PendingAccess`] went to the observer.
+//! * **Earlier accesses of the same instruction have happened**, exactly as
+//!   they have when the instruction faults part way: a pair's first
+//!   register is in memory when its second is refused, the load of a
+//!   read-modify-write has been made when its store is refused. They were
+//!   reported to [`access`](AccessObserver::access) if the set covers them,
+//!   and the instruction, restarted, makes and reports them again — the
+//!   rule the contract above already has for a fault. A
+//!   [`Verdict::Stop`] one of them drew from `access` is dropped, as it is
+//!   when the instruction ends in a fault: the `WATCH_BEFORE` exit is the
+//!   one the core takes. A **single-access instruction — nearly all of
+//!   them — is refused with nothing changed at all.**
+//! * **A repeated string instruction is refused an iteration at a time.**
+//!   The iterations already made stay made, the count and index registers
+//!   say so, and the program counter is on the instruction — the state the
+//!   architecture leaves when one iteration faults.
+//! * **What cannot be refused is offered anyway, and says so.** The frame an
+//!   exception or interrupt pushes as it is delivered inside the guest is
+//!   not an instruction the core can abandon. Its accesses are offered with
+//!   [`PendingAccess::can_refuse`] `false`; for those `Stop` means *stop as
+//!   soon as you can*, the delivery completes, and the exit is an ordinary
+//!   [`WATCH`] — after the fact, program counter at the handler. Nothing a
+//!   before-set covers goes unseen, and the reason of the exit always says
+//!   which convention a particular stop used. A core marks nothing else
+//!   this way.
+//! * **Determinism.** Whether an access is refused is a function of the
+//!   guest's state at that instruction and of what the observer answers,
+//!   never of where a budget ended or how a run was cut into calls: the
+//!   same run stops before the same instruction, on the same tick, whether
+//!   it is taken whole or a tick at a time.
+//!
+//! ## Letting the instruction through
+//!
+//! Resumed as it stands, the core offers the same access again and is
+//! refused again — having executed nothing, which is the contract and not a
+//! hang: every call returns. A consumer that wants the instruction to
+//! happen arms a **pass**, [`ExitingCore::set_access_pass`]:
+//!
+//! * **One unit, the next one.** While a pass is armed the core offers
+//!   nothing to [`before`](AccessObserver::before) that can be refused. It
+//!   is spent — disarmed by the core — when the core next **retires an
+//!   instruction** (or one iteration of a repeated string instruction), and
+//!   so covers that instruction's every access and nothing after it. The
+//!   next instruction is offered as usual: report, pass, run, and the watch
+//!   is armed again without having been touched.
+//! * **A delivery that comes first takes it.** If what the core does next is
+//!   deliver an interrupt, or the passed instruction raises an exception
+//!   that is delivered inside the guest, the pass is spent by that delivery
+//!   — whose frame is offered regardless, being unrefusable — and the
+//!   instruction, when the handler returns to it, is offered again. A pass
+//!   never reaches an instruction it was not armed for.
+//! * **An exit that leaves the core on the instruction keeps it.** A fault
+//!   that leaves the core (the consumer maps the page and resumes), a
+//!   breakpoint, the end of a budget before the instruction ran: nothing
+//!   retired, the pass is still armed, and the instruction goes through
+//!   when it finally runs.
+//! * **Only refusals are suspended.** [`access`](AccessObserver::access) is
+//!   called for the passed instruction's accesses as for any other, a
+//!   `Stop` from it is honoured, and so is one for an unrefusable access.
+//! * **It is the consumer's, and transient.** [`ExitingCore::access_pass`]
+//!   says whether one is armed; `set_access_pass(false)` takes it back.
+//!   Attaching, replacing or detaching a watch leaves it alone. It is not
+//!   guest state — no snapshot carries it — and a reset or a snapshot load
+//!   **disarms** it, because the instruction it was armed for is gone.
+//!
+//! ## A core that cannot stop early
+//!
+//! [`ExitingCore::refusable_accesses`] is the question, asked as
+//! [`observable_accesses`] is and answering for the core *and its engine as
+//! configured now*. A core that reports stores after the fact and cannot
+//! abandon an instruction says [`AccessKinds::NONE`] — the default, and the
+//! answer of every core written before this section — and a consumer then
+//! uses the trap convention for it, or none. **The answer is binding on the
+//! consumer**: a before-set is armed only for kinds the core named.
+//! [`set_access_watch`] refuses a watch whose before-set arms a kind the
+//! core cannot refuse, as it refuses one whose set arms a kind it cannot
+//! observe; a core older than the before-set does not know to look, which
+//! is why the consumer asks first and why
+//! [`Machine::attach_access_watch`](crate::machine::Machine::attach_access_watch)
+//! asks on its behalf.
+//!
+//! A core may refuse more than it observes or less: the two answers are
+//! independent. An engine has the two honest choices it has for the set —
+//! **decline**, interpreting while a before-set is attached, or **route**,
+//! sending every access a page of the before-set could cover through the
+//! path that offers it — and a translating engine that does neither says
+//! `NONE`. Either way the stop is the interpreter's stop, on the
+//! interpreter's tick. A hardware-accelerated core keeps the default.
+//!
+//! When no before-set is attached the cost is the one test the set already
+//! costs.
 //!
 //! # Stopping a core the machine runs
 //!
@@ -196,6 +393,41 @@
 //! }
 //! ```
 //!
+//! ### Stopping before, inside `Device::run`
+//!
+//! A core that can refuse adds three more forwards —
+//! [`access_refuse_kinds`](crate::device::Device::access_refuse_kinds) to
+//! [`refusable_accesses`](super::ExitingCore::refusable_accesses),
+//! [`arm_access_pass`](crate::device::Device::arm_access_pass) to
+//! [`set_access_pass`](super::ExitingCore::set_access_pass) — and treats a
+//! [`WATCH_BEFORE`] exit in the same place and the same way as a `WATCH`
+//! one, with the one difference the convention makes: **the turn ends on
+//! the boundary before the instruction**, which is where the core stands.
+//! It keeps the exit for `take_access_stop`, calls
+//! [`TickCursor::end_turn_before`](crate::sched::TickCursor::end_turn_before)
+//! — not `end_turn`, which cannot end a turn that consumed nothing — with
+//! its position there, executes nothing more, and reports the ticks
+//! consumed up to, and not including, that instruction: zero, when it was
+//! the first of the call.
+//!
+//! ```text
+//! if let Some(exit) = exit.filter(|exit| exit.reason.is_access_stop()) {
+//!     self.access_stop = Some(exit);                 // for take_access_stop
+//!     if let Some(cursor) = &self.cursor {
+//!         let _ = if exit.reason == ExitReason::WATCH_BEFORE {
+//!             cursor.end_turn_before(self.position()) // on the instruction
+//!         } else {
+//!             cursor.end_turn(self.position())        // past it
+//!         };
+//!     }
+//!     break;
+//! }
+//! ```
+//!
+//! [`Device::reset`](crate::device::Device::reset) and
+//! [`Device::load`](crate::device::Device::load) disarm the pass; neither
+//! touches the watch.
+//!
 //! ## What a machine-level host does
 //!
 //! ```
@@ -237,7 +469,51 @@
 //! says precisely where the rest of the machine stands when the call
 //! returns.
 //!
+//! ### With a before-set
+//!
+//! A host that wants the stop taken before the access asks
+//! [`Device::access_refuse_kinds`](crate::device::Device::access_refuse_kinds)
+//! per processor, arms the before-set where the answer allows and the set
+//! where it does not, and reads the convention of each stop off the stop
+//! itself — [`AccessStop::is_before`](crate::machine::AccessStop::is_before):
+//!
+//! ```
+//! use rsemu_core::clock::GlobalTime;
+//! use rsemu_core::machine::Machine;
+//!
+//! /// Resume after stops were reported: let every processor that was
+//! /// stopped *before* its access make it, then run on.
+//! fn resume_past(
+//!     machine: &mut Machine,
+//!     reported: &[rsemu_core::machine::AccessStop],
+//!     deadline: GlobalTime,
+//! ) -> rsemu_core::Result<()> {
+//!     for stop in reported.iter().filter(|stop| stop.is_before()) {
+//!         // One instruction of that processor goes through unrefused;
+//!         // the watch itself is not touched and is armed again after it.
+//!         assert!(machine.pass_access_stop(stop.device, true));
+//!     }
+//!     machine.run_until(deadline) // or one `step_until`, for a client's step
+//! }
+//! ```
+//!
+//! A processor stopped before its access stands on the boundary **before**
+//! the instruction, with virtual time and the rest of the machine where
+//! [`Machine::attach_access_watch`](crate::machine::Machine::attach_access_watch)
+//! says they are for a stop — that instant, under a deterministic round.
+//! The run call that returns for it may have moved nothing at all, when the
+//! refused instruction was the next one; that is a return, not a stall.
+//!
 //! [`ExitingCore::set_access_watch`]: super::ExitingCore::set_access_watch
+//! [`ExitingCore::refusable_accesses`]: super::ExitingCore::refusable_accesses
+//! [`ExitingCore::set_access_pass`]: super::ExitingCore::set_access_pass
+//! [`ExitingCore::access_pass`]: super::ExitingCore::access_pass
+//! [`ExitingCore::pc`]: super::ExitingCore::pc
+//! [`observable_accesses`]: super::ExitingCore::observable_accesses
+//! [`refusable_accesses`]: super::ExitingCore::refusable_accesses
+//! [`set_access_watch`]: super::ExitingCore::set_access_watch
+//! [`WATCH`]: super::ExitReason::WATCH
+//! [`WATCH_BEFORE`]: super::ExitReason::WATCH_BEFORE
 //! [`ExitingCore::observable_accesses`]: super::ExitingCore::observable_accesses
 //! [`ThreadingMode::Deterministic`]: crate::sched::ThreadingMode::Deterministic
 
@@ -525,19 +801,250 @@ impl fmt::Debug for MemAccess {
     }
 }
 
-/// What an observer wants the core to do after an access it was shown.
+/// One data access the guest is **about to** make: what a core hands
+/// [`AccessObserver::before`] for an access the
+/// [before-set](AccessWatch::before_set) covers.
+///
+/// A [`MemAccess`] that has not happened yet, and it says the same things
+/// the record will — the instruction, the address, the physical address,
+/// the width — with one difference: **a load has no bytes**, because
+/// nothing has been read. A store carries the bytes it is going to write.
+///
+/// Plain data, like the record. The [module
+/// docs](self#stopping-before-an-access) say when a core makes one and
+/// what refusing it does.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PendingAccess {
+    /// The record this access becomes, its bytes zero for a load.
+    access: MemAccess,
+    refusable: bool,
+}
+
+impl PendingAccess {
+    /// A load of `width` bytes at `address` that the instruction at `pc` is
+    /// about to make.
+    ///
+    /// `width` is one to [`MemAccess::MAX_WIDTH`]; a core offers anything
+    /// wider as consecutive pieces, as it reports it. Outside that range is
+    /// a core's bug and is held to it.
+    #[must_use]
+    #[inline]
+    pub fn load(pc: u64, address: u64, width: u8) -> PendingAccess {
+        debug_assert!(
+            width >= 1 && width as usize <= MemAccess::MAX_WIDTH,
+            "a pending load is 1..={} bytes, not {width}",
+            MemAccess::MAX_WIDTH
+        );
+        let width = width.clamp(1, MemAccess::MAX_WIDTH as u8);
+        PendingAccess {
+            access: MemAccess {
+                kind: MemAccessKind::Load,
+                width,
+                pc,
+                address,
+                physical: None,
+                bytes: [0; MemAccess::MAX_WIDTH],
+            },
+            refusable: true,
+        }
+    }
+
+    /// A store of `bytes` at `address`, lowest address first, that the
+    /// instruction at `pc` is about to make — [`MemAccess::new`]'s
+    /// arguments, and its rule for the length.
+    #[must_use]
+    #[inline]
+    pub fn store(pc: u64, address: u64, bytes: &[u8]) -> PendingAccess {
+        PendingAccess {
+            access: MemAccess::new(MemAccessKind::Store, pc, address, bytes),
+            refusable: true,
+        }
+    }
+
+    /// A store of up to eight bytes whose value a **little-endian** core
+    /// holds as an integer — [`MemAccess::scalar`]'s arguments.
+    #[must_use]
+    #[inline]
+    pub fn store_scalar(pc: u64, address: u64, width: u8, value: u64) -> PendingAccess {
+        PendingAccess {
+            access: MemAccess::scalar(MemAccessKind::Store, pc, address, width, value),
+            refusable: true,
+        }
+    }
+
+    /// The access `record` describes, before it is made: for a core that
+    /// builds the record of a store first. A load's bytes are dropped —
+    /// a pending load has none.
+    #[must_use]
+    #[inline]
+    pub fn of(record: &MemAccess) -> PendingAccess {
+        let mut access = *record;
+        if !access.kind.is_store() {
+            access.bytes = [0; MemAccess::MAX_WIDTH];
+        }
+        PendingAccess {
+            access,
+            refusable: true,
+        }
+    }
+
+    /// The same access carrying the physical address of its first byte.
+    #[must_use]
+    #[inline]
+    pub const fn with_physical(mut self, physical: u64) -> PendingAccess {
+        self.access.physical = Some(physical);
+        self
+    }
+
+    /// The same access marked as one the core **cannot refuse**: part of
+    /// the frame an exception or interrupt pushes as it is delivered. See
+    /// [`can_refuse`](PendingAccess::can_refuse).
+    #[must_use]
+    #[inline]
+    pub const fn unrefusable(mut self) -> PendingAccess {
+        self.refusable = false;
+        self
+    }
+
+    /// Whether the guest is about to load or to store.
+    #[must_use]
+    pub const fn kind(&self) -> MemAccessKind {
+        self.access.kind
+    }
+
+    /// Whether this is a store.
+    #[must_use]
+    pub const fn is_store(&self) -> bool {
+        self.access.kind.is_store()
+    }
+
+    /// The address of the instruction about to make the access —
+    /// [`MemAccess::pc`]'s meaning.
+    #[must_use]
+    pub const fn pc(&self) -> u64 {
+        self.access.pc
+    }
+
+    /// The address of the first byte, as the guest program addresses it —
+    /// [`MemAccess::address`]'s meaning, and what the before-set is matched
+    /// against.
+    #[must_use]
+    pub const fn address(&self) -> u64 {
+        self.access.address
+    }
+
+    /// The physical address of the first byte, where the core translated
+    /// and knows — [`MemAccess::physical`]'s meaning.
+    #[must_use]
+    pub const fn physical(&self) -> Option<u64> {
+        self.access.physical
+    }
+
+    /// How many bytes, `1..=`[`MemAccess::MAX_WIDTH`].
+    #[must_use]
+    pub const fn width(&self) -> u8 {
+        self.access.width
+    }
+
+    /// The bytes a store is about to write, lowest address first; `None`
+    /// for a load, whose bytes nobody has read yet.
+    #[must_use]
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.is_store().then(|| self.access.bytes())
+    }
+
+    /// A store's bytes as a little-endian integer, for one of at most eight
+    /// bytes; `None` for a wider one and for a load.
+    #[must_use]
+    pub fn value(&self) -> Option<u64> {
+        if self.is_store() {
+            self.access.value()
+        } else {
+            None
+        }
+    }
+
+    /// Whether [`Verdict::Stop`] refuses this access.
+    ///
+    /// `true` for everything an instruction does. `false` for an access
+    /// the core cannot abandon its work for — the frame an exception or
+    /// interrupt pushes as it is delivered. Such an access is going to
+    /// happen whatever the observer answers; `Stop` then stops the core
+    /// once the delivery is complete, with
+    /// [`ExitReason::WATCH`](super::ExitReason::WATCH), exactly as a `Stop`
+    /// from [`AccessObserver::access`] for the same access would.
+    #[must_use]
+    pub const fn can_refuse(&self) -> bool {
+        self.refusable
+    }
+
+    /// The record of this access once it has been made: itself, for a
+    /// store; for a load, with the `bytes` that were read (as
+    /// [`MemAccess::new`] takes them).
+    #[must_use]
+    pub fn made(&self, loaded: &[u8]) -> MemAccess {
+        if self.is_store() {
+            return self.access;
+        }
+        let mut record = MemAccess::new(
+            MemAccessKind::Load,
+            self.access.pc,
+            self.access.address,
+            loaded,
+        );
+        record.physical = self.access.physical;
+        record
+    }
+}
+
+impl fmt::Debug for PendingAccess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = f.debug_struct("PendingAccess");
+        out.field("kind", &self.access.kind)
+            .field("pc", &format_args!("{:#x}", self.access.pc))
+            .field("address", &format_args!("{:#x}", self.access.address));
+        if let Some(physical) = self.access.physical {
+            out.field("physical", &format_args!("{physical:#x}"));
+        }
+        match self.bytes() {
+            Some(bytes) => out.field("bytes", &format_args!("{bytes:02x?}")),
+            None => out.field("width", &self.access.width),
+        };
+        if !self.refusable {
+            out.field("can_refuse", &false);
+        }
+        out.finish()
+    }
+}
+
+/// What an observer wants the core to do about an access it was shown.
+///
+/// The same two answers serve both of an observer's methods, and
+/// [`Stop`](Verdict::Stop) means what the method it is returned from says:
+/// from [`AccessObserver::access`], stop once the instruction is complete;
+/// from [`AccessObserver::before`], do not make the access and stop now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Verdict {
     /// Carry on. The guest never notices it was observed.
     #[default]
     Continue,
-    /// Stop when this instruction is complete, with
-    /// [`ExitReason::WATCH`](super::ExitReason::WATCH).
+    /// Stop.
+    ///
+    /// **From [`AccessObserver::access`]:** stop when this instruction is
+    /// complete, with [`ExitReason::WATCH`](super::ExitReason::WATCH).
     ///
     /// The instruction is not undone and not cut short: its remaining
     /// accesses happen and are reported. If it ends some other way — a fault,
     /// a syscall — that exit is the one the core takes and this request is
     /// dropped; the observer has already seen the access either way.
+    ///
+    /// **From [`AccessObserver::before`]:** refuse the access. It is not
+    /// made, the instruction is abandoned with the program counter on it,
+    /// and the core leaves with
+    /// [`ExitReason::WATCH_BEFORE`](super::ExitReason::WATCH_BEFORE) — or,
+    /// for an access that [cannot be refused](PendingAccess::can_refuse),
+    /// carries on to the end of the delivery and leaves with `WATCH`. The
+    /// [module docs](self#stopping-before-an-access) have the whole of it.
     Stop,
 }
 
@@ -565,6 +1072,28 @@ pub trait AccessObserver: Send + Sync + fmt::Debug {
     /// The guest made `access`. Called after the access has happened, for
     /// every access the [`WatchSet`] it was attached with covers.
     fn access(&self, access: &MemAccess) -> Verdict;
+
+    /// The guest is about to make `access`. Called before it happens, for
+    /// every access the watch's [before-set](AccessWatch::before_set)
+    /// covers — never, for a watch that has none.
+    ///
+    /// [`Verdict::Stop`] refuses the access: it is not made and the core
+    /// stops on the instruction
+    /// ([`ExitReason::WATCH_BEFORE`](super::ExitReason::WATCH_BEFORE)).
+    /// [`Verdict::Continue`] lets it happen, after which it is reported to
+    /// [`access`](AccessObserver::access) if the set covers it too. The
+    /// [module docs](self#stopping-before-an-access) are the contract.
+    ///
+    /// **The default refuses everything it is asked about**, so arming a
+    /// before-set is by itself the request to stop before those accesses
+    /// and an observer written for [`access`](AccessObserver::access)
+    /// alone — an [`AccessLog`] — serves. Override it to decide access by
+    /// access: by the value a store is about to write, by the instruction,
+    /// by a count.
+    fn before(&self, access: &PendingAccess) -> Verdict {
+        let _ = access;
+        Verdict::Stop
+    }
 }
 
 /// The inclusive form of a range argument, or `None` for an empty one.
@@ -784,14 +1313,25 @@ impl fmt::Debug for WatchSet {
 #[derive(Debug, Clone)]
 pub struct AccessWatch {
     set: WatchSet,
+    /// The accesses offered to [`AccessObserver::before`]. Empty unless
+    /// [`AccessWatch::with_before_set`] put something in it.
+    before: WatchSet,
     observer: Arc<dyn AccessObserver>,
 }
 
 impl AccessWatch {
     /// `observer`, called for the accesses `set` covers.
     #[must_use]
+    ///
+    /// The before-set is empty: nothing is offered to
+    /// [`AccessObserver::before`] and the core never stops ahead of an
+    /// access. [`with_before_set`](AccessWatch::with_before_set) arms one.
     pub fn new(set: WatchSet, observer: Arc<dyn AccessObserver>) -> AccessWatch {
-        AccessWatch { set, observer }
+        AccessWatch {
+            set,
+            before: WatchSet::new(),
+            observer,
+        }
     }
 
     /// `observer`, called for every access of `kinds` anywhere.
@@ -814,13 +1354,83 @@ impl AccessWatch {
     }
 
     /// The same observer with a different set — how a consumer re-arms:
-    /// `core.set_access_watch(Some(watch.with_set(new_set)))`.
+    /// `core.set_access_watch(Some(watch.with_set(new_set)))`. The
+    /// before-set is kept.
     #[must_use]
     pub fn with_set(&self, set: WatchSet) -> AccessWatch {
         AccessWatch {
             set,
+            before: self.before.clone(),
             observer: self.observer.clone(),
         }
+    }
+
+    /// The same observer and set with `before` as the **before-set**: the
+    /// accesses offered to [`AccessObserver::before`] ahead of being made,
+    /// which that method can refuse. An empty one — what a new watch has —
+    /// offers nothing.
+    ///
+    /// Independent of [`set`](AccessWatch::set): an address may be in
+    /// either, both or neither, for loads and for stores separately. Arm
+    /// only kinds the core says it can refuse
+    /// ([`ExitingCore::refusable_accesses`](super::ExitingCore::refusable_accesses));
+    /// the [module docs](self#stopping-before-an-access) say what a core
+    /// does with it.
+    #[must_use]
+    pub fn with_before_set(&self, before: WatchSet) -> AccessWatch {
+        AccessWatch {
+            set: self.set.clone(),
+            before,
+            observer: self.observer.clone(),
+        }
+    }
+
+    /// Which accesses are offered to [`AccessObserver::before`] ahead of
+    /// being made.
+    #[must_use]
+    #[inline]
+    pub fn before_set(&self) -> &WatchSet {
+        &self.before
+    }
+
+    /// Whether neither set arms anything: a watch that asks nothing of a
+    /// core, which a core treats as no watch at all.
+    #[must_use]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.before.is_empty()
+    }
+
+    /// Whether an access of `len` bytes at `address` is one to offer before
+    /// making it — [`WatchSet::hits`] on the before-set. The one test a
+    /// core's access path makes for it.
+    #[must_use]
+    #[inline]
+    pub fn wants_before(&self, kind: MemAccessKind, address: u64, len: u64) -> bool {
+        self.before.hits(kind, address, len)
+    }
+
+    /// Offer the observer `access` if the before-set covers it, and say
+    /// what it answered; [`Verdict::Continue`] for an access the before-set
+    /// does not cover.
+    #[inline]
+    pub fn offer(&self, access: &PendingAccess) -> Verdict {
+        if self
+            .before
+            .hits(access.kind(), access.address(), u64::from(access.width()))
+        {
+            self.observer.before(access)
+        } else {
+            Verdict::Continue
+        }
+    }
+
+    /// Offer the observer `access` without asking the before-set: for a
+    /// core that has just asked [`wants_before`](AccessWatch::wants_before)
+    /// itself.
+    #[inline]
+    pub fn offer_wanted(&self, access: &PendingAccess) -> Verdict {
+        self.observer.before(access)
     }
 
     /// Whether an access of `len` bytes at `address` is one to report —
@@ -860,7 +1470,10 @@ impl AccessWatch {
 /// The plainest observer: keeps every access it is shown, in order.
 ///
 /// The ordered store log and the write-coverage record are both this, and so
-/// is the fixture a core's own tests want. It never asks the core to stop.
+/// is the fixture a core's own tests want. It never asks the core to stop
+/// on an access it is shown — and, keeping the default
+/// [`before`](AccessObserver::before), refuses every access a before-set
+/// offers it, without logging it: what it holds is what happened.
 #[derive(Debug, Default)]
 pub struct AccessLog {
     seen: Mutex<Vec<MemAccess>>,

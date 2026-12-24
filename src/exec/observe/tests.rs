@@ -536,3 +536,813 @@ fn everything_here_crosses_threads() {
     shared::<WatchSet>();
     shared::<MemAccess>();
 }
+
+// -----------------------------------------------------------------
+// stopping before an access
+// -----------------------------------------------------------------
+
+#[test]
+fn a_pending_access_says_what_the_record_will_and_a_load_has_no_bytes() {
+    let store = PendingAccess::store_scalar(0x400, 0x2000, 2, 0xbeef).with_physical(0x9000);
+    assert_eq!(store.kind(), STORE);
+    assert!(store.is_store() && store.can_refuse());
+    assert_eq!(
+        (store.pc(), store.address(), store.width()),
+        (0x400, 0x2000, 2)
+    );
+    assert_eq!(store.physical(), Some(0x9000));
+    assert_eq!(store.bytes(), Some(&[0xef, 0xbe][..]));
+    assert_eq!(store.value(), Some(0xbeef));
+    assert_eq!(
+        store,
+        PendingAccess::store(0x400, 0x2000, &[0xef, 0xbe]).with_physical(0x9000)
+    );
+    // Made, it is the record a core would have built anyway.
+    let record = MemAccess::scalar(STORE, 0x400, 0x2000, 2, 0xbeef).with_physical(0x9000);
+    assert_eq!(store.made(&[]), record);
+    assert_eq!(PendingAccess::of(&record), store);
+
+    let load = PendingAccess::load(0x404, 0x3000, 4);
+    assert_eq!(load.kind(), LOAD);
+    assert_eq!(load.width(), 4);
+    assert_eq!(load.bytes(), None);
+    assert_eq!(load.value(), None);
+    assert_eq!(load.physical(), None);
+    let loaded = load.with_physical(0x7000).made(&[1, 2, 3, 4]);
+    assert_eq!(
+        loaded,
+        MemAccess::new(LOAD, 0x404, 0x3000, &[1, 2, 3, 4]).with_physical(0x7000)
+    );
+    // The bytes a record loaded are not something a pending load has.
+    assert_eq!(PendingAccess::of(&loaded), load.with_physical(0x7000));
+
+    // A frame push is offered, and says it will happen regardless.
+    let frame = store.unrefusable();
+    assert!(!frame.can_refuse());
+    assert_ne!(frame, store);
+    let text = alloc::format!("{load:?} {frame:?}");
+    assert!(
+        text.contains("address: 0x3000") && text.contains("width: 4"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[ef, be]") && text.contains("can_refuse: false"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_watch_has_two_sets_and_a_new_one_offers_nothing() {
+    let log = Arc::new(AccessLog::new());
+    let plain = AccessWatch::everything(AccessKinds::STORE, log.clone());
+    assert!(plain.before_set().is_empty());
+    assert!(!plain.wants_before(STORE, 0x10, 1));
+    let store = PendingAccess::store_scalar(0, 0x10, 1, 1);
+    assert_eq!(
+        plain.offer(&store),
+        Verdict::Continue,
+        "not covered, not asked"
+    );
+
+    let mut before = WatchSet::new();
+    before.watch(AccessKinds::LOAD, 0x100..0x200);
+    let both = plain.with_before_set(before.clone());
+    assert_eq!(both.before_set(), &before);
+    assert_eq!(both.set(), plain.set());
+    assert!(Arc::ptr_eq(both.observer(), plain.observer()));
+    assert!(both.wants_before(LOAD, 0x1ff, 4) && !both.wants_before(STORE, 0x100, 4));
+    // The default `before` refuses whatever the before-set covers.
+    assert_eq!(both.offer(&PendingAccess::load(0, 0x100, 4)), Verdict::Stop);
+    assert_eq!(
+        both.offer(&PendingAccess::load(0, 0x200, 4)),
+        Verdict::Continue
+    );
+    assert_eq!(both.offer(&store), Verdict::Continue);
+    assert_eq!(
+        both.offer_wanted(&store),
+        Verdict::Stop,
+        "the core already asked"
+    );
+    // Refusing is not logging: the log holds what happened.
+    assert!(log.is_empty());
+
+    // Re-arming one set keeps the other.
+    let rearmed = both.with_set(WatchSet::new());
+    assert_eq!(rearmed.before_set(), &before);
+    assert!(rearmed.set().is_empty() && !rearmed.is_empty());
+    assert!(rearmed.with_before_set(WatchSet::new()).is_empty());
+    assert!(!plain.is_empty());
+}
+
+#[test]
+fn the_two_watch_exits_are_told_apart_by_reason() {
+    assert_eq!(ExitReason::WATCH_BEFORE.name(), Some("watch-before"));
+    assert_ne!(ExitReason::WATCH_BEFORE, ExitReason::WATCH);
+    assert!(ExitReason::WATCH.is_access_stop() && ExitReason::WATCH_BEFORE.is_access_stop());
+    assert!(!ExitReason::FAULT.is_access_stop() && !ExitReason::NONE.is_access_stop());
+    assert!(!ExitMask::USER.contains(ExitReason::WATCH_BEFORE));
+    // The core is left on the instruction.
+    assert_eq!(
+        Exit::new(ExitReason::WATCH_BEFORE, 0x1000, 4).resume_pc(),
+        0x1000
+    );
+}
+
+#[test]
+fn a_core_that_cannot_refuse_says_so_and_has_no_pass() {
+    let core: &dyn ExitingCore = &Unaware;
+    assert_eq!(core.refusable_accesses(), AccessKinds::NONE);
+    assert!(!core.set_access_pass(true));
+    assert!(core.set_access_pass(false));
+    assert!(!core.access_pass());
+    // A watch that only has a before-set is not an empty watch.
+    let before = AccessWatch::new(WatchSet::new(), Arc::new(AccessLog::new()))
+        .with_before_set(WatchSet::everything(AccessKinds::STORE));
+    assert!(!core.set_access_watch(Some(before)));
+}
+
+/// One thing an instruction of [`Reference`] does to memory.
+#[derive(Debug, Clone, Copy)]
+enum Op {
+    Load(u64),
+    Store(u64, u16),
+}
+
+const INSN: u64 = 4;
+const HANDLER: u64 = 0x8000;
+const FRAME: u64 = 0xf000;
+
+#[derive(Debug, Default)]
+struct RefState {
+    pc: u64,
+    program: alloc::collections::BTreeMap<u64, Vec<Op>>,
+    memory: alloc::collections::BTreeMap<u64, u8>,
+    /// Addresses whose access faults, until the consumer maps them.
+    unmapped: Vec<u64>,
+    /// An interrupt waiting to be delivered at the next boundary.
+    interrupt: bool,
+    watch: Option<AccessWatch>,
+    pass: bool,
+    retired: u64,
+}
+
+/// The reference implementor: a core that keeps every clause of "Stopping
+/// before an access". Each instruction is four bytes, costs one tick, and
+/// makes its two-byte accesses in order; an interrupt pushes the return
+/// address at [`FRAME`] and enters [`HANDLER`].
+///
+/// Its state is behind a device-ranked lock, held across the observer's
+/// calls as a real core holds its own: what an observer takes is a leaf.
+#[derive(Debug)]
+struct Reference(Mutex<RefState>);
+
+impl Default for Reference {
+    fn default() -> Reference {
+        Reference(Mutex::with_rank(
+            crate::sync::LockRank::DEVICE,
+            RefState::default(),
+        ))
+    }
+}
+
+impl Reference {
+    fn with(program: &[(u64, &[Op])]) -> Reference {
+        let core = Reference::default();
+        {
+            let mut state = core.0.lock();
+            for (pc, ops) in program {
+                state.program.insert(*pc, ops.to_vec());
+            }
+            state.pc = program[0].0;
+        }
+        core
+    }
+
+    fn word(&self, address: u64) -> Option<u16> {
+        let state = self.0.lock();
+        let lo = *state.memory.get(&address)?;
+        let hi = *state.memory.get(&(address + 1))?;
+        Some(u16::from_le_bytes([lo, hi]))
+    }
+
+    fn retired(&self) -> u64 {
+        self.0.lock().retired
+    }
+
+    fn watch_exit(reason: ExitReason, pc: u64, kind: MemAccessKind, address: u64) -> Exit {
+        Exit::new(reason, pc, INSN as u8)
+            .with_access(address, kind.access())
+            .with_detail(2)
+    }
+
+    /// One unit: an interrupt delivery, or the instruction at `pc`. `Err`
+    /// is an exit that left the core where it was, with nothing retired.
+    fn unit(state: &mut RefState) -> Result<Option<Exit>, Exit> {
+        let pc = state.pc;
+        let watch = state.watch.clone();
+        let mut stop: Option<Exit> = None;
+        if state.interrupt {
+            state.interrupt = false;
+            let bytes = (pc as u16).to_le_bytes();
+            // The frame cannot be refused: offered as such, whatever the
+            // pass says, and a `Stop` is taken after the delivery.
+            let pending = PendingAccess::store(pc, FRAME, &bytes).unrefusable();
+            if let Some(watch) = &watch
+                && watch.offer(&pending).is_stop()
+            {
+                stop = Some(Self::watch_exit(ExitReason::WATCH, pc, STORE, FRAME));
+            }
+            state.memory.insert(FRAME, bytes[0]);
+            state.memory.insert(FRAME + 1, bytes[1]);
+            if let Some(watch) = &watch
+                && watch.report(&pending.made(&[])).is_stop()
+                && stop.is_none()
+            {
+                stop = Some(Self::watch_exit(ExitReason::WATCH, pc, STORE, FRAME));
+            }
+            state.pc = HANDLER;
+            // A delivery that comes first takes the pass.
+            state.pass = false;
+            return Ok(stop);
+        }
+        let Some(ops) = state.program.get(&pc).cloned() else {
+            return Err(Exit::new(ExitReason::HALT, pc, 0));
+        };
+        for op in ops {
+            let (kind, address) = match op {
+                Op::Load(address) => (LOAD, address),
+                Op::Store(address, _) => (STORE, address),
+            };
+            // Everything that can fault the access comes first: a faulting
+            // access is never offered.
+            if state.unmapped.contains(&address) {
+                return Err(Exit::new(ExitReason::FAULT, pc, INSN as u8)
+                    .with_access(address, kind.access()));
+            }
+            let pending = match op {
+                Op::Load(_) => PendingAccess::load(pc, address, 2),
+                Op::Store(_, value) => PendingAccess::store_scalar(pc, address, 2, value.into()),
+            };
+            if !state.pass
+                && let Some(watch) = &watch
+                && watch.wants_before(kind, address, 2)
+                && watch.offer_wanted(&pending).is_stop()
+            {
+                // Abandoned: the program counter stays, nothing retires,
+                // and a stop an earlier access of this instruction asked
+                // for is dropped with it.
+                return Err(Self::watch_exit(
+                    ExitReason::WATCH_BEFORE,
+                    pc,
+                    kind,
+                    address,
+                ));
+            }
+            let record = match op {
+                Op::Load(_) => {
+                    let byte = |at| state.memory.get(&at).copied().unwrap_or(0);
+                    pending.made(&[byte(address), byte(address + 1)])
+                }
+                Op::Store(_, value) => {
+                    let bytes = value.to_le_bytes();
+                    state.memory.insert(address, bytes[0]);
+                    state.memory.insert(address + 1, bytes[1]);
+                    pending.made(&[])
+                }
+            };
+            if let Some(watch) = &watch
+                && watch.report(&record).is_stop()
+                && stop.is_none()
+            {
+                stop = Some(Self::watch_exit(ExitReason::WATCH, pc, kind, address));
+            }
+        }
+        state.pc = pc + INSN;
+        state.retired += 1;
+        // Retired: this is what spends a pass.
+        state.pass = false;
+        Ok(stop)
+    }
+}
+
+impl ExitingCore for Reference {
+    fn exit_mask(&self) -> ExitMask {
+        ExitMask::USER
+    }
+    fn set_exit_mask(&self, _: ExitMask) {}
+    fn run_to_exit(&self, budget: Budget) -> Run {
+        let mut state = self.0.lock();
+        let mut used = 0;
+        while used < budget.ticks {
+            match Reference::unit(&mut state) {
+                Ok(stop) => {
+                    used += 1;
+                    if let Some(exit) = stop {
+                        return Run::exited(Consumed::new(used), exit);
+                    }
+                }
+                Err(exit) => return Run::exited(Consumed::new(used), exit),
+            }
+        }
+        Run::completed(Consumed::new(used))
+    }
+    fn pc(&self) -> u64 {
+        self.0.lock().pc
+    }
+    fn set_pc(&self, pc: u64) {
+        self.0.lock().pc = pc;
+    }
+    fn sp(&self) -> u64 {
+        FRAME
+    }
+    fn set_sp(&self, _: u64) {}
+
+    fn observable_accesses(&self) -> AccessKinds {
+        AccessKinds::ALL
+    }
+    fn refusable_accesses(&self) -> AccessKinds {
+        AccessKinds::ALL
+    }
+    fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        let watch = watch.filter(|watch| !watch.is_empty());
+        if let Some(watch) = &watch
+            && !(self.observable_accesses().contains(watch.set().kinds())
+                && self
+                    .refusable_accesses()
+                    .contains(watch.before_set().kinds()))
+        {
+            return false;
+        }
+        self.0.lock().watch = watch;
+        true
+    }
+    fn access_watch(&self) -> Option<AccessWatch> {
+        self.0.lock().watch.clone()
+    }
+    fn set_access_pass(&self, armed: bool) -> bool {
+        self.0.lock().pass = armed;
+        true
+    }
+    fn access_pass(&self) -> bool {
+        self.0.lock().pass
+    }
+}
+
+/// Keeps what it is offered and what it is shown; refuses the addresses in
+/// `refuse` — only a store of `only`, if that is set — and stops after the
+/// fact on the addresses in `stop`.
+#[derive(Debug, Default)]
+struct Gate {
+    refuse: Vec<u64>,
+    only: Option<u64>,
+    stop: Vec<u64>,
+    offered: Mutex<Vec<PendingAccess>>,
+    seen: Mutex<Vec<MemAccess>>,
+}
+
+impl AccessObserver for Gate {
+    fn access(&self, access: &MemAccess) -> Verdict {
+        self.seen.lock().push(*access);
+        if self.stop.contains(&access.address()) {
+            Verdict::Stop
+        } else {
+            Verdict::Continue
+        }
+    }
+    fn before(&self, access: &PendingAccess) -> Verdict {
+        self.offered.lock().push(*access);
+        let value = self.only.is_none_or(|only| access.value() == Some(only));
+        if self.refuse.contains(&access.address()) && value {
+            Verdict::Stop
+        } else {
+            Verdict::Continue
+        }
+    }
+}
+
+/// Attach `gate` to `core` with the before-set over `before` and the set
+/// over `after`, both for loads and stores.
+fn gated(
+    core: &Reference,
+    gate: Gate,
+    before: core::ops::Range<u64>,
+    after: core::ops::Range<u64>,
+) -> Arc<Gate> {
+    let gate = Arc::new(gate);
+    let (mut set, mut first) = (WatchSet::new(), WatchSet::new());
+    set.watch(AccessKinds::ALL, after);
+    first.watch(AccessKinds::ALL, before);
+    let watch = AccessWatch::new(set, gate.clone()).with_before_set(first);
+    assert!(core.set_access_watch(Some(watch)));
+    gate
+}
+
+fn run(core: &Reference, ticks: u64) -> Run {
+    core.run_to_exit(Budget::of(ticks))
+}
+
+#[test]
+fn a_refused_store_is_not_made_and_the_core_stays_on_the_instruction() {
+    let core = Reference::with(&[
+        (0x1000, &[Op::Store(0x100, 1)]),
+        (0x1004, &[Op::Store(0x200, 0xbeef)]),
+        (0x1008, &[Op::Store(0x202, 3)]),
+        (0x100c, &[Op::Store(0x300, 4)]),
+    ]);
+    let gate = gated(
+        &core,
+        Gate {
+            refuse: vec![0x200, 0x202],
+            ..Gate::default()
+        },
+        0x200..0x204,
+        0..0,
+    );
+
+    let stopped = run(&core, 100);
+    let exit = stopped.exit.expect("refused");
+    assert_eq!(exit.reason, ExitReason::WATCH_BEFORE);
+    assert_eq!((exit.pc, exit.len), (0x1004, 4));
+    assert_eq!(
+        (exit.address, exit.access, exit.detail),
+        (0x200, Access::Write, 2)
+    );
+    // One instruction retired before it, and the refused one cost nothing.
+    assert_eq!(stopped.consumed, Consumed::new(1));
+    assert_eq!(core.pc(), exit.pc);
+    assert_eq!(core.pc(), exit.resume_pc());
+    assert_eq!(core.word(0x200), None, "nothing was written");
+    // The observer was offered the store, bytes and all.
+    assert_eq!(
+        gate.offered.lock()[..],
+        [PendingAccess::store_scalar(0x1004, 0x200, 2, 0xbeef)]
+    );
+
+    // Resumed as it stands: refused again, nothing executed. Not a hang.
+    for _ in 0..3 {
+        let again = run(&core, 100);
+        assert_eq!(again.exit, Some(exit));
+        assert_eq!(again.consumed, Consumed::new(0));
+    }
+    assert_eq!(core.retired(), 1);
+
+    // A pass lets that instruction through and no other: the next is
+    // refused, the watch untouched.
+    assert!(core.set_access_pass(true));
+    assert!(core.access_pass());
+    let next = run(&core, 100);
+    assert_eq!(core.word(0x200), Some(0xbeef));
+    assert!(
+        !core.access_pass(),
+        "spent by the instruction it let through"
+    );
+    let exit = next.exit.expect("the next one is refused");
+    assert_eq!(
+        (exit.reason, exit.pc, exit.address),
+        (ExitReason::WATCH_BEFORE, 0x1008, 0x202)
+    );
+    assert_eq!(next.consumed, Consumed::new(1));
+    assert_eq!(core.word(0x202), None);
+
+    // Disarmed again before it is used, a pass lets nothing through.
+    assert!(core.set_access_pass(true));
+    assert!(core.set_access_pass(false));
+    assert_eq!(run(&core, 100).exit, Some(exit));
+    assert_eq!(core.retired(), 2);
+}
+
+#[test]
+fn a_refused_load_is_offered_without_bytes_and_reads_nothing() {
+    let core = Reference::with(&[(0x1000, &[Op::Load(0x500)]), (0x1004, &[Op::Load(0x600)])]);
+    let gate = gated(
+        &core,
+        Gate {
+            refuse: vec![0x600],
+            ..Gate::default()
+        },
+        0..0x1000,
+        0..0x1000,
+    );
+    let exit = run(&core, 100).exit.expect("refused");
+    assert_eq!((exit.reason, exit.pc), (ExitReason::WATCH_BEFORE, 0x1004));
+    assert_eq!((exit.address, exit.access), (0x600, Access::Read));
+    // Both loads were offered, neither with bytes; only the first was made
+    // and so only the first was reported.
+    assert_eq!(
+        gate.offered.lock()[..],
+        [
+            PendingAccess::load(0x1000, 0x500, 2),
+            PendingAccess::load(0x1004, 0x600, 2)
+        ]
+    );
+    assert_eq!(
+        gate.seen.lock()[..],
+        [MemAccess::new(LOAD, 0x1000, 0x500, &[0, 0])]
+    );
+}
+
+#[test]
+fn the_exit_names_the_refused_access_and_earlier_ones_of_the_instruction_stand() {
+    // A pair: two stores, the second refused.
+    let core = Reference::with(&[
+        (
+            0x1000,
+            &[Op::Store(0x100, 0x1111), Op::Store(0x102, 0x2222)],
+        ),
+        (0x1004, &[Op::Store(0x104, 0x3333)]),
+    ]);
+    let gate = gated(
+        &core,
+        Gate {
+            refuse: vec![0x102],
+            // A stop the first store asks for after the fact is dropped
+            // when the instruction is abandoned.
+            stop: vec![0x100],
+            ..Gate::default()
+        },
+        0x100..0x200,
+        0x100..0x200,
+    );
+    let stopped = run(&core, 100);
+    let exit = stopped.exit.expect("refused");
+    assert_eq!(
+        (exit.reason, exit.pc, exit.address),
+        (ExitReason::WATCH_BEFORE, 0x1000, 0x102)
+    );
+    assert_eq!(stopped.consumed, Consumed::new(0));
+    assert_eq!(core.pc(), 0x1000);
+    // As when an instruction faults on its second store: the first is in
+    // memory and was reported; the refused one is not.
+    assert_eq!(core.word(0x100), Some(0x1111));
+    assert_eq!(core.word(0x102), None);
+    let first = MemAccess::scalar(STORE, 0x1000, 0x100, 2, 0x1111);
+    let second = MemAccess::scalar(STORE, 0x1000, 0x102, 2, 0x2222);
+    assert_eq!(gate.seen.lock()[..], [first]);
+    // Offered in program order: the first was let through.
+    assert_eq!(
+        gate.offered.lock()[..],
+        [PendingAccess::of(&first), PendingAccess::of(&second)]
+    );
+
+    // Passed, the instruction restarts: it stores and reports the first
+    // again, makes the second, and — the pass suspends refusals only —
+    // stops after the fact as its observer asked.
+    assert!(core.set_access_pass(true));
+    let passed = run(&core, 100);
+    let exit = passed.exit.expect("the stop after the fact is honoured");
+    assert_eq!(
+        (exit.reason, exit.pc, exit.address),
+        (ExitReason::WATCH, 0x1000, 0x100)
+    );
+    assert_eq!(passed.consumed, Consumed::new(1));
+    assert_eq!(core.pc(), 0x1004, "past the instruction this time");
+    assert_eq!(core.word(0x102), Some(0x2222));
+    assert_eq!(gate.seen.lock()[..], [first, first, second]);
+    assert_eq!(
+        gate.offered.lock().len(),
+        2,
+        "nothing is offered under a pass"
+    );
+}
+
+#[test]
+fn an_observer_refuses_by_the_value_a_store_is_about_to_write() {
+    let core = Reference::with(&[
+        (0x1000, &[Op::Store(0x100, 7)]),
+        (0x1004, &[Op::Store(0x100, 0xdead)]),
+        (0x1008, &[Op::Store(0x100, 9)]),
+    ]);
+    let _gate = gated(
+        &core,
+        Gate {
+            refuse: vec![0x100],
+            only: Some(0xdead),
+            ..Gate::default()
+        },
+        0x100..0x102,
+        0..0,
+    );
+    let exit = run(&core, 100).exit.expect("refused");
+    assert_eq!((exit.reason, exit.pc), (ExitReason::WATCH_BEFORE, 0x1004));
+    assert_eq!(core.word(0x100), Some(7), "the veto kept the old value");
+    // The consumer decides the store is not to happen at all: step over it.
+    core.set_pc(exit.pc + u64::from(exit.len));
+    assert_eq!(
+        run(&core, 100).exit.map(|exit| exit.reason),
+        Some(ExitReason::HALT)
+    );
+    assert_eq!(core.word(0x100), Some(9));
+}
+
+#[test]
+fn an_access_that_faults_is_never_offered_and_the_fault_keeps_the_pass() {
+    let core = Reference::with(&[
+        (0x1000, &[Op::Store(0x100, 5)]),
+        (0x1004, &[Op::Store(0x104, 6)]),
+    ]);
+    core.0.lock().unmapped.push(0x100);
+    let gate = gated(
+        &core,
+        Gate {
+            refuse: vec![0x100, 0x104],
+            ..Gate::default()
+        },
+        0x100..0x200,
+        0..0,
+    );
+    // The fault outranks the refusal.
+    assert_eq!(
+        run(&core, 100).exit.map(|exit| exit.reason),
+        Some(ExitReason::FAULT)
+    );
+    assert!(gate.offered.lock().is_empty());
+    // Mapped, it is offered and refused.
+    core.0.lock().unmapped.clear();
+    assert_eq!(
+        run(&core, 100).exit.map(|exit| exit.reason),
+        Some(ExitReason::WATCH_BEFORE)
+    );
+
+    // A pass armed for an instruction that then faults out of the core is
+    // still armed when the instruction finally runs...
+    core.0.lock().unmapped.push(0x100);
+    assert!(core.set_access_pass(true));
+    assert_eq!(
+        run(&core, 100).exit.map(|exit| exit.reason),
+        Some(ExitReason::FAULT)
+    );
+    assert!(core.access_pass(), "nothing retired");
+    // ...and so is one a budget ran out under.
+    assert_eq!(run(&core, 0).exit, None);
+    assert!(core.access_pass());
+    core.0.lock().unmapped.clear();
+    let exit = run(&core, 100)
+        .exit
+        .expect("the next instruction is refused");
+    assert_eq!((exit.reason, exit.pc), (ExitReason::WATCH_BEFORE, 0x1004));
+    assert_eq!(core.word(0x100), Some(5));
+    assert!(!core.access_pass());
+}
+
+#[test]
+fn a_frame_push_cannot_be_refused_and_stops_the_core_after_the_delivery() {
+    let core = Reference::with(&[
+        (0x1000, &[Op::Store(0x100, 1)]),
+        (HANDLER, &[Op::Store(0x100, 2)]),
+    ]);
+    let gate = gated(
+        &core,
+        Gate {
+            refuse: vec![FRAME, 0x100],
+            ..Gate::default()
+        },
+        0..0x1_0000,
+        0..0,
+    );
+    let exit = run(&core, 100).exit.expect("refused");
+    assert_eq!((exit.reason, exit.pc), (ExitReason::WATCH_BEFORE, 0x1000));
+
+    // The consumer passes the instruction — and an interrupt arrives first.
+    assert!(core.set_access_pass(true));
+    core.0.lock().interrupt = true;
+    let stopped = run(&core, 100);
+    // Its frame was offered, as something that will happen regardless; the
+    // stop the observer asked for is taken after the fact.
+    let frame = PendingAccess::store(0x1000, FRAME, &[0x00, 0x10]).unrefusable();
+    assert_eq!(gate.offered.lock().last(), Some(&frame));
+    let exit = stopped.exit.expect("stopped after the delivery");
+    assert_eq!(
+        (exit.reason, exit.pc, exit.address),
+        (ExitReason::WATCH, 0x1000, FRAME)
+    );
+    assert_eq!(stopped.consumed, Consumed::new(1));
+    assert_eq!(core.pc(), HANDLER);
+    assert_eq!(core.word(FRAME), Some(0x1000));
+    // The delivery took the pass: it never reaches the handler's first
+    // instruction, which it was not armed for...
+    assert!(!core.access_pass());
+    let exit = run(&core, 100).exit.expect("refused");
+    assert_eq!((exit.reason, exit.pc), (ExitReason::WATCH_BEFORE, HANDLER));
+    // ...and the instruction it was armed for is offered again when the
+    // guest comes back to it.
+    core.set_pc(0x1000);
+    let exit = run(&core, 100).exit.expect("refused again");
+    assert_eq!((exit.reason, exit.pc), (ExitReason::WATCH_BEFORE, 0x1000));
+    assert_eq!(core.word(0x100), None);
+}
+
+/// Report, pass, run, for a whole program: the stops and the tick each
+/// lands on do not depend on how the run is cut into calls.
+#[test]
+fn the_stops_are_the_same_whole_or_a_tick_at_a_time() {
+    let program: &[(u64, &[Op])] = &[
+        (0x1000, &[Op::Store(0x300, 1)]),
+        (0x1004, &[Op::Load(0x100), Op::Store(0x102, 2)]),
+        (0x1008, &[Op::Store(0x300, 3)]),
+        (0x100c, &[Op::Store(0x100, 4), Op::Load(0x102)]),
+        (0x1010, &[Op::Load(0x300)]),
+    ];
+    let drive = |budget: u64| {
+        let core = Reference::with(program);
+        let _gate = gated(
+            &core,
+            Gate::default_refusing(0x100..0x104),
+            0x100..0x104,
+            0..0,
+        );
+        let (mut stops, mut ticks) = (Vec::new(), 0);
+        loop {
+            let ran = run(&core, budget);
+            ticks += ran.consumed.ticks;
+            match ran.exit {
+                Some(exit) if exit.reason == ExitReason::WATCH_BEFORE => {
+                    stops.push((ticks, exit));
+                    assert!(core.set_access_pass(true));
+                }
+                Some(exit) => {
+                    assert_eq!(exit.reason, ExitReason::HALT);
+                    break (stops, ticks, core.0.lock().memory.clone());
+                }
+                None => {}
+            }
+        }
+    };
+    let whole = drive(1_000);
+    assert_eq!(
+        whole
+            .0
+            .iter()
+            .map(|(tick, exit)| (*tick, exit.pc, exit.address))
+            .collect::<Vec<_>>(),
+        // One stop an instruction: a pass covers every access of it.
+        [(1, 0x1004, 0x100), (3, 0x100c, 0x100)]
+    );
+    assert_eq!(whole.1, 5);
+    assert_eq!(drive(1), whole);
+    assert_eq!(drive(2), whole);
+}
+
+impl Gate {
+    fn default_refusing(range: core::ops::Range<u64>) -> Gate {
+        Gate {
+            refuse: range.collect(),
+            ..Gate::default()
+        }
+    }
+}
+
+#[test]
+fn a_core_refuses_a_before_set_it_cannot_honour() {
+    /// Refuses stores only.
+    #[derive(Debug, Default)]
+    struct StoresOnly(Reference);
+    impl ExitingCore for StoresOnly {
+        fn exit_mask(&self) -> ExitMask {
+            ExitMask::NONE
+        }
+        fn set_exit_mask(&self, _: ExitMask) {}
+        fn run_to_exit(&self, budget: Budget) -> Run {
+            self.0.run_to_exit(budget)
+        }
+        fn pc(&self) -> u64 {
+            self.0.pc()
+        }
+        fn set_pc(&self, pc: u64) {
+            self.0.set_pc(pc);
+        }
+        fn sp(&self) -> u64 {
+            0
+        }
+        fn set_sp(&self, _: u64) {}
+        fn observable_accesses(&self) -> AccessKinds {
+            AccessKinds::ALL
+        }
+        fn refusable_accesses(&self) -> AccessKinds {
+            AccessKinds::STORE
+        }
+        fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+            if watch.as_ref().is_some_and(|watch| {
+                !self
+                    .refusable_accesses()
+                    .contains(watch.before_set().kinds())
+            }) {
+                return false;
+            }
+            self.0.set_access_watch(watch)
+        }
+    }
+    let core = StoresOnly::default();
+    let log: Arc<dyn AccessObserver> = Arc::new(AccessLog::new());
+    let watch = AccessWatch::everything(AccessKinds::ALL, log);
+    assert!(
+        core.set_access_watch(Some(watch.clone())),
+        "it observes both"
+    );
+    let stores = watch.with_before_set(WatchSet::everything(AccessKinds::STORE));
+    assert!(core.set_access_watch(Some(stores)));
+    let loads = watch.with_before_set(WatchSet::everything(AccessKinds::LOAD));
+    assert!(
+        !core.set_access_watch(Some(loads)),
+        "it cannot stop before a load"
+    );
+}
