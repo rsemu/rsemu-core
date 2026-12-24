@@ -10,6 +10,16 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.12](https://github.com/rsemu/rsemu-core/compare/v0.2.11...v0.2.12) - 2026-12-24
+
+### Added
+
+- *(machine)* settle a machine a run left behind its clock
+- *(exec)* let a watch stop a core before an access, and step it past
+
+### Other
+
+- *(device)* name the medium types without links that need the dev-medium feature
 ## [0.2.11](https://github.com/rsemu/rsemu-core/compare/v0.2.10...v0.2.11) - 2026-12-23
 
 ### Added
