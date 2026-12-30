@@ -2344,6 +2344,25 @@ impl Runnable for Placer {
                 .sync(self.alarm.0.tick.load(AtomicOrdering::Relaxed));
             self.link.settle(None);
             let told = self.handle.writer_tick(self.requester);
+            // On the same access, the link must charge exactly what
+            // a fresh lookup would charge. Take each stall separately
+            // so a longer stall cannot hide a second, shorter one.
+            let now = told.unwrap_or_else(|| self.alarm.0.tick.load(AtomicOrdering::Relaxed));
+            for until in [0, now, now + 2, u64::MAX] {
+                let charged = self.link.stall_requester(self.requester, until);
+                let linked = cursor.take_stall();
+                let expected = self.handle.stall_requester(self.requester, until);
+                assert_eq!((charged, linked), (expected, cursor.take_stall()));
+                if until == now + 2 && self.executed < goal {
+                    assert!(
+                        charged && linked > cursor.get(),
+                        "now={now} linked={linked}"
+                    );
+                }
+            }
+            assert!(!self.link.stall_requester(0, now + 2));
+            assert!(!self.link.stall_requester(99, now + 2));
+            assert_eq!(cursor.take_stall(), 0);
             self.answers.lock().push((asked, told));
         }
         self.charged = goal;
@@ -2391,7 +2410,10 @@ fn a_link_places_an_access_where_the_handle_would() {
         let handle = sched.lazy_handle(dev).unwrap();
         handle.read_at_readers();
         let link = Arc::new(LazyLink::new());
+        assert!(!link.is_attached());
+        assert!(!link.stall_requester(1, 1));
         link.attach(handle.clone());
+        assert!(link.is_attached());
         let answers = Arc::new(Mutex::new(Vec::new()));
         for (n, domain) in domains.iter().enumerate() {
             let cursor = Arc::new(Mutex::new(None));
@@ -2419,6 +2441,7 @@ fn a_link_places_an_access_where_the_handle_would() {
             sched.run_quantum().unwrap();
             sched.sync_lazy_devices().unwrap();
             // Between rounds nobody stands anywhere.
+            assert!(!link.stall_requester(1, u64::MAX));
             assert_eq!(link.accessor_tick(1), None, "{mode:?}, {harts}");
             assert_eq!(link.accessor_tick(0), None);
             assert_eq!(link.accessor_tick(99), None);

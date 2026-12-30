@@ -1714,6 +1714,14 @@ impl TickCursor {
         self.inner.stall.fetch_max(until, AtomicOrdering::Relaxed);
     }
 
+    /// Only a wait that goes beyond this access adds a stall.
+    #[inline]
+    fn stall_if_ahead(&self, target: u64) {
+        if target > self.get() {
+            self.stall_until(target);
+        }
+    }
+
     /// The tick the access just made was held to ([`TickCursor::stall_until`]),
     /// clearing it, or zero for none.
     ///
@@ -4920,13 +4928,24 @@ struct ReaderLine {
 }
 
 impl ReaderLine {
+    #[inline]
+    fn current(&self, requester: u32) -> bool {
+        self.cursor.requester() == requester
+            && self.cursor.inner.views.load(AtomicOrdering::Relaxed) == self.views
+    }
+
+    /// Convert a device deadline to an absolute requester tick. In
+    /// particular, a capped read view cannot stall beyond the round.
+    #[inline]
+    fn reach(&self, until: u64) -> Option<u64> {
+        Some(self.base_cursor.saturating_add(self.line.reach(until)?))
+    }
+
     /// Where an access carrying `requester` stands now, if this line is that
     /// runnable's and its view has not been replaced since.
     #[inline]
     fn at(&self, requester: u32) -> Option<u64> {
-        if self.cursor.requester() != requester
-            || self.cursor.inner.views.load(AtomicOrdering::Relaxed) != self.views
-        {
+        if !self.current(requester) {
             return None;
         }
         let elapsed = self.cursor.get().saturating_sub(self.base_cursor);
@@ -5003,6 +5022,15 @@ impl LazyLink {
             .set_quiet(!self.gate.loud.load(AtomicOrdering::Relaxed));
         handle.slot.state.lock().gate = Some(Arc::clone(&self.gate));
         *self.handle.lock() = Some(handle);
+    }
+
+    /// Whether a scheduler has attached a handle to this link.
+    /// Use this when an unconnected device must skip an access charge.
+    #[inline]
+    #[must_use]
+    pub fn is_attached(&self) -> bool {
+        // A cached view can only come from an attached handle.
+        self.gate.aimed.load(AtomicOrdering::Relaxed) || self.handle.lock().is_some()
     }
 
     /// The handle, if one was attached: for everything that is not the
@@ -5240,6 +5268,44 @@ impl LazyLink {
             }
         }
         self.accessor_slow(requester)
+    }
+
+    /// Hold an access until this device reaches `until` in its own
+    /// clock domain, as [`LazyHandle::stall_requester`] does.
+    ///
+    /// A bridge charging every transfer can reuse the live view or the
+    /// reader line established by [`LazyLink::accessor_tick`]. Without
+    /// a current view for this requester, use the handle directly.
+    /// Returns false when the access cannot be charged, including for
+    /// anonymous accesses or a link without a handle. Call with no device
+    /// lock held.
+    pub fn stall_requester(&self, requester: u32, until: u64) -> bool {
+        if requester == 0 {
+            return false;
+        }
+        if self.gate.aimed.load(AtomicOrdering::Relaxed) {
+            let aim = self.aim.lock();
+            if let Some(aim) = aim.as_ref() {
+                if let Some(live) = &aim.live
+                    && live.cursor.requester() == requester
+                    && live.ratio.num != 0
+                {
+                    live.cursor.stall_if_ahead(live.reach(until));
+                    return true;
+                }
+                if let Some(reader) = &aim.reader
+                    && reader.current(requester)
+                {
+                    let Some(target) = reader.reach(until) else {
+                        return false;
+                    };
+                    reader.cursor.stall_if_ahead(target);
+                    return true;
+                }
+            }
+        }
+        self.handle()
+            .is_some_and(|handle| handle.stall_requester(requester, until))
     }
 
     /// [`LazyLink::accessor_tick`] when the link holds no line to follow.
@@ -5851,15 +5917,13 @@ impl LazyHandle {
                 let Some(line) = cursor.line_in(self.id) else {
                     return false;
                 };
-                let Some(ahead) = line.line.reach(until) else {
+                let Some(target) = line.reach(until) else {
                     return false;
                 };
-                line.base_cursor.saturating_add(ahead)
+                target
             }
         };
-        if target > cursor.get() {
-            cursor.stall_until(target);
-        }
+        cursor.stall_if_ahead(target);
         true
     }
 }
