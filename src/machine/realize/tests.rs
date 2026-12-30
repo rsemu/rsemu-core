@@ -3105,3 +3105,64 @@ fn loading_a_declined_round_drops_later_posts_at_its_frontier() {
     assert_eq!(recorder.log(), kept);
     assert_eq!(peek(&machine, 0x0044), 2);
 }
+
+#[test]
+fn an_extra_oscillator_rejects_a_snapshot_before_loading_ram() {
+    let mut source = toy();
+    source.run_for(a_millisecond()).unwrap();
+    let mut target = build(
+        "toy.machine",
+        &TOY.replace("osc master", "osc spare = 1 Hz\n  osc master"),
+        &registry(),
+        &BuildOptions::new().with_bindings(bindings()),
+    )
+    .unwrap();
+    let original = target.save().unwrap();
+    let error = target.load(&source.save().unwrap()).unwrap_err();
+    assert!(error.to_string().contains("oscillators"), "{error}");
+    assert!(
+        target.save().unwrap() == original,
+        "rejected snapshot changed the machine"
+    );
+}
+
+/// Keep valid framing so the error reaches the scheduler, wire decoder,
+/// or device lookup. Each failure used to leave the earlier devices loaded.
+#[test]
+fn bad_machine_chunks_leave_devices_clocks_and_wires_alone() {
+    use crate::machine::machine::{CLOCK_PATH, SCHED_PATH, WIRE_PATH};
+    use crate::state::StateWriter;
+    let mut source = toy();
+    source.schedule_after_ticks("timer", 10, 7).unwrap();
+    source.run_for(a_millisecond()).unwrap();
+    let bytes = source.save().unwrap();
+    let reader = StateReader::new(&bytes).unwrap();
+    for bad in [SCHED_PATH, WIRE_PATH, CLOCK_PATH, "timer"] {
+        let mut writer = StateWriter::new(source.shape().clone());
+        for c in reader.chunks() {
+            if bad == c.path && bad == "timer" {
+                continue;
+            }
+            let mut out = writer.chunk(c.path, c.class, c.version).unwrap();
+            let loaded = reader
+                .load(c.path, c.class, c.version, &Migrations::new())
+                .unwrap();
+            let mut data = loaded.data().to_vec();
+            if bad == c.path {
+                if bad == SCHED_PATH {
+                    data[24..32].copy_from_slice(&42u64.to_le_bytes()); // invalid cursor
+                } else {
+                    data.pop(); // short list
+                }
+            }
+            out.write_all(&data).unwrap();
+        }
+        let mut target = toy();
+        let before = target.save().unwrap();
+        target.load(&writer.to_vec().unwrap()).expect_err(bad);
+        assert!(
+            target.save().unwrap() == before,
+            "changed state on rejecting {bad}"
+        );
+    }
+}

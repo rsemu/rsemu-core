@@ -733,6 +733,12 @@ impl EventQueue {
     /// or if any is at or above `next_seq` — either would let a later event
     /// win a tie against an earlier one.
     pub fn restore(&mut self, now: GlobalTime, next_seq: u64, events: &[Event]) -> SchedResult<()> {
+        Self::validate_events(next_seq, events)?;
+        self.install_events(now, next_seq, events);
+        Ok(())
+    }
+
+    fn validate_events(next_seq: u64, events: &[Event]) -> SchedResult<()> {
         let mut seen = BTreeSet::new();
         for e in events {
             if e.id.0 >= next_seq {
@@ -746,7 +752,10 @@ impl EventQueue {
                 ));
             }
         }
+        Ok(())
+    }
 
+    fn install_events(&mut self, now: GlobalTime, next_seq: u64, events: &[Event]) {
         for bucket in &mut self.near {
             bucket.clear();
         }
@@ -761,7 +770,6 @@ impl EventQueue {
         for e in events {
             self.push_entry(e.clone());
         }
-        Ok(())
     }
 
     /// The number of queued events, cancelled-but-not-yet-reached ones included.
@@ -10008,6 +10016,13 @@ impl Scheduler {
     /// a registered runnable, or if the event set is not internally consistent
     /// — see [`EventQueue::restore`].
     pub fn restore(&mut self, snapshot: &SchedulerSnapshot) -> SchedResult<()> {
+        self.validate_snapshot(snapshot)?;
+        self.install_snapshot(snapshot);
+        Ok(())
+    }
+
+    /// Check before a machine restore hands any chunk to a device.
+    pub(crate) fn validate_snapshot(&self, snapshot: &SchedulerSnapshot) -> SchedResult<()> {
         let count = self.runnables.len();
         if (count == 0 && snapshot.cursor != 0) || (count > 0 && snapshot.cursor >= count) {
             return Err(SchedError::InvalidSnapshot(
@@ -10024,8 +10039,14 @@ impl Scheduler {
                 "the last executed round cannot have ended past the instant the machine was run to",
             ));
         }
+        EventQueue::validate_events(snapshot.next_seq, &snapshot.events)
+    }
+
+    /// Install a snapshot already checked against these runnables. The
+    /// machine has restored the device state and clock positions by now.
+    pub(crate) fn install_snapshot(&mut self, snapshot: &SchedulerSnapshot) {
         self.queue
-            .restore(snapshot.now, snapshot.next_seq, &snapshot.events)?;
+            .install_events(snapshot.now, snapshot.next_seq, &snapshot.events);
         self.now = snapshot.now;
         self.reached = snapshot.reached;
         self.frontier = snapshot.frontier;
@@ -10044,7 +10065,6 @@ impl Scheduler {
             let host_nanos = clock.monotonic_nanos();
             self.rate.reset(host_nanos, self.now);
         }
-        Ok(())
     }
 }
 

@@ -1580,6 +1580,12 @@ impl Machine {
     /// differently-shaped machine fails with a diff naming what moved rather
     /// than by loading nonsense into the wrong device (§4.5).
     ///
+    /// The loader resolves all chunks and migrations, checks the scheduler
+    /// and parses the clock and wire tables before touching a device.
+    /// Device-specific payloads and clock settings that depend on loaded
+    /// registers are applied in place. An error during that phase can leave
+    /// a partially restored machine.
+    ///
     /// The realize sweep runs afterwards: a restored machine is as inconsistent
     /// as a fresh one until every gate drives what its inputs imply.
     ///
@@ -1590,15 +1596,27 @@ impl Machine {
     pub fn load_with(&mut self, bytes: &[u8], migrations: &Migrations) -> Result<()> {
         let reader = StateReader::new(bytes)?;
         reader.check_shape(&self.shape)?;
+        // Keep the staged chunks borrowed unless a migration actually
+        // rewrites one. In particular, preflight does not copy guest RAM.
+        let mut devices = Vec::with_capacity(self.devices.len());
         for entry in &self.devices {
-            let chunk = reader.load(
+            devices.push(reader.load(
                 &entry.path,
                 entry.class.name,
                 entry.class.version,
                 migrations,
-            )?;
-            let mut r = chunk.reader();
-            entry.device.load(&mut r)?;
+            )?);
+        }
+        let sched = reader.load(SCHED_PATH, SCHED_CLASS, MACHINE_STATE_VERSION, migrations)?;
+        let saved_sched = read_sched(self.sched.forest(), &mut sched.reader())?;
+        self.sched.validate_snapshot(&saved_sched.snapshot)?;
+        let clocks = reader.load(CLOCK_PATH, CLOCK_CLASS, MACHINE_STATE_VERSION, migrations)?;
+        let saved_clocks = read_clocks(self.sched.forest(), &mut clocks.reader())?;
+        let wires = reader.load(WIRE_PATH, WIRE_CLASS, MACHINE_STATE_VERSION, migrations)?;
+        let drives = read_wires(&self.nets, &mut wires.reader())?;
+
+        for (entry, chunk) in self.devices.iter().zip(devices) {
+            entry.device.load(&mut chunk.reader())?;
         }
         // Before the clocks, and that order is load-bearing. A rating is
         // asked for by whichever device drives the domain: a controller that
@@ -1619,8 +1637,6 @@ impl Machine {
         // registers already say what the forest is only about to become, and
         // the saved forest is the one to restore — the held requests come
         // back with the scheduler and land where they would have.
-        let sched = reader.load(SCHED_PATH, SCHED_CLASS, MACHINE_STATE_VERSION, migrations)?;
-        let saved_sched = read_sched(self.sched.forest(), &mut sched.reader())?;
         self.sched.forest_mut().restore_ratings(&[])?;
         if saved_sched.hold.is_some() {
             let control = self.sched.clock_control();
@@ -1629,14 +1645,12 @@ impl Machine {
         } else {
             self.sched.apply_clock_requests()?;
         }
-        let clocks = reader.load(CLOCK_PATH, CLOCK_CLASS, MACHINE_STATE_VERSION, migrations)?;
-        load_clocks(self.sched.forest_mut(), &mut clocks.reader())?;
+        load_clocks(self.sched.forest_mut(), saved_clocks)?;
         // After the clocks: the scheduler's restore republishes every lazily
         // advanced device's domain position, which is only right once the tick
         // counters those positions come from are back.
-        load_sched(&mut self.sched, saved_sched)?;
-        let wires = reader.load(WIRE_PATH, WIRE_CLASS, MACHINE_STATE_VERSION, migrations)?;
-        load_wires(&self.nets, &mut wires.reader())?;
+        load_sched(&mut self.sched, saved_sched);
+        load_wires(&self.nets, drives);
         self.deferred.drain();
         // Every input any device has is the saved machine's from here on.
         for entry in &self.devices {
@@ -2094,7 +2108,21 @@ fn save_clocks(forest: &ClockForest, sink: &mut impl Sink) -> Result<()> {
 }
 
 /// Restore what [`save_clocks`] wrote.
-fn load_clocks<'a>(forest: &mut ClockForest, src: &mut impl Source<'a>) -> Result<()> {
+/// Parsed before any device loads. Applying the counters must wait for
+/// devices that rebuild a clock tree from their saved registers.
+struct SavedClocks {
+    oscillators: Vec<OscillatorId>,
+    domains: Vec<DomainId>,
+    positions: Vec<u64>,
+    ticks: Vec<u64>,
+    leads: Vec<(DomainId, u64)>,
+    anchors: Vec<(u64, u128)>,
+    multipliers: Vec<u64>,
+    phases: Vec<(DomainId, u64)>,
+    ratings: Option<Vec<RateRequest>>,
+}
+
+fn read_clocks<'a>(forest: &ClockForest, src: &mut impl Source<'a>) -> Result<SavedClocks> {
     let domains: Vec<_> = forest.domains().collect();
     let oscillators: Vec<_> = forest.oscillators().collect();
     let domain_named = |index: u64| {
@@ -2190,6 +2218,31 @@ fn load_clocks<'a>(forest: &mut ClockForest, src: &mut impl Source<'a>) -> Resul
         ratings = Some(list);
     }
 
+    Ok(SavedClocks {
+        oscillators,
+        domains,
+        positions,
+        ticks,
+        leads,
+        anchors,
+        multipliers,
+        phases,
+        ratings,
+    })
+}
+
+fn load_clocks(forest: &mut ClockForest, saved: SavedClocks) -> Result<()> {
+    let SavedClocks {
+        oscillators,
+        domains,
+        positions,
+        ticks,
+        leads,
+        anchors,
+        multipliers,
+        phases,
+        ratings,
+    } = saved;
     // The ratings before the unit, which is a multiple of their numerators.
     // A snapshot without the section is of a forest whose every rating was
     // the declared one — or is from a build that did not write it, and the
@@ -2302,12 +2355,11 @@ struct SavedSched {
 }
 
 /// Restore what [`read_sched`] read.
-fn load_sched(sched: &mut Scheduler, saved: SavedSched) -> Result<()> {
-    sched.restore(&saved.snapshot)?;
+fn load_sched(sched: &mut Scheduler, saved: SavedSched) {
+    sched.install_snapshot(&saved.snapshot);
     if let Some((at, rates, gates)) = saved.hold {
         sched.restore_clock_hold(at, &rates, &gates);
     }
-    Ok(())
 }
 
 /// Read what [`save_sched`] wrote, against `forest` for the crystals and
@@ -2409,8 +2461,10 @@ fn save_wires(nets: &[Net], sink: &mut impl Sink) -> Result<()> {
     Ok(())
 }
 
-/// Restore what [`save_wires`] wrote.
-fn load_wires<'a>(nets: &[Net], src: &mut impl Source<'a>) -> Result<()> {
+type SavedDrives = Vec<Vec<(WireId, Drive)>>;
+
+/// Decode all nets before changing the drive of any source.
+fn read_wires<'a>(nets: &[Net], src: &mut impl Source<'a>) -> Result<SavedDrives> {
     // A net encodes at least its own source count.
     let count = src.read_seq_len(8)? as usize;
     if count != nets.len() {
@@ -2419,7 +2473,8 @@ fn load_wires<'a>(nets: &[Net], src: &mut impl Source<'a>) -> Result<()> {
             nets.len()
         )));
     }
-    for net in nets {
+    let mut saved = Vec::with_capacity(count);
+    for _ in 0..count {
         // Nine bytes per source: a `u64` id and a drive byte.
         let sources = src.read_seq_len(9)? as usize;
         let mut drives = Vec::with_capacity(sources.min(src.remaining()));
@@ -2430,6 +2485,13 @@ fn load_wires<'a>(nets: &[Net], src: &mut impl Source<'a>) -> Result<()> {
                 .ok_or_else(|| Error::State(format!("wire drive {byte} is not a drive code")))?;
             drives.push((id, drive));
         }
+        saved.push(drives);
+    }
+    Ok(saved)
+}
+
+fn load_wires(nets: &[Net], saved: SavedDrives) {
+    for (net, drives) in nets.iter().zip(saved) {
         net.wire.restore_drives(&drives);
     }
     // Restoring a level does not *deliver* it, and a sink's own fan-in is
@@ -2440,7 +2502,6 @@ fn load_wires<'a>(nets: &[Net], src: &mut impl Source<'a>) -> Result<()> {
     for net in nets {
         net.wire.refresh();
     }
-    Ok(())
 }
 
 #[cfg(test)]
