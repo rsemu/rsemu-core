@@ -3003,3 +3003,105 @@ fn settling_a_board_with_devices_and_events_loses_no_time() {
     assert_eq!(settled.deferred(), crate::clock::GlobalTime::ZERO);
     assert_eq!(ticks(&settled), ticks(&plain));
 }
+
+/// A recording can fork in the middle of a keyframe interval. The
+/// history before the fork must be played back, then remain available
+/// for another rewind. Only events in the replaced future disappear.
+#[test]
+fn a_recording_replays_input_between_the_keyframe_and_the_fork() {
+    let mut machine = toy_with_a_millisecond_quantum();
+    let (recorder, channel) = attach_keys(&mut machine, Recorder::recording());
+    let ms = a_millisecond();
+    let mut timeline =
+        crate::machine::Timeline::new(Arc::clone(&recorder), GlobalTime::from_nanos(10_000_000));
+    timeline.run_for(&mut machine, ms).unwrap();
+    recorder.post(&channel, &[0x42]).unwrap();
+    recorder.post(&channel, &[0x43]).unwrap();
+    let target = GlobalTime::from_nanos(2_000_000);
+    timeline.run_until(&mut machine, target).unwrap();
+    assert_eq!(machine.scheduler().frontier(), target);
+    let saved = machine.save().unwrap();
+    let prefix = recorder.log();
+
+    // The input stamped exactly at the target belongs to its next round.
+    recorder.post(&channel, &[0x44]).unwrap();
+    timeline.run_for(&mut machine, ms).unwrap();
+    assert_eq!(peek(&machine, 0x0044), 0x44);
+    assert_eq!(timeline.keyframes(), 1);
+    for replacement in [0x55, 0x66] {
+        recorder.post(&channel, &[0xff]).unwrap(); // queued, never delivered
+        assert_eq!(timeline.rewind_to(&mut machine, target).unwrap(), target);
+        assert_eq!(peek(&machine, 0x0044), 0x43);
+        assert_eq!(machine.save().unwrap(), saved);
+        assert_eq!(recorder.log(), prefix);
+        recorder.post(&channel, &[replacement]).unwrap();
+        timeline.run_for(&mut machine, ms).unwrap();
+        assert_eq!(peek(&machine, 0x0044), u64::from(replacement));
+        assert_eq!(recorder.log().len(), 3);
+        assert_eq!(recorder.log().events()[2].at, target);
+    }
+
+    let mut replay = toy_with_a_millisecond_quantum();
+    let (replaying, _) = attach_keys(&mut replay, Recorder::replaying(recorder.log()));
+    let mut branch = crate::machine::Timeline::with_default_cadence(Arc::clone(&replaying));
+    branch.run_until(&mut replay, machine.now()).unwrap();
+    assert_eq!(machine.state_hash().unwrap(), replay.state_hash().unwrap());
+    branch.rewind_to(&mut replay, target).unwrap();
+    assert_eq!(replay.save().unwrap(), saved);
+    assert_eq!(replaying.log().len(), 3, "replay keeps the future");
+}
+
+/// Several run calls can stop before the same round. Each press is
+/// stamped at the same guest frontier but only one was present at 1.4 ms.
+#[test]
+fn a_recording_can_branch_between_posts_on_one_frontier() {
+    let us = |n: u64| GlobalTime::from_nanos(n * 1_000);
+    for intermediate in [false, true] {
+        let mut machine = toy_with_a_millisecond_quantum();
+        let (recorder, channel) = attach_keys(&mut machine, Recorder::recording());
+        let mut timeline = crate::machine::Timeline::new(Arc::clone(&recorder), us(10_000));
+        timeline.run_until(&mut machine, us(1200)).unwrap();
+        recorder.post(&channel, &[1]).unwrap();
+        timeline.run_until(&mut machine, us(1400)).unwrap();
+        let first = machine.save().unwrap();
+        if intermediate {
+            timeline.snapshot(&machine).unwrap();
+        }
+        recorder.post(&channel, &[2]).unwrap();
+        timeline.run_until(&mut machine, us(1600)).unwrap();
+        let second = machine.save().unwrap();
+        recorder.post(&channel, &[3]).unwrap();
+        timeline.run_until(&mut machine, us(3000)).unwrap();
+        assert!(recorder.log().events().iter().all(|e| e.at == us(1000)));
+
+        timeline.rewind_to(&mut machine, us(1600)).unwrap();
+        assert_eq!(peek(&machine, 0x0044), 2);
+        assert_eq!(recorder.log().len(), 2);
+        assert_eq!(machine.save().unwrap(), second);
+        timeline.rewind_to(&mut machine, us(1400)).unwrap();
+        assert_eq!(peek(&machine, 0x0044), 1);
+        assert_eq!(recorder.log().len(), 1);
+        assert_eq!(machine.save().unwrap(), first);
+    }
+}
+
+#[test]
+fn loading_a_declined_round_drops_later_posts_at_its_frontier() {
+    let mut machine = toy_with_a_millisecond_quantum();
+    let (recorder, channel) = attach_keys(&mut machine, Recorder::recording());
+    for byte in 1..=2 {
+        recorder.post(&channel, &[byte]).unwrap();
+        run_to(
+            &mut machine,
+            GlobalTime::from_nanos(200_000 * u64::from(byte)),
+        );
+    }
+    let saved = machine.save().unwrap();
+    let kept = recorder.log();
+    recorder.post(&channel, &[3]).unwrap();
+    run_to(&mut machine, a_millisecond());
+    assert_eq!(recorder.log().len(), 3);
+    machine.load(&saved).unwrap();
+    assert_eq!(recorder.log(), kept);
+    assert_eq!(peek(&machine, 0x0044), 2);
+}

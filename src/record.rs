@@ -873,7 +873,34 @@ struct RecorderState {
     pending: Vec<(Channel, Vec<u8>)>,
     log: InputLog,
     cursor: usize,
+    /// A recording timeline is replaying from a keyframe to its new
+    /// end. New posts wait in `pending` until the rewind is complete.
+    history_end: Option<usize>,
+    /// A round can be declined several times at one frontier. The log
+    /// records that frontier for deterministic guest execution. Only a
+    /// live timeline also needs the later host-visible instant at which
+    /// each such batch was delivered and its first index in the log.
+    delayed: Vec<(GlobalTime, usize)>,
     sealed: bool,
+}
+
+impl RecorderState {
+    /// A replay must not include a post made after the target even if
+    /// the event carries a much earlier frontier as its guest timestamp.
+    fn delayed_limit(&self, at: GlobalTime) -> usize {
+        let i = self.delayed.partition_point(|(when, _)| *when < at);
+        self.delayed
+            .get(i)
+            .map_or(self.log.len(), |&(_, start)| start)
+    }
+
+    fn truncate(&mut self) {
+        self.log.events.truncate(self.cursor);
+        let keep = self
+            .delayed
+            .partition_point(|&(_, index)| index < self.cursor);
+        self.delayed.truncate(keep);
+    }
 }
 
 /// The seam itself: one per machine, shared by every host thread that feeds it.
@@ -886,6 +913,18 @@ pub struct Recorder {
     /// [`LockRank::LEAF`]: taken at a round boundary and from host threads,
     /// never from inside a guest access, and never held across an outward call.
     state: Mutex<RecorderState>,
+}
+
+/// Keep the prefix actually delivered, including on an early return
+/// from the forward run. No recorder lock is held while the machine runs.
+pub(crate) struct HistoryReplay<'a>(&'a Recorder);
+
+impl Drop for HistoryReplay<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.truncate();
+        state.history_end = None;
+    }
 }
 
 impl Recorder {
@@ -911,10 +950,26 @@ impl Recorder {
                     pending: Vec::new(),
                     log,
                     cursor: 0,
+                    history_end: None,
+                    delayed: Vec::new(),
                     sealed: false,
                 },
             ),
         }
+    }
+
+    /// Defer truncating a recording until the timeline has run forward
+    /// from the restored snapshot. The load itself positions the cursor
+    /// using the saved frontier, just as for a replay. A rejected load
+    /// that never moves the cursor must leave the entire log intact.
+    pub(crate) fn replay_history(&self, to: GlobalTime) -> Option<HistoryReplay<'_>> {
+        if self.mode == Mode::Replay {
+            return None;
+        }
+        let mut state = self.state.lock();
+        state.history_end = Some(state.delayed_limit(to));
+        state.cursor = state.log.len();
+        Some(HistoryReplay(self))
     }
 
     /// Which way this recorder runs.
@@ -1038,6 +1093,12 @@ impl Recorder {
     /// [`Error::State`] if the log refuses an append, which means virtual time
     /// went backwards between rounds.
     pub fn deliver(&self, now: GlobalTime) -> Result<usize> {
+        self.deliver_at(now, now)
+    }
+
+    /// Stamp events at the guest frontier. For a declined round the
+    /// caller may have seen a later time on its last return.
+    pub(crate) fn deliver_at(&self, now: GlobalTime, visible: GlobalTime) -> Result<usize> {
         // Phase one, under the lock: decide what goes out, and to whom.
         let batch: Vec<(Arc<dyn InputSink>, Vec<u8>)> = {
             let mut state = self.state.lock();
@@ -1046,9 +1107,10 @@ impl Recorder {
             // missed everything already delivered, which is the thing
             // `register` refuses.
             state.sealed = true;
-            match self.mode {
-                Mode::Record => {
+            match (self.mode, state.history_end.is_some()) {
+                (Mode::Record, false) => {
                     let drained = ::core::mem::take(&mut state.pending);
+                    let start = state.log.len();
                     let mut batch = Vec::with_capacity(drained.len());
                     for (channel, payload) in drained {
                         // An unregistered channel cannot reach here: `post`
@@ -1063,9 +1125,12 @@ impl Recorder {
                         })?;
                         batch.push((sink, payload));
                     }
+                    if visible > now && state.log.len() > start {
+                        state.delayed.push((visible, start));
+                    }
                     batch
                 }
-                Mode::Replay => {
+                (Mode::Replay, _) | (Mode::Record, true) => {
                     // The log is delivery-ordered, so where the cursor stops is
                     // a binary search rather than a walk — which matters on a
                     // long session, where this runs once per scheduling round.
@@ -1073,6 +1138,7 @@ impl Recorder {
                         .log
                         .events
                         .partition_point(|e| e.at <= now)
+                        .min(state.history_end.unwrap_or(usize::MAX))
                         .max(state.cursor);
                     let mut batch = Vec::with_capacity(end - state.cursor);
                     for index in state.cursor..end {
@@ -1151,7 +1217,7 @@ impl Recorder {
     /// by fresh input creates a new future, and keeping the old one would make
     /// the recording describe a run that never happened.
     pub fn rewind_to(&self, at: GlobalTime) {
-        self.rewind(at, false);
+        self.rewind(at, false, None);
     }
 
     /// [`Recorder::rewind_to`] for a machine restored to a state in which
@@ -1169,11 +1235,18 @@ impl Recorder {
     /// them again — or, recording, dropping them from the log — would make
     /// the log describe a different run.
     pub fn rewind_past(&self, at: GlobalTime) {
-        self.rewind(at, true);
+        self.rewind(at, true, None);
     }
 
-    /// The two rewinds: `past` says the events stamped `at` are kept.
-    fn rewind(&self, at: GlobalTime, past: bool) {
+    /// Restore a snapshot after a declined round. A live recording can
+    /// distinguish batches that had already arrived at this stop from
+    /// those that only arrived on a later visit to the same frontier.
+    pub(crate) fn rewind_declined(&self, frontier: GlobalTime, visible: GlobalTime) {
+        self.rewind(frontier, true, Some(visible));
+    }
+
+    /// `past` says the events stamped `at` are kept.
+    fn rewind(&self, at: GlobalTime, past: bool, visible: Option<GlobalTime>) {
         let sinks: Vec<Arc<dyn InputSink>> = {
             let mut state = self.state.lock();
             state.pending.clear();
@@ -1182,9 +1255,9 @@ impl Recorder {
             } else {
                 state.log.index_at(at)
             };
-            state.cursor = index;
-            if self.mode == Mode::Record {
-                state.log.events.truncate(index);
+            state.cursor = visible.map_or(index, |time| index.min(state.delayed_limit(time)));
+            if self.mode == Mode::Record && state.history_end.is_none() {
+                state.truncate();
             }
             state.channels.values().cloned().collect()
         };

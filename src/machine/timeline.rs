@@ -47,6 +47,12 @@
 //! option, and it is the one that also works for a debugger loading a snapshot
 //! with no timeline in sight.
 //!
+//! Live recordings also remember the first log index of each batch
+//! posted after a declined round. Two stops can share a guest frontier.
+//! Rewinding between them keeps only the batches received before that
+//! stop. This extra timing is local to the session. Exported logs keep
+//! the guest frontier, so replay is independent of host scheduling.
+//!
 //! # What a rewind does to host state that cannot be rewound
 //!
 //! The interesting half, and it is not solvable — only decidable. Three kinds
@@ -422,14 +428,11 @@ impl Timeline {
     /// can stop short: a round that would overrun the target is declined rather
     /// than split.
     ///
-    /// **The recorder must be replaying** for the forward run to reproduce the
-    /// original. A recording recorder is allowed and does something different
-    /// and deliberate: it truncates its log at `at`, so the run forward from
-    /// there records a *new* future. That is what an interactive rewind wants —
-    /// go back, do something else — and it is why
-    /// [`Recorder::rewind_to`](crate::record::Recorder::rewind_to)
-    /// truncates rather than keeping a branch. rsemu has one timeline, not a
-    /// tree of them.
+    /// Both modes replay the logged inputs between the keyframe and
+    /// the point reached. In record mode the consumed events stay in the
+    /// log, the old future is discarded and recording resumes there.
+    /// Replay mode retains the complete log. A plain [`Machine::load`]
+    /// without a timeline still truncates a recording at the snapshot.
     ///
     /// # Errors
     ///
@@ -457,20 +460,22 @@ impl Timeline {
                 },
             })?;
 
-        let keyframe = self.keyframes[index].clone();
-        // `Machine::load` rewinds the seam itself, to the instant it restored —
-        // it has to, so that a debugger loading a snapshot without a timeline
-        // is not left delivering against an instant the machine has left. That
-        // is exactly `keyframe.at`, so there is nothing to do here afterwards.
+        // Machine::load positions the input cursor at the keyframe.
+        // Hold on to the old future until we know how much of it was
+        // delivered, even if a round ends short of the requested target.
+        let recorder = Arc::clone(&self.recorder);
+        let keyframe = &self.keyframes[index];
+        let restored = keyframe.at;
+        let _replay = recorder.replay_history(at);
         machine.load(&keyframe.bytes)?;
-        debug_assert_eq!(machine.now(), keyframe.at);
+        debug_assert_eq!(machine.now(), restored);
         // Everything after the restored keyframe is a future that no longer
         // exists. Keeping it would let a later rewind land on a snapshot of a
         // run that has been replaced.
         self.keyframes.truncate(index + 1);
-        self.due = keyframe.at.saturating_add(self.cadence);
+        self.due = restored.saturating_add(self.cadence);
 
-        if at > keyframe.at {
+        if at > restored {
             self.run_until(machine, at)?;
         }
         Ok(machine.now())

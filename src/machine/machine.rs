@@ -1668,7 +1668,7 @@ impl Machine {
                 // gone, and the input stamped with it is part of the state
                 // just loaded. Delivering it again would be delivering it
                 // twice.
-                recorder.rewind_past(at);
+                recorder.rewind_declined(at, self.sched.now());
             } else {
                 // The last round executed and nothing has stood on where it
                 // ended since: its input is still to come.
@@ -1876,7 +1876,7 @@ impl Machine {
     /// landed on the frontier.
     fn pump_inputs(&mut self) -> Result<()> {
         if let Some(recorder) = &self.recorder
-            && recorder.deliver(self.sched.frontier())? != 0
+            && recorder.deliver_at(self.sched.frontier(), self.sched.now())? != 0
         {
             self.sched.reopen_declined();
         }
