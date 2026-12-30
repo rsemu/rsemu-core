@@ -2729,16 +2729,21 @@ impl ReadLine {
 
     /// The slot tick `elapsed` runnable ticks along the line.
     ///
-    /// `u128` in the middle: this runs once per *timer read*, not once per bus
-    /// access, so there is nothing to buy with [`Ratio::forward`]'s saturating
-    /// shortcut here.
+    /// Per transfer on a timed bus. Use a single word for the common
+    /// case and the full product when the scaled distance needs it.
     #[inline]
     fn at(self, elapsed: u64) -> u64 {
-        let whole = (u128::from(self.rem) + u128::from(elapsed) * u128::from(self.num))
-            / u128::from(self.den);
-        u64::try_from(whole)
-            .map_or(u64::MAX, |w| self.base.saturating_add(w))
-            .min(self.cap)
+        let whole = match elapsed
+            .checked_mul(self.num)
+            .and_then(|n| n.checked_add(self.rem))
+        {
+            Some(scaled) => scaled / self.den,
+            None => {
+                let scaled = u128::from(self.rem) + u128::from(elapsed) * u128::from(self.num);
+                u64::try_from(scaled / u128::from(self.den)).unwrap_or(u64::MAX)
+            }
+        };
+        self.base.saturating_add(whole).min(self.cap)
     }
 }
 
@@ -2755,7 +2760,11 @@ impl ReadLine {
         if self.num == 0 || tick > self.cap {
             return None;
         }
-        let ahead = u128::from(tick.saturating_sub(self.base));
+        let ahead = tick.saturating_sub(self.base);
+        if let Some(scaled) = ahead.checked_mul(self.den) {
+            return Some(scaled.saturating_sub(self.rem).div_ceil(self.num));
+        }
+        let ahead = u128::from(ahead);
         let need = (ahead * u128::from(self.den)).saturating_sub(u128::from(self.rem));
         Some(u64::try_from(need.div_ceil(u128::from(self.num))).unwrap_or(u64::MAX))
     }

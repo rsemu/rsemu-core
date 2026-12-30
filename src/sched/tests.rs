@@ -6513,3 +6513,39 @@ fn ending_a_turn_outside_a_run_call_does_nothing() {
     assert!(!cursor.end_turn(16_000));
     assert_eq!(sched.forest().ticks(sys).unwrap(), 16_000);
 }
+
+/// Fractional clock conversion is used in both directions on every
+/// timed transfer. Include overflow of the product and of the final
+/// phase addition, saturated absolute ticks, gated clocks and caps.
+#[test]
+fn reader_positions_and_stall_deadlines_match_wide_arithmetic() {
+    let max = u64::MAX;
+    let values = [0, 1, 2, 11, 1 << 32, max / 2, max - 1, max];
+    for num in values {
+        for den in [1, 2, 7, 1 << 32, max] {
+            for rem in [0, den - 1] {
+                for (base, cap) in [(0, max), (3, 11), (max - 1, max)] {
+                    let line = ReadLine {
+                        base,
+                        num,
+                        den,
+                        rem,
+                        cap,
+                    };
+                    for x in values {
+                        let scaled = u128::from(x) * u128::from(num) + u128::from(rem);
+                        let ticks = scaled / u128::from(den);
+                        let at = (ticks + u128::from(base)).min(u128::from(cap));
+                        assert_eq!(u128::from(line.at(x)), at, "{line:?} at {x}");
+                        let reach = (num != 0 && x <= cap).then(|| {
+                            let ahead = u128::from(x.saturating_sub(base));
+                            let need = (ahead * u128::from(den)).saturating_sub(u128::from(rem));
+                            u64::try_from(need.div_ceil(u128::from(num))).unwrap_or(max)
+                        });
+                        assert_eq!(line.reach(x), reach, "{line:?} reach {x}");
+                    }
+                }
+            }
+        }
+    }
+}
