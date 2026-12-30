@@ -338,6 +338,62 @@ fn a_duplicate_instance_path_is_refused_by_the_shape() {
 // -- chunks -------------------------------------------------------------
 
 #[test]
+fn a_buffered_snapshot_matches_its_encoding_without_copying_payloads() {
+    let mut w = StateWriter::new(demo_shape());
+    assert_eq!(w.encoded_len().unwrap(), w.to_vec().unwrap().len());
+    w.raw_chunk("/mem/ram", "mem.ram", 1, &[0xab; 4096])
+        .unwrap();
+    w.raw_chunk("/cpu0", "cpu.demo", 1, &[]).unwrap();
+    let bytes = w.to_vec().unwrap();
+    assert_eq!(w.encoded_len().unwrap(), bytes.len());
+    let buffered = w.reader();
+    let parsed = StateReader::new(&bytes).unwrap();
+    assert_eq!(buffered.shape(), parsed.shape());
+    assert!(buffered.chunks().eq(parsed.chunks()));
+    for info in buffered.chunks() {
+        let load = |reader: &StateReader<'_>| {
+            reader
+                .load(info.path, info.class, info.version, &Migrations::new())
+                .unwrap()
+                .data()
+                .to_vec()
+        };
+        assert_eq!(load(&buffered), load(&parsed));
+        let chunk = buffered
+            .load(info.path, info.class, info.version, &Migrations::new())
+            .unwrap();
+        assert_eq!(chunk.data().as_ptr(), w.chunks[info.path].data.as_ptr());
+    }
+}
+
+#[test]
+fn direct_payload_fills_match_write_bytes_and_undo_failed_appends() {
+    let mut bytes = Vec::new();
+    let mut expected = Vec::new();
+    let mut w = ChunkWriter { buffer: &mut bytes };
+    for len in [4097, 0, 3] {
+        let data = alloc::vec![0x5a; len];
+        w.write_bytes_with(len, |dst| {
+            assert!(dst.iter().all(|&b| b == 0));
+            dst.copy_from_slice(&data);
+            Ok(())
+        })
+        .unwrap();
+        expected.write_bytes(&data).unwrap();
+        assert!(
+            w.write_bytes_with(len, |dst| {
+                dst.fill(0xff);
+                Err(state_error("failed read".to_string()))
+            })
+            .is_err()
+        );
+        assert_eq!(w.len(), expected.len());
+    }
+    assert!(w.write_bytes_with(usize::MAX, |_| unreachable!()).is_err());
+    assert_eq!(bytes, expected);
+}
+
+#[test]
 fn chunks_round_trip_by_path() {
     let bytes = demo_snapshot(false);
     let r = StateReader::new(&bytes).unwrap();

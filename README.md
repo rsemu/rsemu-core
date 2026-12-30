@@ -45,6 +45,26 @@ For CPU or device classes, pass a mutable catalog to each family crate's
 `register` function before building. Use `default-features = false` to
 build the core with `no_std` and `alloc` instead of the default `std`.
 
+## Save states and rewind
+
+Use `Machine::save()` for a portable byte vector. `Machine::state_hash()`
+feeds the same encoding into a running hash, so comparing deterministic
+runs avoids allocating a second copy of RAM. For an existing output buffer,
+capture once with `Machine::save_buffered()`, get the size with
+`encoded_len()` and call `write_to()` with a `state::Sink`.
+
+`Machine::load()` checks the snapshot layout before restoring devices in
+place. For an external file, `Machine::load_with_rollback()` also keeps a
+temporary copy of the current state. If a device rejects its payload, the
+machine attempts to restore that copy and preserves queued input. External
+media and host output lie outside this backup. A failed recovery reports
+both errors.
+
+If the machine has a rewind history, use `Timeline::load_snapshot()` for
+external files. It uses rollback and starts a new history on success.
+`Timeline::rewind_to()` keeps using existing keyframes without the extra
+backup.
+
 ## Scheduler guides
 
 - [Execution budgets](docs/techniques/execution-budgets.md) explains how much work a processor gets in a round.

@@ -73,8 +73,8 @@
 //! users restore a snapshot.
 //! `rsemu_save`/`rsemu_load` in `rsemu::wasm` (behind the `wasm` feature) are
 //! §11.7's "take a save state, all client-side with nothing uploaded", and
-//! `web/src/session.js` puts them behind a button. (The `rsemu` binary has no
-//! such command, which is the direction the asymmetry runs.)
+//! `web/src/session.js` puts them behind a button. The native monitor
+//! provides `save` and `load` commands.
 //!
 //! For a long time the mechanism was here and the table was empty:
 //! [`Migrations::register`] was called nowhere outside this module's own tests,
@@ -1246,9 +1246,47 @@ impl StateWriter {
         sink.write_u8(TAG_END)
     }
 
+    /// Read the buffered chunks in canonical order without copying their
+    /// payloads into a contiguous snapshot. Useful for local checkpoints.
+    pub fn reader(&self) -> StateReader<'_> {
+        StateReader {
+            codec: self.codec,
+            integrity: self.integrity,
+            shape: self.shape.clone(),
+            chunks: self
+                .chunks
+                .iter()
+                .map(|(path, chunk)| RawChunk {
+                    path,
+                    class: &chunk.class,
+                    version: chunk.version,
+                    data: &chunk.data,
+                })
+                .collect(),
+        }
+    }
+
+    /// Size in bytes of the snapshot [`StateWriter::write_to`] would emit.
+    /// Counts framing and payload lengths without scanning payload bytes.
+    pub fn encoded_len(&self) -> Result<usize> {
+        struct Count(usize);
+        impl Sink for Count {
+            fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+                self.0 = self
+                    .0
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| state_error("snapshot too large".to_string()))?;
+                Ok(())
+            }
+        }
+        let mut size = Count(0);
+        self.write_to(&mut size)?;
+        Ok(size.0)
+    }
+
     /// Emit the whole snapshot into a fresh [`Vec`].
     pub fn to_vec(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.encoded_len()?);
         self.write_to(&mut out)?;
         Ok(out)
     }
@@ -1267,6 +1305,39 @@ pub struct ChunkWriter<'a> {
 }
 
 impl ChunkWriter<'_> {
+    /// Encode a length-prefixed byte array directly into this chunk.
+    /// The callback receives a zeroed slice of exactly `len` bytes. This
+    /// avoids a temporary buffer when a device can read into a slice.
+    /// The result has the same format as [`Sink::write_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// A length that cannot fit in the chunk or an error from `fill`
+    /// leaves the preceding bytes unchanged and appends nothing.
+    pub fn write_bytes_with(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        let start = self.buffer.len();
+        let end = start
+            .checked_add(8)
+            .and_then(|s| s.checked_add(len))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| state_error("chunk too large".to_string()))?;
+        if self.buffer.capacity() == 0 {
+            *self.buffer = alloc::vec![0; end];
+        } else {
+            self.buffer.resize(end, 0);
+        }
+        self.buffer[start..start + 8].copy_from_slice(&(len as u64).to_le_bytes());
+        if let Err(error) = fill(&mut self.buffer[start + 8..]) {
+            self.buffer.truncate(start);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// How many bytes have been written to this chunk so far.
     pub fn len(&self) -> usize {
         self.buffer.len()

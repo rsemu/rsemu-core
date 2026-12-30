@@ -352,16 +352,17 @@ impl Timeline {
     /// Use this for a debugger or monitor loading a snapshot outside the
     /// current history. A successful load discards every old keyframe,
     /// preserving the recorder, cadence and memory budget. The bytes
-    /// become the first keyframe directly, without a second copy of RAM.
-    /// [`Machine::load`] positions the recorder at the restored instant.
+    /// become the first keyframe directly. [`Machine::load_with_rollback`]
+    /// holds a temporary backup of the current machine during the load,
+    /// and positions the recorder only on success.
     ///
     /// # Errors
     ///
-    /// A different recorder, or any error from [`Machine::load`]. On
+    /// A different recorder, or any error from [`Machine::load_with_rollback`]. On
     /// failure the timeline keeps its keyframes and next snapshot time.
     pub fn load_snapshot(&mut self, machine: &mut Machine, bytes: Vec<u8>) -> Result<()> {
         self.check_attached(machine)?;
-        machine.load(&bytes)?;
+        machine.load_with_rollback(&bytes)?;
         let at = machine.now();
         self.keyframes.clear();
         self.keyframes.push(Keyframe { at, bytes });

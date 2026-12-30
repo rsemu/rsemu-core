@@ -1048,6 +1048,11 @@ fn a_snapshot_round_trips_to_an_identical_state_hash() {
 
     let saved = machine.save().expect("saves");
     let hash = machine.state_hash().expect("hashes");
+    let expected = saved.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    assert_eq!(hash, expected);
+    assert_eq!(machine.nondeterministic_state_hash().unwrap(), expected);
 
     // Into a second machine built from the same description, which is the
     // case that matters: a save state is loaded by a fresh process.
@@ -3193,4 +3198,51 @@ fn an_external_snapshot_starts_a_new_history_only_on_success() {
     assert!(timeline.keyframes() > 1);
     timeline.rewind_to(&mut machine, at).unwrap();
     assert_eq!(machine.save().unwrap(), bytes);
+}
+
+/// A valid container and matching topology can still carry a bad device
+/// payload. The timer loads after RAM and the CPU. Recover those devices
+/// without treating recovery as a fork that discards queued host input.
+#[test]
+fn a_late_device_load_error_preserves_the_live_timeline_and_queued_input() {
+    use crate::state::StateWriter;
+    let mut machine = toy_with_a_millisecond_quantum();
+    let (recorder, channel) = attach_keys(&mut machine, Recorder::recording());
+    let ms = a_millisecond();
+    let mut timeline = crate::machine::Timeline::new(Arc::clone(&recorder), ms);
+    let initial = machine.save().unwrap();
+    let reader = StateReader::new(&initial).unwrap();
+    let mut broken = StateWriter::new(machine.shape().clone());
+    for c in reader.chunks() {
+        let chunk = reader
+            .load(c.path, c.class, c.version, &Migrations::new())
+            .unwrap();
+        let data = chunk.data();
+        let payload = if c.path == "timer" { &data[..1] } else { data };
+        broken
+            .chunk(c.path, c.class, c.version)
+            .unwrap()
+            .write_all(payload)
+            .unwrap();
+    }
+    timeline.run_for(&mut machine, ms).unwrap();
+    recorder.post(&channel, &[0x43]).unwrap();
+    timeline.run_for(&mut machine, ms).unwrap();
+    assert_eq!(peek(&machine, 0x44), 0x43);
+    let before = machine.save().unwrap();
+    let instants = timeline.instants();
+    let log = recorder.log();
+    recorder.post(&channel, &[0x55]).unwrap();
+    timeline
+        .load_snapshot(&mut machine, broken.to_vec().unwrap())
+        .unwrap_err();
+    assert!(
+        before == machine.save().unwrap(),
+        "device state changed on error"
+    );
+    assert_eq!(timeline.instants(), instants);
+    assert_eq!(recorder.log(), log);
+    timeline.run_for(&mut machine, ms).unwrap();
+    assert_eq!(peek(&machine, 0x44), 0x55, "pending input lost");
+    assert_eq!(recorder.log().len(), 2);
 }

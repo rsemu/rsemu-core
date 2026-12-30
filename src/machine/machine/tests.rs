@@ -69,7 +69,12 @@ fn the_scheduler_chunk_carries_where_the_machine_ran_to_only_when_it_differs() {
 
 #[test]
 fn the_state_hash_is_a_function_of_the_bytes() {
-    assert_eq!(fnv1a(b"abc"), fnv1a(b"abc"));
+    let fnv1a = |bytes: &[u8]| {
+        let mut hash = StateHash(0xcbf2_9ce4_8422_2325);
+        hash.write_all(bytes).unwrap();
+        hash.0
+    };
+    assert_eq!(fnv1a(b"abc"), 0xe71f_a219_0541_574b);
     assert_ne!(fnv1a(b"abc"), fnv1a(b"abd"));
     // An empty snapshot still hashes to the FNV offset basis rather than 0,
     // so "no state" and "hash not computed" are distinguishable.

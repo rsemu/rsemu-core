@@ -106,7 +106,7 @@ use crate::sched::{
 };
 use crate::space::{AddressSpace, RequesterId};
 use crate::spin::Detector as SpinDetector;
-use crate::state::{MachineShape, Migrations, Sink, Source, StateReader, StateWriter};
+use crate::state::{LoadedChunk, MachineShape, Migrations, Sink, Source, StateReader, StateWriter};
 use crate::wire::{Drive, Wire, WireId};
 
 /// The snapshot chunk holding the oscillator forest's tick counters.
@@ -1509,6 +1509,18 @@ impl Machine {
     ///
     /// Whatever a device's `save` reports, or a duplicate instance path.
     pub fn save(&self) -> Result<Vec<u8>> {
+        self.save_buffered()?.to_vec()
+    }
+
+    /// Capture the same chunks as [`Machine::save`] without assembling
+    /// them into a second contiguous buffer. Emit them to a [`Sink`] with
+    /// [`StateWriter::write_to`] or inspect them via [`StateWriter::reader`].
+    /// The returned snapshot is independent of subsequent machine activity.
+    ///
+    /// # Errors
+    ///
+    /// As [`Machine::save`].
+    pub fn save_buffered(&self) -> Result<StateWriter> {
         // A device a round's close passed by is saved where one caught up at
         // every close would stand (`Scheduler::sync_lazy_devices`).
         self.sched.sync_every_lazy_device()?;
@@ -1529,7 +1541,7 @@ impl Machine {
             let mut chunk = w.chunk(WIRE_PATH, WIRE_CLASS, MACHINE_STATE_VERSION)?;
             save_wires(&self.nets, &mut chunk)?;
         }
-        w.to_vec()
+        Ok(w)
     }
 
     /// Restore what [`Machine::save`] wrote, upgrading older chunks.
@@ -1537,10 +1549,8 @@ impl Machine {
     /// The migrations are the ones the machine was built with
     /// ([`BuildOptions::migrations`](crate::machine::BuildOptions::migrations),
     /// see [`Machine::migrations`]). A catalog build carries every step the
-    /// classes in this build register, so a save state an earlier build wrote
-    /// loads here with nothing for the caller to arrange. That is the point:
-    /// the load path with users on it is `rsemu_load` in `rsemu::wasm`, behind
-    /// a button in `web/src/session.js`, and it calls this.
+    /// classes in this build register. For external files consider
+    /// [`Machine::load_with_rollback`] to recover from late load errors.
     ///
     /// A chunk already at this build's version costs nothing;
     /// [`Migrations::upgrade`] returns the borrowed bytes untouched when the
@@ -1553,6 +1563,41 @@ impl Machine {
     pub fn load(&mut self, bytes: &[u8]) -> Result<()> {
         let migrations = Arc::clone(&self.migrations);
         self.load_with(bytes, &migrations)
+    }
+
+    /// Restore an external snapshot and try to recover the current
+    /// machine if a device or its clock settings reject the new state.
+    ///
+    /// Preflight runs before the backup. A candidate that passes it costs
+    /// one additional [`Machine::save_buffered`] of the current state, including RAM.
+    /// Use [`Machine::load`] for trusted keyframes when memory is tight.
+    ///
+    /// Recovery covers serialized state. It cannot undo host output,
+    /// changes to external media or other effects outside the snapshot.
+    /// The recorder moves only after a successful load.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original load error after successful recovery. If
+    /// saving the backup fails the candidate is never applied. If recovery
+    /// itself fails, the error reports both failures and the machine may
+    /// be partially restored.
+    pub fn load_with_rollback(&mut self, bytes: &[u8]) -> Result<()> {
+        let candidate = self.prepare_load(StateReader::new(bytes)?, &self.migrations)?;
+        let backup = self.save_buffered()?;
+        if let Err(load) = self.apply_snapshot(candidate) {
+            // Loading the backup is not a rewind. In particular, keep
+            // input that was queued but not delivered before the failure.
+            let previous = self.prepare_load(backup.reader(), &self.migrations);
+            if let Err(restore) = previous.and_then(|saved| self.apply_snapshot(saved)) {
+                return Err(Error::State(format!(
+                    "load failed ({load}) and rollback failed ({restore}). The machine may be partially restored"
+                )));
+            }
+            return Err(load);
+        }
+        self.reposition_recorder();
+        Ok(())
     }
 
     /// The upgrade steps [`Machine::load`] runs.
@@ -1584,7 +1629,8 @@ impl Machine {
     /// and parses the clock and wire tables before touching a device.
     /// Device-specific payloads and clock settings that depend on loaded
     /// registers are applied in place. An error during that phase can leave
-    /// a partially restored machine.
+    /// a partially restored machine. [`Machine::load_with_rollback`] offers
+    /// recovery for external snapshots using the machine's migrations.
     ///
     /// The realize sweep runs afterwards: a restored machine is as inconsistent
     /// as a fresh one until every gate drives what its inputs imply.
@@ -1594,7 +1640,17 @@ impl Machine {
     /// A shape mismatch, a missing or mis-classed chunk, a migration hole, or
     /// whatever a device's `load` reports.
     pub fn load_with(&mut self, bytes: &[u8], migrations: &Migrations) -> Result<()> {
-        let reader = StateReader::new(bytes)?;
+        let saved = self.prepare_load(StateReader::new(bytes)?, migrations)?;
+        self.apply_snapshot(saved)?;
+        self.reposition_recorder();
+        Ok(())
+    }
+
+    fn prepare_load<'a>(
+        &self,
+        reader: StateReader<'a>,
+        migrations: &Migrations,
+    ) -> Result<PreparedSnapshot<'a>> {
         reader.check_shape(&self.shape)?;
         // Keep the staged chunks borrowed unless a migration actually
         // rewrites one. In particular, preflight does not copy guest RAM.
@@ -1615,6 +1671,21 @@ impl Machine {
         let wires = reader.load(WIRE_PATH, WIRE_CLASS, MACHINE_STATE_VERSION, migrations)?;
         let drives = read_wires(&self.nets, &mut wires.reader())?;
 
+        Ok(PreparedSnapshot {
+            devices,
+            saved_sched,
+            saved_clocks,
+            drives,
+        })
+    }
+
+    fn apply_snapshot(&mut self, saved: PreparedSnapshot<'_>) -> Result<()> {
+        let PreparedSnapshot {
+            devices,
+            saved_sched,
+            saved_clocks,
+            drives,
+        } = saved;
         for (entry, chunk) in self.devices.iter().zip(devices) {
             entry.device.load(&mut chunk.reader())?;
         }
@@ -1667,6 +1738,10 @@ impl Machine {
             let _ = request.take();
             let _ = request.take_scopes();
         }
+        Ok(())
+    }
+
+    fn reposition_recorder(&self) {
         // A load moves virtual time, so the input seam has to move with it or
         // the next round delivers against an instant the machine has left. This
         // is what makes `Machine::load` sound on its own rather than only
@@ -1689,7 +1764,6 @@ impl Machine {
                 recorder.rewind_to(at);
             }
         }
-        Ok(())
     }
 
     /// A hash of the machine's serialized state.
@@ -1697,8 +1771,8 @@ impl Machine {
     /// The regression method of §0 in one call: run deterministically for N
     /// virtual units and compare this number. It is a hash of [`Machine::save`]
     /// output, which `core::state` guarantees is byte-identical for identical
-    /// state, so equal hashes mean equal state and not merely equal-looking
-    /// state.
+    /// state. Hashing streams the canonical encoding directly from the
+    /// buffered chunks without assembling another copy of guest RAM.
     ///
     /// # Only in a deterministic machine, and that is structural
     ///
@@ -1737,7 +1811,7 @@ impl Machine {
                 ),
             });
         }
-        Ok(fnv1a(&self.save()?))
+        self.nondeterministic_state_hash()
     }
 
     /// A hash of the machine's serialized state, whatever the threading mode.
@@ -1752,7 +1826,9 @@ impl Machine {
     ///
     /// As [`Machine::save`].
     pub fn nondeterministic_state_hash(&self) -> Result<u64> {
-        Ok(fnv1a(&self.save()?))
+        let mut hash = StateHash(0xcbf2_9ce4_8422_2325);
+        self.save_buffered()?.write_to(&mut hash)?;
+        Ok(hash.0)
     }
 
     // -----------------------------------------------------------------
@@ -1933,13 +2009,16 @@ impl Machine {
 /// Not a cryptographic hash and not meant to be: `purecrypto`'s BLAKE3 is the
 /// integrity seam (§4.5), and this is a test and regression comparison that has
 /// to work in a dependency-free `no_std` build.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+struct StateHash(u64);
+
+impl Sink for StateHash {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Ok(())
     }
-    h
 }
 
 /// Write every oscillator's unit position and every domain's tick counter.
@@ -2105,6 +2184,15 @@ fn save_clocks(forest: &ClockForest, sink: &mut impl Sink) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Structural checks and migrations are complete. Each device still
+/// checks its own payload when the snapshot is applied.
+struct PreparedSnapshot<'a> {
+    devices: Vec<LoadedChunk<'a>>,
+    saved_sched: SavedSched,
+    saved_clocks: SavedClocks,
+    drives: SavedDrives,
 }
 
 /// Restore what [`save_clocks`] wrote.

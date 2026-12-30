@@ -42,7 +42,7 @@ use crate::props::{Props, ValueKind};
 use crate::rand::{derive_seed, draw};
 use crate::registry::Registry;
 use crate::space::{RamStore, Region, RegionRef, RomStore, RomWrite};
-use crate::state::{ChunkReader, ChunkWriter, Sink, Source};
+use crate::state::{ChunkReader, ChunkWriter, Source};
 use crate::sync::{AtomicU64, Ordering};
 
 /// The class name a machine file writes.
@@ -203,9 +203,7 @@ impl Device for Ram {
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         let len = usize::try_from(self.store.len())
             .map_err(|_| Error::State(alloc::string::String::from("ram larger than this host")))?;
-        let mut bytes = alloc::vec![0u8; len];
-        self.store.read_at(0, &mut bytes)?;
-        w.write_bytes(&bytes)
+        w.write_bytes_with(len, |dst| Ok(self.store.read_at(0, dst)?))
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
