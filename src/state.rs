@@ -1229,21 +1229,22 @@ impl StateWriter {
     /// state can be emitted more than once and the results compared byte for
     /// byte.
     pub fn write_to<S: Sink + ?Sized>(&self, sink: &mut S) -> Result<()> {
-        sink.write_all(&MAGIC)?;
-        sink.write_u32(FORMAT_VERSION)?;
-        sink.write_u16(self.codec.0)?;
-        sink.write_u16(self.integrity.0)?;
-        self.shape.encode_into(sink)?;
-        // BTreeMap iteration is ascending by instance path: the canonical order
-        // the reader checks for.
-        for (path, chunk) in &self.chunks {
-            sink.write_u8(TAG_CHUNK)?;
-            sink.write_str(path)?;
-            sink.write_str(&chunk.class)?;
-            sink.write_u32(chunk.version)?;
-            sink.write_bytes(&chunk.data)?;
-        }
-        sink.write_u8(TAG_END)
+        write_snapshot(
+            sink,
+            &self.shape,
+            self.codec,
+            self.integrity,
+            self.raw_chunks(),
+        )
+    }
+
+    fn raw_chunks(&self) -> impl Iterator<Item = RawChunk<'_>> {
+        self.chunks.iter().map(|(path, chunk)| RawChunk {
+            path,
+            class: &chunk.class,
+            version: chunk.version,
+            data: &chunk.data,
+        })
     }
 
     /// Read the buffered chunks in canonical order without copying their
@@ -1253,16 +1254,7 @@ impl StateWriter {
             codec: self.codec,
             integrity: self.integrity,
             shape: self.shape.clone(),
-            chunks: self
-                .chunks
-                .iter()
-                .map(|(path, chunk)| RawChunk {
-                    path,
-                    class: &chunk.class,
-                    version: chunk.version,
-                    data: &chunk.data,
-                })
-                .collect(),
+            chunks: self.raw_chunks().collect(),
         }
     }
 
@@ -1495,6 +1487,30 @@ struct RawChunk<'a> {
     data: &'a [u8],
 }
 
+/// Both the writer and the offline regression hash use this framing.
+/// Callers supply chunks in ascending instance-path order.
+fn write_snapshot<'a>(
+    sink: &mut (impl Sink + ?Sized),
+    shape: &MachineShape,
+    codec: Codec,
+    integrity: Integrity,
+    chunks: impl Iterator<Item = RawChunk<'a>>,
+) -> Result<()> {
+    sink.write_all(&MAGIC)?;
+    sink.write_u32(FORMAT_VERSION)?;
+    sink.write_u16(codec.0)?;
+    sink.write_u16(integrity.0)?;
+    shape.encode_into(sink)?;
+    for chunk in chunks {
+        sink.write_u8(TAG_CHUNK)?;
+        sink.write_str(chunk.path)?;
+        sink.write_str(chunk.class)?;
+        sink.write_u32(chunk.version)?;
+        sink.write_bytes(chunk.data)?;
+    }
+    sink.write_u8(TAG_END)
+}
+
 /// What a snapshot says about one chunk, without decoding it.
 ///
 /// Enough for `rsemu` to list a snapshot's contents, and for a loader to decide
@@ -1632,6 +1648,16 @@ impl<'a> StateReader<'a> {
     /// The integrity scheme named in the header (always [`Integrity::NONE`]).
     pub fn integrity(&self) -> Integrity {
         self.integrity
+    }
+
+    pub(crate) fn write_without(&self, sink: &mut impl Sink, omit: &str) -> Result<()> {
+        write_snapshot(
+            sink,
+            &self.shape,
+            self.codec,
+            self.integrity,
+            self.chunks.iter().copied().filter(|c| c.path != omit),
+        )
     }
 
     /// Every chunk's key, in instance-path order.

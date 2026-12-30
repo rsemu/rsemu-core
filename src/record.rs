@@ -1199,6 +1199,17 @@ impl Recorder {
         self.state.lock().cursor
     }
 
+    /// The log prefix already represented in a checkpoint. Several
+    /// batches can be stamped at one instant before the guest runs.
+    pub(crate) fn delivered_len(&self) -> usize {
+        let state = self.state.lock();
+        if self.mode == Mode::Record && state.history_end.is_none() {
+            state.log.len()
+        } else {
+            state.cursor
+        }
+    }
+
     /// Move the replay cursor back to `at` and forget queued input.
     ///
     /// The recorder's half of a rewind
@@ -1216,7 +1227,7 @@ impl Recorder {
     /// by fresh input creates a new future, and keeping the old one would make
     /// the recording describe a run that never happened.
     pub fn rewind_to(&self, at: GlobalTime) {
-        self.rewind(at, false, None);
+        self.rewind(at, false, None, None);
     }
 
     /// [`Recorder::rewind_to`] for a machine restored to a state in which
@@ -1234,18 +1245,29 @@ impl Recorder {
     /// them again — or, recording, dropping them from the log — would make
     /// the log describe a different run.
     pub fn rewind_past(&self, at: GlobalTime) {
-        self.rewind(at, true, None);
+        self.rewind(at, true, None, None);
     }
 
     /// Restore a snapshot after a declined round. A live recording can
     /// distinguish batches that had already arrived at this stop from
     /// those that only arrived on a later visit to the same frontier.
-    pub(crate) fn rewind_declined(&self, frontier: GlobalTime, visible: GlobalTime) {
-        self.rewind(frontier, true, Some(visible));
+    pub(crate) fn rewind_declined(
+        &self,
+        frontier: GlobalTime,
+        visible: GlobalTime,
+        delivered: Option<usize>,
+    ) {
+        self.rewind(frontier, true, Some(visible), delivered);
     }
 
     /// `past` says the events stamped `at` are kept.
-    fn rewind(&self, at: GlobalTime, past: bool, visible: Option<GlobalTime>) {
+    fn rewind(
+        &self,
+        at: GlobalTime,
+        past: bool,
+        visible: Option<GlobalTime>,
+        delivered: Option<usize>,
+    ) {
         let sinks: Vec<Arc<dyn InputSink>> = {
             let mut state = self.state.lock();
             state.pending.clear();
@@ -1254,6 +1276,11 @@ impl Recorder {
             } else {
                 state.log.index_at(at)
             };
+            // A replay log only knows the guest time of an event. A
+            // checkpoint from a live recording can stop between batches
+            // at that time. Only permit the saved cursor to split that
+            // group, even when a different log is attached.
+            let index = delivered.map_or(index, |n| n.clamp(state.log.index_at(at), index));
             state.cursor = visible.map_or(index, |time| index.min(state.delayed_limit(time)));
             if self.mode == Mode::Record && state.history_end.is_none() {
                 state.truncate();

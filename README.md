@@ -48,7 +48,7 @@ build the core with `no_std` and `alloc` instead of the default `std`.
 ## Save states and rewind
 
 Use `Machine::save()` for a portable byte vector. `Machine::state_hash()`
-feeds the same encoding into a running hash, so comparing deterministic
+streams the guest state into a running hash, so comparing deterministic
 runs avoids allocating a second copy of RAM. For an existing output buffer,
 capture once with `Machine::save_buffered()`, get the size with
 `encoded_len()` and call `write_to()` with a `state::Sink`.
@@ -69,8 +69,16 @@ If the guest has read only part of a line of input, the snapshot keeps
 the unread bytes on each named character port in a `/chardev` chunk.
 Restore with the same port names. The recorder resumes after events it
 already delivered, so those bytes are consumed once. Host output stays
-outside the snapshot. Empty queues add no chunk and older snapshots load
-with empty queues. Older readers ignore the new chunk.
+outside the snapshot. When a run stops before the next scheduling round,
+several input batches can have the same guest timestamp. A recorded
+machine with named ports saves the position within that group even if
+the queue is still empty. Older snapshots load with empty queues and
+older readers ignore the new chunk.
+
+A replay can queue the whole group before the live host has posted its
+last byte. Both `Machine::state_hash()` and `Machine::snapshot_hash()`
+exclude this host-side chunk so that checkpoints agree on the guest
+state. Compare complete snapshots to include the input buffers.
 
 ## Scheduler guides
 

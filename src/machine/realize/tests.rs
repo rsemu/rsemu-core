@@ -1082,6 +1082,64 @@ fn unread_character_input_survives_the_recorders_rewind_hook() {
     assert_eq!(other.save().unwrap(), before);
 }
 
+/// Two posts can reach the same guest instant on different host calls.
+/// A replay sees them both at once. Checkpoints from either run must
+/// resume at the correct byte, including a stop before the first post.
+#[test]
+fn character_queues_split_a_declined_round_without_changing_guest_hashes() {
+    use crate::host::chardev::{CharDevice, ports};
+    let board = |recorder: &Arc<Recorder>| {
+        let mut options = BuildOptions::new().with_bindings(bindings());
+        options.realize.recorder = Some(Arc::clone(recorder));
+        let port = ports::open(&options.realize.hosts, "console").unwrap();
+        let source = TOY.replace(
+            "osc master = 1000000 Hz",
+            "osc master = 1000000 Hz\n  quantum = 1ms\n  threading deterministic",
+        );
+        (
+            build("toy.machine", &source, &registry(), &options).unwrap(),
+            port,
+        )
+    };
+    let us = |n| GlobalTime::from_nanos(n * 1_000u64);
+    let recorder = Arc::new(Recorder::recording());
+    let (mut live, port) = board(&recorder);
+    let channel = ports::channel("console");
+    live.run_until(us(100)).unwrap();
+    let empty = live.save().unwrap();
+    recorder.post(&channel, b"a").unwrap();
+    live.run_until(us(250)).unwrap();
+    let first = live.save().unwrap();
+    let hash = live.state_hash().unwrap();
+    assert_eq!(
+        Machine::snapshot_hash(&StateReader::new(&first).unwrap()).unwrap(),
+        hash
+    );
+    assert_eq!(port.pending_input(), 1);
+    recorder.post(&channel, b"bc").unwrap();
+    live.run_until(us(1000)).unwrap();
+    let end = live.save().unwrap();
+    let replay = Arc::new(Recorder::replaying(recorder.log()));
+    let (mut other, fresh) = board(&replay);
+    other.run_until(us(250)).unwrap();
+    assert_eq!(fresh.pending_input(), 3);
+    let both = other.save().unwrap();
+    assert_ne!(both, first);
+    assert_eq!(other.state_hash().unwrap(), hash);
+    for (checkpoint, cursor, pending) in [(&empty, 0, 0), (&first, 1, 1), (&both, 2, 3)] {
+        other.load(checkpoint).unwrap();
+        assert_eq!(replay.cursor(), cursor);
+        assert_eq!(fresh.pending_input(), pending);
+        assert_eq!(other.save().unwrap(), *checkpoint);
+        other.run_until(us(1000)).unwrap();
+        assert_eq!(other.save().unwrap(), end);
+        for byte in b"abc" {
+            assert_eq!(fresh.read_byte(), Some(*byte));
+        }
+        assert_eq!(fresh.pending_input(), 0);
+    }
+}
+
 #[test]
 fn invalid_character_queues_are_rejected_before_changing_the_machine() {
     use crate::host::chardev::{PORT_CAPACITY, ports};
@@ -1096,6 +1154,7 @@ fn invalid_character_queues_are_rejected_before_changing_the_machine() {
         let mut state = toy().save_buffered().unwrap();
         {
             let mut chunk = state.chunk("/chardev", "machine.chardev", 1).unwrap();
+            chunk.write_u64(u64::MAX).unwrap();
             for &size in sizes {
                 chunk.write_str("console").unwrap();
                 chunk.write_bytes(&alloc::vec![0; size]).unwrap();

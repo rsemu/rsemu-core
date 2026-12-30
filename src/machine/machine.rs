@@ -73,7 +73,7 @@
 //! three chunks of machine-level state: [`CLOCK_PATH`] for the oscillator
 //! forest, [`SCHED_PATH`] for virtual time and the event queue, and
 //! [`WIRE_PATH`] for the levels every wire source is driving. A fourth chunk
-//! (`/chardev`) is present only when a character port still holds input.
+//! (`/chardev`) saves unread input and the cursor within a declined round.
 //! Their paths begin with `/`, which no object name can.
 //!
 //! The scheduler chunk is there because §4.5 says the scheduler *is*
@@ -1533,6 +1533,35 @@ impl Machine {
     ///
     /// As [`Machine::save`].
     pub fn save_buffered(&self) -> Result<StateWriter> {
+        let mut w = self.guest_state()?;
+        // During a declined round several posts may share one guest
+        // time. Even an empty queue can precede a later post at that
+        // time. A replay needs to know where to resume in that group.
+        let delivered = self
+            .recorder
+            .as_ref()
+            .filter(|_| {
+                !self.char_ports.is_empty() && self.sched.reached() != self.sched.frontier()
+            })
+            .map(|r| r.delivered_len());
+        let mut input = self
+            .char_ports
+            .iter()
+            .map(|(name, port)| (name, port.saved_input()))
+            .filter(|(_, bytes)| !bytes.is_empty())
+            .peekable();
+        if delivered.is_some() || input.peek().is_some() {
+            let mut chunk = w.chunk(INPUT_PATH, INPUT_CLASS, MACHINE_STATE_VERSION)?;
+            chunk.write_u64(delivered.map_or(u64::MAX, |n| n as u64))?;
+            for (name, bytes) in input {
+                chunk.write_str(name)?;
+                chunk.write_bytes(&bytes)?;
+            }
+        }
+        Ok(w)
+    }
+
+    fn guest_state(&self) -> Result<StateWriter> {
         // A device a round's close passed by is saved where one caught up at
         // every close would stand (`Scheduler::sync_lazy_devices`).
         self.sched.sync_every_lazy_device()?;
@@ -1552,21 +1581,6 @@ impl Machine {
         {
             let mut chunk = w.chunk(WIRE_PATH, WIRE_CLASS, MACHINE_STATE_VERSION)?;
             save_wires(&self.nets, &mut chunk)?;
-        }
-        // Keep snapshots with empty queues byte-identical to earlier
-        // builds. The names are in sorted order.
-        let mut input = self
-            .char_ports
-            .iter()
-            .map(|(name, port)| (name, port.saved_input()))
-            .filter(|(_, bytes)| !bytes.is_empty())
-            .peekable();
-        if input.peek().is_some() {
-            let mut chunk = w.chunk(INPUT_PATH, INPUT_CLASS, MACHINE_STATE_VERSION)?;
-            for (name, bytes) in input {
-                chunk.write_str(name)?;
-                chunk.write_bytes(&bytes)?;
-            }
         }
         Ok(w)
     }
@@ -1695,9 +1709,16 @@ impl Machine {
         let wires = reader.load(WIRE_PATH, WIRE_CLASS, MACHINE_STATE_VERSION, migrations)?;
         let drives = read_wires(&self.nets, &mut wires.reader())?;
         let mut input = BTreeMap::new();
+        let mut delivered = None;
         if reader.find(INPUT_PATH).is_some() {
             let chunk = reader.load(INPUT_PATH, INPUT_CLASS, MACHINE_STATE_VERSION, migrations)?;
             let mut src = chunk.reader();
+            let cursor = src.read_u64()?;
+            if cursor != u64::MAX {
+                delivered = Some(usize::try_from(cursor).map_err(|_| {
+                    Error::State("input cursor exceeds the host address range".to_string())
+                })?);
+            }
             while src.remaining() != 0 {
                 let name = src.read_str()?;
                 let bytes = src.read_bytes()?;
@@ -1718,6 +1739,7 @@ impl Machine {
             saved_sched,
             saved_clocks,
             drives,
+            delivered,
             input,
         })
     }
@@ -1728,6 +1750,7 @@ impl Machine {
             saved_sched,
             saved_clocks,
             drives,
+            delivered,
             mut input,
         } = saved;
         for (entry, chunk) in self.devices.iter().zip(devices) {
@@ -1783,7 +1806,7 @@ impl Machine {
             let _ = request.take_scopes();
         }
         if rewind {
-            self.reposition_recorder();
+            self.reposition_recorder(delivered);
         }
         // Seek first: a recorder tells its sinks to discard their queues.
         // Events before the cursor won't play again, even if the guest
@@ -1794,7 +1817,7 @@ impl Machine {
         Ok(())
     }
 
-    fn reposition_recorder(&self) {
+    fn reposition_recorder(&self, delivered: Option<usize>) {
         // A load moves virtual time, so the input seam has to move with it or
         // the next round delivers against an instant the machine has left. This
         // is what makes `Machine::load` sound on its own rather than only
@@ -1810,7 +1833,7 @@ impl Machine {
                 // gone, and the input stamped with it is part of the state
                 // just loaded. Delivering it again would be delivering it
                 // twice.
-                recorder.rewind_declined(at, self.sched.now());
+                recorder.rewind_declined(at, self.sched.now(), delivered);
             } else {
                 // The last round executed and nothing has stood on where it
                 // ended since: its input is still to come.
@@ -1822,9 +1845,10 @@ impl Machine {
     /// A hash of the machine's serialized state.
     ///
     /// The regression method of §0 in one call: run deterministically for N
-    /// virtual units and compare this number. It is a hash of [`Machine::save`]
-    /// output, which `core::state` guarantees is byte-identical for identical
-    /// state. Hashing streams the canonical encoding directly from the
+    /// virtual units and compare this number. This hashes the canonical
+    /// snapshot without the host's character queues. A replay can already
+    /// have queued more input for the same upcoming round than a live
+    /// recording at a stop before that round. Hashing streams from the
     /// buffered chunks without assembling another copy of guest RAM.
     ///
     /// # Only in a deterministic machine, and that is structural
@@ -1880,7 +1904,21 @@ impl Machine {
     /// As [`Machine::save`].
     pub fn nondeterministic_state_hash(&self) -> Result<u64> {
         let mut hash = StateHash(0xcbf2_9ce4_8422_2325);
-        self.save_buffered()?.write_to(&mut hash)?;
+        self.guest_state()?.write_to(&mut hash)?;
+        Ok(hash.0)
+    }
+
+    /// Compute the same regression hash as [`Machine::state_hash`] from
+    /// a parsed snapshot, before migrations and without loading a machine.
+    /// This omits host character queues. Compare the full files to include
+    /// them. A file alone cannot establish deterministic execution.
+    ///
+    /// # Errors
+    ///
+    /// Reports an error if the snapshot shape cannot be encoded.
+    pub fn snapshot_hash(snapshot: &StateReader<'_>) -> Result<u64> {
+        let mut hash = StateHash(0xcbf2_9ce4_8422_2325);
+        snapshot.write_without(&mut hash, INPUT_PATH)?;
         Ok(hash.0)
     }
 
@@ -2246,6 +2284,7 @@ struct PreparedSnapshot<'a> {
     saved_sched: SavedSched,
     saved_clocks: SavedClocks,
     drives: SavedDrives,
+    delivered: Option<usize>,
     input: BTreeMap<String, Vec<u8>>,
 }
 
