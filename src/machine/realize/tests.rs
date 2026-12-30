@@ -3166,3 +3166,31 @@ fn bad_machine_chunks_leave_devices_clocks_and_wires_alone() {
         );
     }
 }
+
+#[test]
+fn an_external_snapshot_starts_a_new_history_only_on_success() {
+    let mut machine = toy_with_a_millisecond_quantum();
+    let (recorder, _) = attach_keys(&mut machine, Recorder::recording());
+    let mut timeline = crate::machine::Timeline::new(recorder, a_millisecond());
+    let at = GlobalTime::from_nanos(2_000_000);
+    let later = GlobalTime::from_nanos(5_000_000);
+    timeline.run_until(&mut machine, at).unwrap();
+    let bytes = machine.save().unwrap();
+    timeline.run_until(&mut machine, later).unwrap();
+    let instants = timeline.instants();
+    assert!(instants.len() > 2);
+    timeline
+        .load_snapshot(&mut machine, alloc::vec![0; 9])
+        .unwrap_err();
+    assert_eq!(timeline.instants(), instants);
+    assert_eq!(machine.now(), later);
+
+    timeline.load_snapshot(&mut machine, bytes.clone()).unwrap();
+    assert_eq!(timeline.instants(), [at]);
+    assert_eq!(timeline.bytes_held(), bytes.len());
+    assert!(timeline.rewind_to(&mut machine, GlobalTime::ZERO).is_err());
+    timeline.run_until(&mut machine, later).unwrap();
+    assert!(timeline.keyframes() > 1);
+    timeline.rewind_to(&mut machine, at).unwrap();
+    assert_eq!(machine.save().unwrap(), bytes);
+}

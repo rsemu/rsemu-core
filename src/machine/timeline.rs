@@ -217,7 +217,7 @@ pub const DEFAULT_CADENCE: GlobalTime = GlobalTime::from_nanos(1_000_000_000);
 pub const DEFAULT_BUDGET: usize = 1 << 30;
 
 /// One snapshot and the instant it was taken at.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Keyframe {
     at: GlobalTime,
     bytes: Vec<u8>,
@@ -343,6 +343,28 @@ impl Timeline {
             _ => self.keyframes.push(Keyframe { at, bytes }),
         }
         self.thin();
+        self.due = at.saturating_add(self.cadence);
+        Ok(())
+    }
+
+    /// Load an external snapshot and begin a new rewind history there.
+    ///
+    /// Use this for a debugger or monitor loading a snapshot outside the
+    /// current history. A successful load discards every old keyframe,
+    /// preserving the recorder, cadence and memory budget. The bytes
+    /// become the first keyframe directly, without a second copy of RAM.
+    /// [`Machine::load`] positions the recorder at the restored instant.
+    ///
+    /// # Errors
+    ///
+    /// A different recorder, or any error from [`Machine::load`]. On
+    /// failure the timeline keeps its keyframes and next snapshot time.
+    pub fn load_snapshot(&mut self, machine: &mut Machine, bytes: Vec<u8>) -> Result<()> {
+        self.check_attached(machine)?;
+        machine.load(&bytes)?;
+        let at = machine.now();
+        self.keyframes.clear();
+        self.keyframes.push(Keyframe { at, bytes });
         self.due = at.saturating_add(self.cadence);
         Ok(())
     }
