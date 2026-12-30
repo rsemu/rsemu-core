@@ -546,9 +546,8 @@ pub trait InputSink: Send + Sync + fmt::Debug {
     ///
     /// Called by [`Recorder::rewind_to`]. The default does nothing, which is
     /// right for a sink that keeps no queue of its own; a character port
-    /// overrides it to clear, because the bytes sitting in its queue at the
-    /// rewind target will be re-delivered from the log and would otherwise
-    /// arrive twice.
+    /// overrides it to discard input from the abandoned run. Machine
+    /// snapshots restore any unread bytes after this hook returns.
     fn on_rewind(&self) {}
 }
 

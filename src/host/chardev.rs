@@ -280,6 +280,17 @@ impl CharPort {
         self.state.lock().to_guest.len()
     }
 
+    /// Bytes already delivered to the port but still owed to the guest.
+    pub(crate) fn saved_input(&self) -> Vec<u8> {
+        self.state.lock().to_guest.iter().copied().collect()
+    }
+
+    /// Restore the queue without announcing a new input event. Devices
+    /// already carry the effects of the original announcement.
+    pub(crate) fn restore_input(&self, bytes: Vec<u8>) {
+        self.state.lock().to_guest = bytes.into();
+    }
+
     /// Discard both queues.
     pub fn clear(&self) {
         let mut state = self.state.lock();
@@ -427,9 +438,8 @@ pub mod ports {
     /// unrecorded while a test that wrote these two closures by hand recorded
     /// one fine (`core::record`, "what a *new* device has to do").
     ///
-    /// The rewind hook matters: bytes queued at the rewind target are
-    /// re-delivered from the log on the way forward, so a port that kept them
-    /// would hand the guest each one twice.
+    /// Clear both queues on rewind. A machine load then restores the
+    /// unread input from its checkpoint. The log supplies later events.
     #[must_use]
     pub fn sink(port: &Arc<CharPort>) -> Arc<dyn InputSink> {
         let feeding = Arc::clone(port);

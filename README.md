@@ -65,6 +65,13 @@ external files. It uses rollback and starts a new history on success.
 `Timeline::rewind_to()` keeps using existing keyframes without the extra
 backup.
 
+If the guest has read only part of a line of input, the snapshot keeps
+the unread bytes on each named character port in a `/chardev` chunk.
+Restore with the same port names. The recorder resumes after events it
+already delivered, so those bytes are consumed once. Host output stays
+outside the snapshot. Empty queues add no chunk and older snapshots load
+with empty queues. Older readers ignore the new chunk.
+
 ## Scheduler guides
 
 - [Execution budgets](docs/techniques/execution-budgets.md) explains how much work a processor gets in a round.

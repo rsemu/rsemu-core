@@ -1169,11 +1169,21 @@ impl<'a> Realizer<'a> {
         }
         let devices = self.register_with_scheduler(&mut sched)?;
 
+        // Retain the same port endpoints as the devices, even if the
+        // host later removes a name from the rendezvous table.
+        use crate::host::chardev::ports;
+        let mut char_ports = BTreeMap::new();
+        for name in ports::names(&self.options.hosts) {
+            if let Some(port) = ports::get(&self.options.hosts, &name)? {
+                char_ports.insert(name, port);
+            }
+        }
         let mut machine = Machine::assemble(MachineParts {
             name: self.machine.name.clone(),
             spaces: shared,
             sched,
             devices,
+            char_ports,
             nets,
             sweep,
             shape: ::core::mem::take(&mut self.shape),

@@ -72,8 +72,9 @@
 //! [`Machine::save`] writes one chunk per device keyed by instance path, plus
 //! three chunks of machine-level state: [`CLOCK_PATH`] for the oscillator
 //! forest, [`SCHED_PATH`] for virtual time and the event queue, and
-//! [`WIRE_PATH`] for the levels every wire source is driving. All three begin
-//! with `/`, which no object name can, so they can never collide with a device.
+//! [`WIRE_PATH`] for the levels every wire source is driving. A fourth chunk
+//! (`/chardev`) is present only when a character port still holds input.
+//! Their paths begin with `/`, which no object name can.
 //!
 //! The scheduler chunk is there because §4.5 says the scheduler *is*
 //! architectural state: the pending events, the front of virtual time and the
@@ -96,6 +97,7 @@ use crate::entropy::EntropyMeter;
 use crate::error::{Error, Result};
 use crate::exec::Exit;
 use crate::exec::observe::AccessWatch;
+use crate::host::chardev::{CharPort, PORT_CAPACITY};
 use crate::machine::builtin::Rail;
 use crate::machine::realize::Instance;
 use crate::nvram::BatteryRam;
@@ -126,6 +128,9 @@ pub const SCHED_PATH: &str = "/sched";
 
 /// The class name recorded on the [`SCHED_PATH`] chunk.
 pub const SCHED_CLASS: &str = "machine.sched";
+
+const INPUT_PATH: &str = "/chardev";
+const INPUT_CLASS: &str = "machine.chardev";
 
 /// The version of the machine-level chunks written by this build.
 pub const MACHINE_STATE_VERSION: u32 = 1;
@@ -396,6 +401,9 @@ pub struct Machine {
     /// threading mode, and attaching one has to be able to fail — see
     /// [`Machine::set_recorder`].
     recorder: Option<Arc<Recorder>>,
+    /// Input accepted before the checkpoint but not yet read by a device
+    /// cannot be recovered from the replay cursor alone.
+    char_ports: BTreeMap<String, Arc<CharPort>>,
     /// Whether a debugger currently has the machine stopped (§4.3).
     ///
     /// Not machine state and never snapshotted: it belongs to whatever is
@@ -481,6 +489,7 @@ impl AccessStop {
 #[derive(Debug)]
 pub(crate) struct MachineParts {
     pub(crate) name: String,
+    pub(crate) char_ports: BTreeMap<String, Arc<CharPort>>,
     pub(crate) spaces: Vec<(String, Arc<AddressSpace>)>,
     pub(crate) sched: Scheduler,
     pub(crate) devices: Vec<DeviceEntry>,
@@ -527,6 +536,7 @@ impl Machine {
             requested_resets: 0,
             last_requested_reset: None,
             recorder: None,
+            char_ports: parts.char_ports,
             debug_halted: false,
             spin: None,
             spin_reported: 0,
@@ -1504,6 +1514,8 @@ impl Machine {
 
     /// Serialize the whole machine: one chunk per device, keyed by instance
     /// path, plus the clock forest, the scheduler and the wire levels (§4.5).
+    /// Includes unread character input on the build's named ports. Host
+    /// output and events still waiting to be delivered stay outside the file.
     ///
     /// # Errors
     ///
@@ -1540,6 +1552,21 @@ impl Machine {
         {
             let mut chunk = w.chunk(WIRE_PATH, WIRE_CLASS, MACHINE_STATE_VERSION)?;
             save_wires(&self.nets, &mut chunk)?;
+        }
+        // Keep snapshots with empty queues byte-identical to earlier
+        // builds. The names are in sorted order.
+        let mut input = self
+            .char_ports
+            .iter()
+            .map(|(name, port)| (name, port.saved_input()))
+            .filter(|(_, bytes)| !bytes.is_empty())
+            .peekable();
+        if input.peek().is_some() {
+            let mut chunk = w.chunk(INPUT_PATH, INPUT_CLASS, MACHINE_STATE_VERSION)?;
+            for (name, bytes) in input {
+                chunk.write_str(name)?;
+                chunk.write_bytes(&bytes)?;
+            }
         }
         Ok(w)
     }
@@ -1585,18 +1612,17 @@ impl Machine {
     pub fn load_with_rollback(&mut self, bytes: &[u8]) -> Result<()> {
         let candidate = self.prepare_load(StateReader::new(bytes)?, &self.migrations)?;
         let backup = self.save_buffered()?;
-        if let Err(load) = self.apply_snapshot(candidate) {
+        if let Err(load) = self.apply_snapshot(candidate, true) {
             // Loading the backup is not a rewind. In particular, keep
             // input that was queued but not delivered before the failure.
             let previous = self.prepare_load(backup.reader(), &self.migrations);
-            if let Err(restore) = previous.and_then(|saved| self.apply_snapshot(saved)) {
+            if let Err(restore) = previous.and_then(|saved| self.apply_snapshot(saved, false)) {
                 return Err(Error::State(format!(
                     "load failed ({load}) and rollback failed ({restore}). The machine may be partially restored"
                 )));
             }
             return Err(load);
         }
-        self.reposition_recorder();
         Ok(())
     }
 
@@ -1641,9 +1667,7 @@ impl Machine {
     /// whatever a device's `load` reports.
     pub fn load_with(&mut self, bytes: &[u8], migrations: &Migrations) -> Result<()> {
         let saved = self.prepare_load(StateReader::new(bytes)?, migrations)?;
-        self.apply_snapshot(saved)?;
-        self.reposition_recorder();
-        Ok(())
+        self.apply_snapshot(saved, true)
     }
 
     fn prepare_load<'a>(
@@ -1670,21 +1694,41 @@ impl Machine {
         let saved_clocks = read_clocks(self.sched.forest(), &mut clocks.reader())?;
         let wires = reader.load(WIRE_PATH, WIRE_CLASS, MACHINE_STATE_VERSION, migrations)?;
         let drives = read_wires(&self.nets, &mut wires.reader())?;
+        let mut input = BTreeMap::new();
+        if reader.find(INPUT_PATH).is_some() {
+            let chunk = reader.load(INPUT_PATH, INPUT_CLASS, MACHINE_STATE_VERSION, migrations)?;
+            let mut src = chunk.reader();
+            while src.remaining() != 0 {
+                let name = src.read_str()?;
+                let bytes = src.read_bytes()?;
+                if !self.char_ports.contains_key(name) {
+                    return Err(Error::State(format!("no character port named {name:?}")));
+                }
+                if bytes.is_empty() || bytes.len() > PORT_CAPACITY || input.contains_key(name) {
+                    return Err(Error::State(format!(
+                        "invalid queued input for port {name:?}"
+                    )));
+                }
+                input.insert(name.to_string(), bytes.to_vec());
+            }
+        }
 
         Ok(PreparedSnapshot {
             devices,
             saved_sched,
             saved_clocks,
             drives,
+            input,
         })
     }
 
-    fn apply_snapshot(&mut self, saved: PreparedSnapshot<'_>) -> Result<()> {
+    fn apply_snapshot(&mut self, saved: PreparedSnapshot<'_>, rewind: bool) -> Result<()> {
         let PreparedSnapshot {
             devices,
             saved_sched,
             saved_clocks,
             drives,
+            mut input,
         } = saved;
         for (entry, chunk) in self.devices.iter().zip(devices) {
             entry.device.load(&mut chunk.reader())?;
@@ -1737,6 +1781,15 @@ impl Machine {
         if let Some(request) = &self.reset_request {
             let _ = request.take();
             let _ = request.take_scopes();
+        }
+        if rewind {
+            self.reposition_recorder();
+        }
+        // Seek first: a recorder tells its sinks to discard their queues.
+        // Events before the cursor won't play again, even if the guest
+        // had only consumed the first byte of a multi-byte event.
+        for (name, port) in &self.char_ports {
+            port.restore_input(input.remove(name).unwrap_or_default());
         }
         Ok(())
     }
@@ -2193,6 +2246,7 @@ struct PreparedSnapshot<'a> {
     saved_sched: SavedSched,
     saved_clocks: SavedClocks,
     drives: SavedDrives,
+    input: BTreeMap<String, Vec<u8>>,
 }
 
 /// Restore what [`save_clocks`] wrote.

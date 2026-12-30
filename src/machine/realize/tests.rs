@@ -1041,6 +1041,72 @@ fn an_event_for_an_unknown_device_is_refused() {
 }
 
 #[test]
+fn unread_character_input_survives_the_recorders_rewind_hook() {
+    use crate::host::chardev::{CharDevice, ports};
+
+    let mut options = BuildOptions::new().with_bindings(bindings());
+    let recorder = Arc::new(Recorder::recording());
+    options.realize.recorder = Some(Arc::clone(&recorder));
+    let console = ports::open(&options.realize.hosts, "console").unwrap();
+    let aux = ports::open(&options.realize.hosts, "aux").unwrap();
+    let mut machine = build("toy.machine", TOY, &registry(), &options).unwrap();
+    let empty = machine.save().unwrap();
+    assert!(StateReader::new(&empty).unwrap().find("/chardev").is_none());
+    recorder.post(&ports::channel("console"), b"abcd").unwrap();
+    machine.run_for(a_millisecond()).unwrap();
+    assert_eq!(console.read_byte(), Some(b'a'));
+    aux.feed(b"xy");
+    let saved = machine.save().unwrap();
+    console.write_byte(b'!');
+    assert_eq!(machine.save().unwrap(), saved, "host output is external");
+    aux.clear();
+    console.feed(b"later");
+    machine.load_with_rollback(&saved).unwrap();
+    assert_eq!(machine.save().unwrap(), saved);
+    assert_eq!(aux.read_byte(), Some(b'x'));
+    assert_eq!(console.read_byte(), Some(b'b'));
+    assert_eq!(console.pending_input(), 2);
+    assert_eq!(console.pending_output(), 0);
+    machine.load(&empty).unwrap();
+    assert_eq!(console.pending_input(), 0);
+    assert_eq!(aux.pending_input(), 0);
+    let mut other = toy();
+    let before = other.save().unwrap();
+    assert!(
+        other
+            .load(&saved)
+            .unwrap_err()
+            .to_string()
+            .contains("character port")
+    );
+    assert_eq!(other.save().unwrap(), before);
+}
+
+#[test]
+fn invalid_character_queues_are_rejected_before_changing_the_machine() {
+    use crate::host::chardev::{PORT_CAPACITY, ports};
+
+    let options = BuildOptions::new().with_bindings(bindings());
+    let console = ports::open(&options.realize.hosts, "console").unwrap();
+    let mut machine = build("toy.machine", TOY, &registry(), &options).unwrap();
+    machine.run_for(a_millisecond()).unwrap();
+    console.feed(b"live input");
+    let before = machine.save().unwrap();
+    for sizes in [&[0][..], &[1, 2], &[PORT_CAPACITY + 1]] {
+        let mut state = toy().save_buffered().unwrap();
+        {
+            let mut chunk = state.chunk("/chardev", "machine.chardev", 1).unwrap();
+            for &size in sizes {
+                chunk.write_str("console").unwrap();
+                chunk.write_bytes(&alloc::vec![0; size]).unwrap();
+            }
+        }
+        machine.load(&state.to_vec().unwrap()).unwrap_err();
+        assert_eq!(machine.save().unwrap(), before);
+    }
+}
+
+#[test]
 fn a_snapshot_round_trips_to_an_identical_state_hash() {
     let mut machine = toy();
     machine.schedule_after_ticks("timer", 10, 7).unwrap();
