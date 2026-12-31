@@ -41,8 +41,8 @@
 //!   class's *properties* but not its pins or its mappable regions, so a table
 //!   built from the registry would reject every `map x = dev.regs` as naming a
 //!   region the class does not have.
-//! * **The JSON projection** (`rsemu convert`, §2), which will read the same
-//!   AST: one AST, two syntaxes.
+//! * **The JSON projection** (`rsemu convert`, §2) uses these AST spans
+//!   in the frontend crate's `rsemu::machine::projection` module.
 //! * **File loading.** This module is `no_std` and never touches a
 //!   filesystem. An `include` goes through
 //!   [`sources::IncludeLoader`], so the caller owns the search
@@ -162,9 +162,7 @@ pub fn resolve_file_with(
     loader: &mut dyn IncludeLoader,
     options: &ResolveOptions,
 ) -> crate::Result<Resolved> {
-    let mut map = SourceMap::new();
-    let root = map.add(name, text).map_err(|d| map.to_error(&d))?;
-    resolve(&mut map, root, loader, options).map_err(|d| map.to_error(&d))
+    Ok(MachinePlan::resolve_with(name, text, loader, options)?.resolved)
 }
 
 /// Everything the pipeline needs beyond the source text and the registry.
@@ -329,51 +327,153 @@ pub fn build_with_includes(
     registry: &crate::Registry,
     options: &BuildOptions,
 ) -> crate::Result<Machine> {
-    let mut map = SourceMap::new();
-    let root = map.add(name, text).map_err(|d| map.to_error(&d))?;
-    let resolved =
-        resolve(&mut map, root, loader, &options.resolve).map_err(|d| map.to_error(&d))?;
-    validate(&resolved, &options.classes, &options.validate).map_err(|d| map.to_error(&d))?;
-    // A class the registry lacks is the one mistake `realize` would report
-    // with no location at all — `registry: unknown device class …` — and it is
-    // also the commonest one, since a machine is a feature set and a typo in a
-    // class name looks exactly like a missing feature. The validator cannot
-    // say it: its class table is deliberately partial (see the module docs).
-    // But this function holds both the registry and the spans, so it can put
-    // the caret under the name §5 promises one for. The wording is still the
-    // registry's, near-miss suggestion included.
-    for object in &resolved.objects {
-        if registry.get(&object.class).is_none() {
-            let message = match registry.create(&object.class, &object.props) {
-                Err(crate::Error::Config { message, .. }) => message,
-                _ => alloc::format!("unknown device class `{}`", object.class),
-            };
-            return Err(map.to_error(&Diagnostic::new(object.class_span, message)));
-        }
+    MachinePlan::resolve_with(name, text, loader, &options.resolve)?.build(registry, options)
+}
+
+/// A resolved machine and the source files needed to locate diagnostics.
+///
+/// A frontend can inspect parameter-dependent media slots before it binds
+/// the media, then build from the same expansion. Includes are read once.
+/// The plan owns its sources and borrows neither the loader nor the catalog.
+///
+/// ```
+/// use rsemu_core::machine::{Catalog, MachinePlan, media_slots};
+/// let catalog = Catalog::new();
+/// let registry = catalog.registry();
+/// let options = catalog.build_options();
+/// let plan = MachinePlan::resolve("demo", r#"machine "demo" {
+///     space mem { width = 16 }
+///     object ram "ram" { size = 4K }
+///     map mem 0 size 4K = ram
+/// }"#, &options)?;
+/// assert!(media_slots(plan.resolved(), registry).is_empty());
+/// let machine = plan.build(registry, &options)?;
+/// assert!(machine.space("mem").is_some());
+/// # Ok::<(), rsemu_core::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct MachinePlan {
+    sources: SourceMap,
+    resolved: Resolved,
+}
+
+impl MachinePlan {
+    /// Expand a machine with the include table and parameters in `options`.
+    /// To change them later, resolve a new plan.
+    ///
+    /// # Errors
+    ///
+    /// Reports syntax and resolution errors against their source files.
+    pub fn resolve(name: &str, text: &str, options: &BuildOptions) -> crate::Result<Self> {
+        Self::resolve_with(name, text, &mut &options.includes, &options.resolve)
     }
-    let mut machine =
-        realize::realize_located(&resolved, registry, &options.bindings, &options.realize)
-            .map_err(
-                |(e, object)| match (e, object.and_then(|i| resolved.objects.get(i))) {
-                    // A property a device's own constructor refused. The validator
-                    // catches a wrong *kind* with a caret; a wrong *value* — a size
-                    // the host cannot allocate, a geometry the part does not come in
-                    // — is only known to the device, which has no spans. This
-                    // function has both, so the refusal gets the location §5
-                    // promises every config error: under the property when the
-                    // device named one that was written, and otherwise under the
-                    // object.
-                    (crate::Error::Property(message), Some(object)) => {
-                        let span = named_property(&message)
-                            .and_then(|name| object.prop_spans.get(name))
-                            .unwrap_or(object.name_span);
-                        map.to_error(&Diagnostic::new(span, message))
-                    }
-                    (e, _) => e,
-                },
-            )?;
-    machine.set_migrations(options.migrations.clone());
-    Ok(machine)
+
+    /// Like [`Self::resolve`], with a caller-supplied include loader.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::resolve`], plus any include refused by the loader.
+    pub fn resolve_with(
+        name: &str,
+        text: &str,
+        loader: &mut dyn IncludeLoader,
+        options: &ResolveOptions,
+    ) -> crate::Result<Self> {
+        let mut sources = SourceMap::new();
+        let root = sources.add(name, text).map_err(|d| sources.to_error(&d))?;
+        let resolved =
+            resolve(&mut sources, root, loader, options).map_err(|d| sources.to_error(&d))?;
+        Ok(Self { sources, resolved })
+    }
+
+    /// The expanded description, including objects, maps and wires.
+    #[must_use]
+    pub fn resolved(&self) -> &Resolved {
+        &self.resolved
+    }
+
+    /// Source locations for spans in [`Self::resolved`].
+    #[must_use]
+    pub fn sources(&self) -> &SourceMap {
+        &self.sources
+    }
+
+    /// Run the static checks of [`build`] without constructing devices or
+    /// requiring media. Device-specific checks in constructors still run
+    /// only at realization. Uses `options.classes` and `options.validate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first validation error or unknown class with its location.
+    pub fn validate(
+        &self,
+        registry: &crate::Registry,
+        options: &BuildOptions,
+    ) -> crate::Result<()> {
+        let map = &self.sources;
+        let resolved = &self.resolved;
+        validate(resolved, &options.classes, &options.validate).map_err(|d| map.to_error(&d))?;
+        // A class the registry lacks is the one mistake `realize` would report
+        // with no location at all — `registry: unknown device class …` — and it is
+        // also the commonest one, since a machine is a feature set and a typo in a
+        // class name looks exactly like a missing feature. The validator cannot
+        // say it: its class table is deliberately partial (see the module docs).
+        // But this function holds both the registry and the spans, so it can put
+        // the caret under the name §5 promises one for. The wording is still the
+        // registry's, near-miss suggestion included.
+        for object in &resolved.objects {
+            if registry.get(&object.class).is_none() {
+                let message = match registry.create(&object.class, &object.props) {
+                    Err(crate::Error::Config { message, .. }) => message,
+                    _ => alloc::format!("unknown device class `{}`", object.class),
+                };
+                return Err(map.to_error(&Diagnostic::new(object.class_span, message)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate against the supplied catalog and realize a machine.
+    ///
+    /// Parameters and includes were fixed at resolution. All other build
+    /// options apply here. For repeated builds use fresh host objects when
+    /// devices register ports or consume resources during construction.
+    ///
+    /// # Errors
+    ///
+    /// Reports the same validation and realization errors as [`build`].
+    pub fn build(
+        &self,
+        registry: &crate::Registry,
+        options: &BuildOptions,
+    ) -> crate::Result<Machine> {
+        self.validate(registry, options)?;
+        let map = &self.sources;
+        let resolved = &self.resolved;
+        let mut machine =
+            realize::realize_located(resolved, registry, &options.bindings, &options.realize)
+                .map_err(
+                    |(e, object)| match (e, object.and_then(|i| resolved.objects.get(i))) {
+                        // A property a device's own constructor refused. The validator
+                        // catches a wrong *kind* with a caret; a wrong *value* — a size
+                        // the host cannot allocate, a geometry the part does not come in
+                        // — is only known to the device, which has no spans. This
+                        // function has both, so the refusal gets the location §5
+                        // promises every config error: under the property when the
+                        // device named one that was written, and otherwise under the
+                        // object.
+                        (crate::Error::Property(message), Some(object)) => {
+                            let span = named_property(&message)
+                                .and_then(|name| object.prop_spans.get(name))
+                                .unwrap_or(object.name_span);
+                            map.to_error(&Diagnostic::new(span, message))
+                        }
+                        (e, _) => e,
+                    },
+                )?;
+        machine.set_migrations(options.migrations.clone());
+        Ok(machine)
+    }
 }
 
 /// The property a device's refusal is about, if it said: the name inside

@@ -45,6 +45,20 @@ For CPU or device classes, pass a mutable catalog to each family crate's
 `register` function before building. Use `default-features = false` to
 build the core with `no_std` and `alloc` instead of the default `std`.
 
+## Checking a machine before building
+
+Use `machine::MachinePlan::resolve(name, source, &options)` to expand a
+description once. Pass `plan.resolved()` to `machine::media_slots` and
+`machine::optional_media_slots`, then bind those images in the build
+options. Use `plan.validate(registry, &options)` for static checks without
+loading media or constructing devices. `plan.build(registry, &options)`
+performs those checks and creates the machine. Both report locations in the
+original sources, including any included files.
+
+The plan owns its source map and expanded description. Parameter overrides
+and includes take effect at resolution. Resolve a new plan after editing
+them. A custom include loader can use `MachinePlan::resolve_with`.
+
 ## Save states and rewind
 
 Use `Machine::save()` for a portable byte vector. `Machine::state_hash()`

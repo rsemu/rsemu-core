@@ -782,3 +782,50 @@ fn the_run_overrides_the_boards_quantum_which_overrides_the_fallback() {
     assert_eq!(quantum(&quiet, &options), us(5), "the run insists");
     assert_eq!(quantum(QUANTUM, &options), us(5), "over the board too");
 }
+
+#[test]
+fn a_plan_uses_the_same_expansion_for_inspection_and_build() {
+    use super::{Catalog, MachinePlan, build};
+    let catalog = Catalog::new();
+    let registry = catalog.registry();
+    let text = r#"include "part.machine"
+        machine "demo" {
+            param bytes = 1K
+            object ram "ram" { size = bytes }
+            map bus 0 size bytes = ram
+        }"#;
+    let mut options = catalog.build_options().with_param("bytes", "4K");
+    options.includes.insert("part", "space bus { width = 16 }");
+    let plan = MachinePlan::resolve("root", text, &options).unwrap();
+    assert_eq!(plan.resolved().maps.len(), 1);
+    let reference = build("root", text, registry, &options).unwrap();
+    drop(options);
+    let options = catalog.build_options();
+    plan.validate(registry, &options).unwrap();
+    let machine = plan.build(registry, &options).unwrap();
+    assert_eq!(machine.save().unwrap(), reference.save().unwrap());
+}
+
+#[test]
+fn an_unknown_class_in_an_include_has_the_same_location_during_static_checks() {
+    use super::{Catalog, MachinePlan, build};
+    let catalog = Catalog::new();
+    let mut options = catalog.build_options();
+    options
+        .includes
+        .insert("part", "# comment\nobject ram \"nonexistent\" {}\n");
+    let text = "include \"part.machine\"\nmachine \"demo\" {}";
+    let plan = MachinePlan::resolve("root", text, &options).unwrap();
+    let error = plan
+        .validate(catalog.registry(), &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("part.machine:2:"), "{error}");
+    assert!(error.contains("nonexistent"), "{error}");
+    assert_eq!(
+        error,
+        build("root", text, catalog.registry(), &options)
+            .unwrap_err()
+            .to_string()
+    );
+}
