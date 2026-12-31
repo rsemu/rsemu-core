@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.19](https://github.com/rsemu/rsemu-core/compare/v0.2.18...v0.2.19) - 2026-12-31
+
+### Added
+
+- *(machine)* reuse a resolved plan for media discovery, validation and builds
 ## [0.2.18](https://github.com/rsemu/rsemu-core/compare/v0.2.17...v0.2.18) - 2026-12-31
 
 ### Added
