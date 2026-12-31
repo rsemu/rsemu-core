@@ -633,6 +633,162 @@ pub struct InputEvent {
     pub payload: Vec<u8>,
 }
 
+/// A recorded event borrowed from the encoded log. Both channel strings
+/// and the payload point into the original byte slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputEventRef<'a> {
+    /// Scheduling-round boundary at delivery.
+    pub at: GlobalTime,
+    /// Host-object kind, for example `chardev`.
+    pub kind: &'a str,
+    /// Name within the kind, for example `console`.
+    pub name: &'a str,
+    /// The original event bytes.
+    pub payload: &'a [u8],
+}
+
+impl InputEventRef<'_> {
+    /// Copy just this event into an owned recording.
+    #[must_use]
+    pub fn into_owned(self) -> InputEvent {
+        InputEvent {
+            at: self.at,
+            channel: Channel::from_parts(self.kind, self.name),
+            payload: self.payload.to_vec(),
+        }
+    }
+}
+
+/// Read a recording without allocating a channel and payload per event.
+///
+/// Construction decodes the header and machine shape. Iteration checks
+/// delivery order and the size limit and yields borrowed events. Read to
+/// the end to validate the end marker and reject trailing data. After the
+/// first error the iterator yields no more items.
+///
+/// ```
+/// use rsemu_core::record::{InputLog, InputLogReader};
+/// let bytes = InputLog::new().encode().unwrap();
+/// let mut events = InputLogReader::new(&bytes).unwrap();
+/// let total = events.try_fold(0usize, |n, event| event.map(|e| n + e.payload.len()));
+/// assert_eq!(total.unwrap(), 0);
+/// ```
+#[derive(Debug, Clone)]
+pub struct InputLogReader<'a> {
+    shape: MachineShape,
+    src: SliceSource<'a>,
+    previous: Option<GlobalTime>,
+    done: bool,
+}
+
+impl<'a> InputLogReader<'a> {
+    /// Read the header and position the reader before the first event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::State`] for an invalid header or machine shape.
+    pub fn new(bytes: &'a [u8]) -> Result<Self> {
+        let mut src = SliceSource::new(bytes);
+        let magic = src.take(MAGIC.len())?;
+        if magic != MAGIC {
+            return Err(log_error(format!(
+                "not a recording: magic {magic:02x?}, expected {MAGIC:02x?}"
+            )));
+        }
+        let format = src.read_u32()?;
+        if format != LOG_FORMAT_VERSION {
+            return Err(log_error(format!(
+                "recording format version {format} (this build reads {LOG_FORMAT_VERSION})"
+            )));
+        }
+        let shape = MachineShape::decode_from(&mut src)?;
+        Ok(Self {
+            shape,
+            src,
+            previous: None,
+            done: false,
+        })
+    }
+
+    /// Machine shape from the header.
+    #[must_use]
+    pub fn shape(&self) -> &MachineShape {
+        &self.shape
+    }
+
+    /// Byte offset of the next tag after a successful read.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.src.position()
+    }
+
+    fn read_event(&mut self) -> Result<Option<InputEventRef<'a>>> {
+        let src = &mut self.src;
+        match src.read_u8()? {
+            TAG_END => {
+                if src.remaining() != 0 {
+                    return Err(log_error(format!(
+                        "{} trailing byte(s) after the end of a recording",
+                        src.remaining()
+                    )));
+                }
+                Ok(None)
+            }
+            TAG_EVENT => {
+                let at = GlobalTime::from_raw(src.read_u128()?);
+                let kind = src.read_str()?;
+                let name = src.read_str()?;
+                let payload = src.read_bytes()?;
+                if payload.len() > MAX_PAYLOAD {
+                    return Err(log_error(format!(
+                        "recorded payload of {} bytes exceeds the {MAX_PAYLOAD}-byte limit",
+                        payload.len()
+                    )));
+                }
+                check_order(self.previous, at)?;
+                self.previous = Some(at);
+                Ok(Some(InputEventRef {
+                    at,
+                    kind,
+                    name,
+                    payload,
+                }))
+            }
+            tag => Err(log_error(format!(
+                "unknown tag 0x{tag:02x} in a recording (expected 0x00 or 0x01)"
+            ))),
+        }
+    }
+}
+
+impl<'a> Iterator for InputLogReader<'a> {
+    type Item = Result<InputEventRef<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let event = self.read_event();
+        self.done = !matches!(event, Ok(Some(_)));
+        event.transpose()
+    }
+}
+
+impl ::core::iter::FusedIterator for InputLogReader<'_> {}
+
+fn check_order(previous: Option<GlobalTime>, at: GlobalTime) -> Result<()> {
+    if let Some(last) = previous
+        && at < last
+    {
+        return Err(log_error(format!(
+            "input event at {} follows one at {}: a recording is delivery-ordered",
+            at.raw(),
+            last.raw()
+        )));
+    }
+    Ok(())
+}
+
 /// A recording: every input that crossed into one machine, in delivery order.
 ///
 /// The shape is the machine's structural fingerprint at the moment recording
@@ -710,15 +866,7 @@ impl InputLog {
                 event.channel
             )));
         }
-        if let Some(last) = self.events.last()
-            && event.at < last.at
-        {
-            return Err(log_error(format!(
-                "input event at {} follows one at {}: a recording is delivery-ordered",
-                event.at.raw(),
-                last.at.raw()
-            )));
-        }
+        check_order(self.last_instant(), event.at)?;
         self.events.push(event);
         Ok(())
     }
@@ -733,17 +881,16 @@ impl InputLog {
         self.events.partition_point(|e| e.at < at)
     }
 
-    /// Encode the recording.
+    /// Encode directly to a snapshot [`Sink`], including the end marker.
     ///
     /// # Errors
     ///
-    /// [`Error::State`] if an event exceeds [`MAX_PAYLOAD`], which a log built
-    /// through [`InputLog::push`] cannot contain.
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out: Vec<u8> = Vec::new();
+    /// Propagates a sink error or a payload larger than [`MAX_PAYLOAD`].
+    /// On failure the sink may contain an incomplete prefix.
+    pub fn write_to<S: Sink + ?Sized>(&self, out: &mut S) -> Result<()> {
         out.write_all(&MAGIC)?;
         out.write_u32(LOG_FORMAT_VERSION)?;
-        self.shape.encode_into(&mut out)?;
+        self.shape.encode_into(out)?;
         for event in &self.events {
             if event.payload.len() > MAX_PAYLOAD {
                 return Err(log_error(format!(
@@ -759,7 +906,28 @@ impl InputLog {
             out.write_str(event.channel.name())?;
             out.write_bytes(&event.payload)?;
         }
-        out.write_u8(TAG_END)?;
+        out.write_u8(TAG_END)
+    }
+
+    /// Exact encoded size, including the header and end marker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::State`] if the size cannot be represented.
+    pub fn encoded_len(&self) -> Result<usize> {
+        let mut count = crate::state::SizeSink(0);
+        self.write_to(&mut count)?;
+        Ok(count.0)
+    }
+
+    /// Encode the recording in a single buffer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`InputLog::encoded_len`] or [`InputLog::write_to`].
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.encoded_len()?);
+        self.write_to(&mut out)?;
         Ok(out)
     }
 
@@ -776,53 +944,10 @@ impl InputLog {
     /// format version, an out-of-order or oversized event, an unknown tag, or
     /// trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<InputLog> {
-        let mut src = SliceSource::new(bytes);
-        let magic = src.take(MAGIC.len())?;
-        if magic != MAGIC {
-            return Err(log_error(format!(
-                "not a recording: magic {magic:02x?}, expected {MAGIC:02x?}"
-            )));
-        }
-        let format = src.read_u32()?;
-        if format != LOG_FORMAT_VERSION {
-            return Err(log_error(format!(
-                "recording format version {format} (this build reads {LOG_FORMAT_VERSION})"
-            )));
-        }
-        let shape = MachineShape::decode_from(&mut src)?;
-        let mut log = InputLog::for_shape(shape);
-        loop {
-            match src.read_u8()? {
-                TAG_END => break,
-                TAG_EVENT => {
-                    let at = GlobalTime::from_raw(src.read_u128()?);
-                    let kind = src.read_string()?;
-                    let name = src.read_string()?;
-                    let payload = src.read_bytes()?;
-                    if payload.len() > MAX_PAYLOAD {
-                        return Err(log_error(format!(
-                            "recorded payload of {} bytes exceeds the {MAX_PAYLOAD}-byte limit",
-                            payload.len()
-                        )));
-                    }
-                    log.push(InputEvent {
-                        at,
-                        channel: Channel::from_parts(&kind, &name),
-                        payload: payload.to_vec(),
-                    })?;
-                }
-                tag => {
-                    return Err(log_error(format!(
-                        "unknown tag 0x{tag:02x} in a recording (expected 0x00 or 0x01)"
-                    )));
-                }
-            }
-        }
-        if src.remaining() != 0 {
-            return Err(log_error(format!(
-                "{} trailing byte(s) after the end of a recording",
-                src.remaining()
-            )));
+        let mut reader = InputLogReader::new(bytes)?;
+        let mut log = InputLog::for_shape(::core::mem::take(&mut reader.shape));
+        for event in reader {
+            log.events.push(event?.into_owned());
         }
         Ok(log)
     }
@@ -1130,22 +1255,22 @@ impl Recorder {
                     batch
                 }
                 (Mode::Replay, _) | (Mode::Record, true) => {
-                    // The log is delivery-ordered, so where the cursor stops is
-                    // a binary search rather than a walk — which matters on a
-                    // long session, where this runs once per scheduling round.
-                    let end = state
-                        .log
-                        .events
-                        .partition_point(|e| e.at <= now)
-                        .min(state.history_end.unwrap_or(usize::MAX))
-                        .max(state.cursor);
-                    let mut batch = Vec::with_capacity(end - state.cursor);
-                    for index in state.cursor..end {
-                        let event = &state.log.events[index];
-                        // A channel the replay has no object for is skipped
-                        // rather than fatal: replaying on a machine with no
-                        // terminal attached is a legitimate thing to do, and
-                        // the cursor still passes it so the timeline is right.
+                    // The history limit and the cursor both come from
+                    // this log. Between a restore and the next delivery
+                    // the cursor may already be past the history limit.
+                    let limit = state.history_end.unwrap_or(state.log.len());
+                    let mut end = state.cursor;
+                    let mut batch = Vec::new();
+                    // Inspect each due event once and stop at the first
+                    // future one. Idle rounds examine at most one stamp.
+                    while end < limit {
+                        let event = &state.log.events[end];
+                        if event.at > now {
+                            break;
+                        }
+                        end += 1;
+                        // Advance even on a headless replay where no sink
+                        // is bound to the original terminal.
                         if let Some(sink) = state.channels.get(&event.channel) {
                             batch.push((Arc::clone(sink), event.payload.clone()));
                         }
@@ -1167,6 +1292,16 @@ impl Recorder {
     #[must_use]
     pub fn log(&self) -> InputLog {
         self.state.lock().log.clone()
+    }
+
+    /// Encode the recording so far without first cloning its events.
+    /// Only the in-memory encoder runs under the recorder lock.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`InputLog::encode`] errors.
+    pub fn encode_log(&self) -> Result<Vec<u8>> {
+        self.state.lock().log.encode()
     }
 
     /// Record the machine's shape on the log, so a replay can check it.

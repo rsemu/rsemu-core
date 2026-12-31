@@ -393,7 +393,7 @@ fn the_parser_refuses_what_it_did_not_write() {
 
     for cut in 0..good.len() {
         // Truncation at every offset: an error, never a panic.
-        let _ = InputLog::decode(&good[..cut]);
+        assert!(InputLog::decode(&good[..cut]).is_err(), "cut at {cut}");
     }
 }
 
@@ -664,4 +664,146 @@ fn a_recorder_is_send_and_sync() {
     assert_send_sync::<Recorder>();
     assert_send_sync::<InputLog>();
     assert_send_sync::<Channel>();
+}
+
+#[test]
+fn borrowed_events_point_into_the_recording_and_keep_delivery_order() {
+    let log = sample_log();
+    let bytes = log.encode().unwrap();
+    let mut reader = InputLogReader::new(&bytes).unwrap();
+    assert_eq!(reader.shape(), log.shape());
+    for expected in log.events() {
+        let start = reader.position();
+        let event = reader.next().unwrap().unwrap();
+        assert_eq!(bytes[start], TAG_EVENT);
+        assert_eq!(event.into_owned(), *expected);
+        let span = bytes[start..reader.position()].as_ptr_range();
+        for field in [event.kind.as_bytes(), event.name.as_bytes(), event.payload] {
+            if !field.is_empty() {
+                assert!(span.contains(&field.as_ptr()));
+            }
+        }
+    }
+    assert_eq!(reader.position(), bytes.len() - 1);
+    assert!(reader.next().is_none());
+    assert_eq!(reader.position(), bytes.len());
+    assert!(reader.next().is_none());
+}
+
+#[test]
+fn the_reader_reports_a_bad_tail_once_even_after_valid_events() {
+    let log = sample_log();
+    let mut bytes = log.encode().unwrap();
+    bytes.pop();
+    for suffix in [&[][..], &[TAG_END, 0], &[TAG_EVENT], &[0xff]] {
+        let mut bad = bytes.clone();
+        bad.extend_from_slice(suffix);
+        let mut reader = InputLogReader::new(&bad).unwrap();
+        for expected in log.events() {
+            assert_eq!(reader.next().unwrap().unwrap().into_owned(), *expected);
+        }
+        assert!(reader.next().unwrap().is_err());
+        assert!(reader.next().is_none());
+    }
+}
+
+#[test]
+fn writing_to_a_sink_has_the_same_framing_and_propagates_errors() {
+    struct RefuseEnd(usize);
+    impl Sink for RefuseEnd {
+        fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or_else(|| log_error("sink full".into()))?;
+            Ok(())
+        }
+    }
+    let mut full = sample_log();
+    full.push(InputEvent {
+        at: t(4_001),
+        channel: console(),
+        payload: vec![0xff; MAX_PAYLOAD],
+    })
+    .unwrap();
+    for log in [InputLog::new(), sample_log(), full] {
+        let mut bytes = Vec::new();
+        log.write_to(&mut bytes as &mut dyn Sink).unwrap();
+        assert_eq!(log.encoded_len().unwrap(), bytes.len());
+        assert_eq!(InputLog::decode(&bytes).unwrap(), log);
+        assert_eq!(
+            Recorder::replaying(log.clone()).encode_log().unwrap(),
+            bytes
+        );
+        let error = log.write_to(&mut RefuseEnd(bytes.len() - 1)).unwrap_err();
+        assert!(matches!(error, Error::State(s) if s.contains("sink full")));
+    }
+}
+
+#[test]
+fn idle_replay_and_half_delivered_groups_respect_the_saved_cursor() {
+    let replay = Recorder::replaying(sample_log());
+    let pad = Recording::new();
+    replay
+        .register(
+            Channel::from_parts("pad", "player1"),
+            Arc::clone(&pad) as Arc<dyn InputSink>,
+        )
+        .unwrap();
+    for ns in 0..1000 {
+        assert_eq!(replay.deliver(t(ns)).unwrap(), 0);
+    }
+    assert_eq!(replay.cursor(), 0);
+    replay.rewind_declined(t(1000), t(1001), Some(1));
+    assert_eq!(replay.cursor(), 1);
+    assert_eq!(replay.deliver(t(1000)).unwrap(), 1);
+    assert_eq!(replay.deliver(t(1000)).unwrap(), 0);
+    assert_eq!(replay.cursor(), 2);
+    assert_eq!(replay.deliver(t(4000)).unwrap(), 0);
+    assert_eq!(replay.cursor(), 3);
+    assert_eq!(replay.deliver(t(5000)).unwrap(), 0);
+    assert_eq!(pad.payloads(), vec![vec![0x80]]);
+}
+
+#[test]
+fn history_cannot_deliver_a_later_post_at_the_same_guest_instant() {
+    let rec = Recorder::recording();
+    let sink = Recording::new();
+    rec.register(console(), Arc::clone(&sink) as Arc<dyn InputSink>)
+        .unwrap();
+    for visible in [10, 20, 30] {
+        rec.post(&console(), &[visible]).unwrap();
+        rec.deliver_at(t(5), t(visible.into())).unwrap();
+    }
+    {
+        let _history = rec.replay_history(t(20)).unwrap();
+        assert_eq!(rec.deliver(t(99)).unwrap(), 0);
+        rec.rewind_to(t(5));
+        assert_eq!(rec.deliver(t(5)).unwrap(), 1);
+        assert_eq!(rec.deliver(t(99)).unwrap(), 0);
+    }
+    assert_eq!(
+        sink.payloads(),
+        vec![vec![10], vec![20], vec![30], vec![10]]
+    );
+    assert_eq!(rec.log().len(), 1);
+    assert_eq!(rec.encode_log().unwrap(), rec.log().encode().unwrap());
+}
+
+#[test]
+fn borrowed_events_reject_invalid_text_and_oversized_payloads() {
+    for (kind, size) in [(&b"\xff"[..], 1), (b"input", MAX_PAYLOAD + 1)] {
+        let mut bytes = InputLog::new().encode().unwrap();
+        bytes.pop();
+        bytes.write_u8(TAG_EVENT).unwrap();
+        bytes.write_u128(0).unwrap();
+        bytes.write_bytes(kind).unwrap();
+        bytes.write_str("x").unwrap();
+        bytes.write_bytes(&vec![0; size]).unwrap();
+        bytes.write_u8(TAG_END).unwrap();
+        let mut reader = InputLogReader::new(&bytes).unwrap();
+        assert!(reader.next().unwrap().is_err());
+        assert!(reader.next().is_none());
+        assert!(InputLog::decode(&bytes).is_err());
+    }
 }

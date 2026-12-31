@@ -80,6 +80,33 @@ last byte. Both `Machine::state_hash()` and `Machine::snapshot_hash()`
 exclude this host-side chunk so that checkpoints agree on the guest
 state. Compare complete snapshots to include the input buffers.
 
+## Inspecting a recording
+
+Use `record::InputLogReader` to inspect a recording without constructing a
+machine or allocating a copy of each event. The reader decodes the machine
+shape up front. Read to the end to also check the final marker and detect
+trailing data.
+
+```rust
+use rsemu_core::record::InputLogReader;
+
+fn console_bytes(bytes: &[u8]) -> rsemu_core::Result<usize> {
+    let mut total = 0;
+    for event in InputLogReader::new(bytes)? {
+        let event = event?;
+        if (event.kind, event.name) == ("chardev", "console") {
+            total += event.payload.len();
+        }
+    }
+    Ok(total)
+}
+```
+
+Use `event.into_owned()` to keep a selected event or `InputLog::decode`
+for replay. To save a live recording, `Recorder::encode_log()` avoids
+cloning its history. An owned log supports `encoded_len()` and `write_to()`
+for callers with their own output sink.
+
 ## Scheduler guides
 
 - [Execution budgets](docs/techniques/execution-budgets.md) explains how much work a processor gets in a round.

@@ -428,6 +428,20 @@ pub trait Sink {
     }
 }
 
+/// Measure an encoding with the writer's own framing rules, without
+/// touching the contents of variable-length byte slices.
+pub(crate) struct SizeSink(pub(crate) usize);
+
+impl Sink for SizeSink {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| state_error("encoded data too large".to_string()))?;
+        Ok(())
+    }
+}
+
 impl Sink for Vec<u8> {
     fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         self.extend_from_slice(bytes);
@@ -1261,17 +1275,7 @@ impl StateWriter {
     /// Size in bytes of the snapshot [`StateWriter::write_to`] would emit.
     /// Counts framing and payload lengths without scanning payload bytes.
     pub fn encoded_len(&self) -> Result<usize> {
-        struct Count(usize);
-        impl Sink for Count {
-            fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-                self.0 = self
-                    .0
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| state_error("snapshot too large".to_string()))?;
-                Ok(())
-            }
-        }
-        let mut size = Count(0);
+        let mut size = SizeSink(0);
         self.write_to(&mut size)?;
         Ok(size.0)
     }

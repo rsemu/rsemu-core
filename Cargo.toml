@@ -207,6 +207,11 @@ harness = false
 name    = "timer_queue"
 harness = false
 
+[[bench]]
+# Compare idle replay, advancing through events, encoding and inspection.
+name    = "input_log"
+harness = false
+
 [lints.rust]
 # Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
 unsafe_code       = "deny"
