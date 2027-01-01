@@ -68,6 +68,13 @@ or display the diagnostic as one escaped `name=value` line. For example,
 a built-in RAM device reports `bytes`, `page_bytes` and `dirty_pages`.
 Reading the count leaves the dirty bitmap intact.
 
+An embedder copying modified RAM can use `RamStore::for_each_dirty_range`
+to receive consecutive dirty pages as a single byte range. The final
+range stops at the end of RAM, even on a partial page. Keep the machine
+stopped with `Machine::stop_the_world()` while visiting and copying the
+ranges. If you own the log, clear it only after every copy succeeds and
+before releasing the guard. Full snapshots still include all RAM.
+
 Implement `Device::diagnostics()` to expose local counters or status.
 Devices that use the default implementation contribute no fields.
 Diagnostic counters can have a different lifetime from guest state.

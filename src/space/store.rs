@@ -1767,22 +1767,12 @@ impl RamStore {
     /// polled from a host thread is the tempting one — is a defect on every
     /// host, and no ordering that can be afforded here would fix it.
     ///
-    /// # What the audit found, so the next round does not repeat it
+    /// # Readers
     ///
-    /// There are **no** production consumers of this log today: `is_page_dirty`,
-    /// `take_page_dirty`, `clear_dirty`, `for_each_dirty_page` and
-    /// `dirty_page_count` are called only from tests. `Machine::save` copies
-    /// whole stores, `VideoScanout::capture` re-renders every cell, and VNC
-    /// computes damage by comparing frames (`docs/system/remote-display.md`).
-    /// The roadmap's three promised consumers — framebuffer refresh,
-    /// self-modifying-code detection, live snapshot — either do not exist yet
-    /// or, in the JIT's case, use its own `DirtyPages` list and not this
-    /// bitmap. So the condition above is what a future consumer must satisfy,
-    /// not a description of one that does.
-    ///
-    /// Three rounds have now found this line — as a fence nobody asked for, as
-    /// a cost nobody had priced, and as a guarantee nobody had checked — so the
-    /// whole argument is written here rather than rediscovered a fourth time.
+    /// Built-in RAM reports its dirty count when the machine samples
+    /// diagnostics under the stop guard. This leaves the log intact.
+    /// Snapshots still copy whole stores. The JIT tracks self-modifying
+    /// code with its own `DirtyPages` list and VNC compares frames.
     ///
     /// # A fourth: remembering the page, measured and not adopted
     ///
@@ -1807,10 +1797,7 @@ impl RamStore {
     /// over pages never does; and a real program is some of each. It bought
     /// nothing and it cost an invariant — *whatever clears a bit moves the
     /// epoch* — so it is not here. The mark stays in the store, where every
-    /// path makes it, and the audit stands: no production reader, so the
-    /// cheap version of this is not a cleverer mark but a store that is told
-    /// nobody is reading, which is a decision for whoever assembles the
-    /// machine.
+    /// path makes it, including while no diagnostic client is attached.
     pub fn mark_dirty(&self, offset: u64, len: u64) {
         if len == 0 {
             return;
@@ -1986,6 +1973,69 @@ impl RamStore {
                     f(page);
                 }
             }
+        }
+    }
+
+    /// Visit contiguous ranges of dirty RAM in ascending byte order.
+    ///
+    /// Each range starts at the first dirty page in a run and ends just
+    /// past the last, clipped to the length of the store. For example,
+    /// writing one byte in each of two adjacent 4 KiB pages at the start
+    /// of a 6 KiB store yields a single range, `0..6144`.
+    ///
+    /// Hold the same safe point as for [`Self::for_each_dirty_page`]
+    /// throughout the visit. Leave the bitmap unchanged in the callback.
+    /// The visit itself allocates nothing and clears no bits. A consumer
+    /// can copy the ranges and [`clear_dirty`](Self::clear_dirty) only
+    /// after every copy has succeeded, still at the same safe point.
+    pub fn for_each_dirty_range(&self, mut f: impl FnMut(::core::ops::Range<u64>)) {
+        // A run can span multiple bitmap words. Defer emitting it
+        // until a gap or the end of the store.
+        let (mut begin, mut end) = (0u64, 0u64);
+        let mut extend = |start, limit| {
+            if start != end {
+                if begin < end {
+                    f((begin << self.page_bits)..(end << self.page_bits));
+                }
+                begin = start;
+            }
+            end = limit;
+        };
+        for (i, word) in self.dirty.iter().enumerate() {
+            let base = (i as u64) * 64;
+            let bits = word.load(Ordering::Relaxed);
+            if bits == 0 {
+                continue;
+            }
+            // A set bit preceded by zero starts a run. If none of
+            // the pages touch, each run is exactly one page.
+            let mut starts = bits & !(bits << 1);
+            if starts == bits {
+                while starts != 0 {
+                    let start = base + u64::from(starts.trailing_zeros());
+                    extend(start, start + 1);
+                    starts &= starts - 1;
+                }
+            } else {
+                // A set bit followed by zero ends a run. The two
+                // masks have the same population, even for full words.
+                let mut ends = bits & !(bits >> 1);
+                while starts != 0 {
+                    let start = base + u64::from(starts.trailing_zeros());
+                    extend(start, base + u64::from(ends.trailing_zeros()) + 1);
+                    starts &= starts - 1;
+                    ends &= ends - 1;
+                }
+            }
+        }
+        if begin < end {
+            // Only the final run can reach a short last page.
+            let stop = if end == self.pages {
+                self.len
+            } else {
+                end << self.page_bits
+            };
+            f((begin << self.page_bits)..stop);
         }
     }
 

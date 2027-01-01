@@ -518,3 +518,78 @@ fn bulk_dirty_ranges_merge_at_word_edges_and_clip_to_the_store() {
         }
     }
 }
+
+#[test]
+fn dirty_ranges_are_maximal_byte_intervals_and_a_visit_is_read_only() {
+    for pages in [0u64, 1, 2, 63, 64, 65, 128, 129, 319, 320, 321] {
+        let len = (pages * 8).saturating_sub(3);
+        let ram = RamStore::with_page_bits(len, 3);
+        for mask in [
+            0,
+            1,
+            3,
+            0xaaaa_aaaa_aaaa_aaaa,
+            u64::MAX,
+            0xf080_001f_ffff_0007,
+        ] {
+            ram.clear_dirty();
+            for p in 0..pages {
+                if mask & (1u64 << (p % 64)) != 0 {
+                    ram.mark_dirty(p * 8 + 1, 1);
+                }
+            }
+            // Leave a whole empty word and one more clean page between runs.
+            for p in 128..193 {
+                ram.take_page_dirty(p);
+            }
+            let mut expected: Vec<::core::ops::Range<u64>> = Vec::new();
+            ram.for_each_dirty_page(|p| {
+                let start = p * 8;
+                let end = (start + 8).min(len);
+                match expected.last_mut() {
+                    Some(run) if run.end == start => run.end = end,
+                    _ => expected.push(start..end),
+                }
+            });
+            for _ in 0..2 {
+                let mut got = Vec::new();
+                ram.for_each_dirty_range(|range| got.push(range));
+                assert_eq!(got, expected, "{pages} pages, mask {mask:#x}");
+            }
+        }
+    }
+    let ram = RamStore::with_page_bits(6144, 12);
+    ram.mark_dirty(4095, 2);
+    let mut ranges = Vec::new();
+    ram.for_each_dirty_range(|range| ranges.push(range));
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0], 0..6144);
+    ram.clear_dirty();
+    ram.for_each_dirty_range(|_| panic!("cleared log yielded bytes"));
+}
+
+#[test]
+fn dirty_ranges_match_all_twelve_bit_patterns_across_a_word_boundary() {
+    let ram = RamStore::with_page_bits(139, 1);
+    for mask in 0..4096u64 {
+        ram.clear_dirty();
+        for bit in 0..12 {
+            if mask & (1 << bit) != 0 {
+                ram.mark_dirty((58 + bit) * 2, 1);
+            }
+        }
+        let mut seen = 0;
+        let mut last_end = 0;
+        ram.for_each_dirty_range(|run| {
+            assert!(last_end < run.start && run.start < run.end);
+            assert!(run.start >= 116 && run.end <= 139);
+            last_end = run.end;
+            assert_eq!(run.start % 2, 0);
+            assert!(run.end.is_multiple_of(2) || run.end == 139);
+            for offset in run.step_by(2) {
+                seen |= 1 << (offset / 2 - 58);
+            }
+        });
+        assert_eq!(seen, mask);
+    }
+}
