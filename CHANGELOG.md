@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.20](https://github.com/rsemu/rsemu-core/compare/v0.2.19...v0.2.20) - 2027-01-01
+
+### Added
+
+- *(space)* report when one CPU remains registered on a shared monitor
 ## [0.2.19](https://github.com/rsemu/rsemu-core/compare/v0.2.18...v0.2.19) - 2026-12-31
 
 ### Added
