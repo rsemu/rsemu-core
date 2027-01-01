@@ -567,6 +567,26 @@ impl Machine {
         &self.devices
     }
 
+    /// Sample every device's [diagnostics](Device::diagnostics) at one
+    /// safe point, in declaration order. Each field is paired with its
+    /// device path. The stop guard is released before formatting or I/O
+    /// by the caller.
+    #[must_use]
+    pub fn diagnostics(&self) -> Vec<(&str, crate::Diagnostic)> {
+        let _guard = self.stop_the_world();
+        let mut fields = Vec::new();
+        for entry in self.devices() {
+            fields.extend(
+                entry
+                    .device()
+                    .diagnostics()
+                    .into_iter()
+                    .map(|field| (entry.path(), field)),
+            );
+        }
+        fields
+    }
+
     /// One device by instance path.
     pub fn device(&self, path: &str) -> Option<&DeviceEntry> {
         self.by_path.get(path).and_then(|i| self.devices.get(*i))

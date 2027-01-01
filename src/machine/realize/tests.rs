@@ -48,6 +48,9 @@ impl Device for Ram {
             let _ = self.store.fill(0, self.store.len(), 0);
         }
     }
+    fn diagnostics(&self) -> Vec<crate::Diagnostic> {
+        alloc::vec![crate::Diagnostic::new("bytes", self.store.len())]
+    }
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         let mut bytes = alloc::vec![0u8; self.store.len() as usize];
         self.store.read_at(0, &mut bytes)?;
@@ -933,6 +936,22 @@ fn a_machine_is_built_from_source_text() {
     let paths: Vec<&str> = machine.devices().iter().map(DeviceEntry::path).collect();
     assert_eq!(paths, ["wram", "cpu", "timer", "inv"]);
     assert!(machine.shape().devices().contains_key("wram"));
+}
+
+#[test]
+fn machine_diagnostics_keep_device_paths_and_declaration_order() {
+    let source = TOY.replace(
+        "object inv",
+        "object aux \"test.ram\" { size = 4K }\n  object inv",
+    );
+    let options = BuildOptions::new().with_bindings(bindings());
+    let machine = build("toy.machine", &source, &registry(), &options).unwrap();
+    let expected = [
+        ("wram", crate::Diagnostic::new("bytes", 2048)),
+        ("aux", crate::Diagnostic::new("bytes", 4096)),
+    ];
+    assert_eq!(machine.diagnostics(), expected);
+    assert_eq!(machine.diagnostics(), expected);
 }
 
 #[test]

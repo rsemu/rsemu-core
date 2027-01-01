@@ -674,6 +674,44 @@ impl DebugTranslation {
     }
 }
 
+/// One read-only observation about a device at a safe point.
+///
+/// Names are local to the device class. The value is text so a device
+/// can report a count, a symbolic state or a reason it stopped. Use
+/// the fields for programmatic access. Display prints `name=value`
+/// with control characters escaped for a terminal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Diagnostic {
+    /// A short, stable name such as `dirty_pages`.
+    pub name: &'static str,
+    /// The original text, without terminal escaping.
+    pub value: String,
+}
+
+impl Diagnostic {
+    /// Capture the current value. The observation owns its text and
+    /// requires no lock on the device once returned.
+    #[must_use]
+    pub fn new(name: &'static str, value: impl fmt::Display) -> Self {
+        Self {
+            name,
+            value: value.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}={}",
+            self.name.escape_debug(),
+            self.value.escape_debug()
+        )
+    }
+}
+
 /// Anything a machine is built from.
 ///
 /// `Send + Sync` from the first commit rather than once threading "is needed":
@@ -835,6 +873,21 @@ pub trait Device: Send + Sync + fmt::Debug {
     /// snapshot restore must not drop it.
     fn set_spin_detector(&self, _cpu: u32, _detector: Option<Arc<SpinDetector>>) -> bool {
         false
+    }
+
+    /// A small set of device-specific observations for a monitor.
+    ///
+    /// Call at a safe point, preferably through
+    /// [`Machine::diagnostics`](crate::machine::Machine::diagnostics).
+    /// Inspect local state only. Reading a diagnostic must never advance
+    /// a device, consume input, clear a counter or change guest state.
+    /// Return fields in stable order with distinct names. A device with
+    /// nothing to report returns an empty vector without allocating.
+    ///
+    /// Diagnostics are separate from a checkpoint. Device-local counters
+    /// can continue across a reset or restore.
+    fn diagnostics(&self) -> Vec<Diagnostic> {
+        Vec::new()
     }
 
     /// The exceptions and interrupts this device has taken, by vector, for

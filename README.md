@@ -59,6 +59,20 @@ The plan owns its source map and expanded description. Parameter overrides
 and includes take effect at resolution. Resolve a new plan after editing
 them. A custom include loader can use `MachinePlan::resolve_with`.
 
+## Reading device diagnostics
+
+`Machine::diagnostics()` pauses execution long enough to sample each
+device in declaration order. It returns pairs of device path and
+`Diagnostic`. Use the public `name` and `value` fields to inspect a sample
+or display the diagnostic as one escaped `name=value` line. For example,
+a built-in RAM device reports `bytes`, `page_bytes` and `dirty_pages`.
+Reading the count leaves the dirty bitmap intact.
+
+Implement `Device::diagnostics()` to expose local counters or status.
+Devices that use the default implementation contribute no fields.
+Diagnostic counters can have a different lifetime from guest state.
+Consult the device documentation before comparing across a restore.
+
 ## Save states and rewind
 
 Use `Machine::save()` for a portable byte vector. `Machine::state_hash()`

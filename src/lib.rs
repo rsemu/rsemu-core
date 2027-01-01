@@ -99,7 +99,9 @@ pub mod value;
 pub mod wire;
 
 pub use bitband::{BitBandWindow, BitBands};
-pub use device::{Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind};
+pub use device::{
+    Device, DeviceClass, Diagnostic, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
+};
 pub use entropy::{EntropyMeter, EntropyReading};
 pub use error::{BusError, Error, Result};
 pub use exec::{Access, Exit, ExitMask, ExitReason, ExitingCore, Run};

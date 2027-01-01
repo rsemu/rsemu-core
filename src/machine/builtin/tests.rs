@@ -8,6 +8,23 @@ fn ram(size: u64) -> Ram {
 }
 
 #[test]
+fn reading_ram_diagnostics_does_not_clear_the_dirty_log() {
+    let ram = ram(8193);
+    ram.store().write_u8(8192, 13).unwrap();
+    let before = ram.diagnostics();
+    assert_eq!(before[0], crate::Diagnostic::new("bytes", 8193));
+    assert_eq!(
+        before[1],
+        crate::Diagnostic::new("page_bytes", ram.store().page_size())
+    );
+    assert_eq!(before[2], crate::Diagnostic::new("dirty_pages", 1));
+    assert_eq!(ram.diagnostics(), before);
+    ram.store().clear_dirty();
+    assert_eq!(ram.diagnostics()[2].value, "0");
+    assert_eq!(before[2].value, "1");
+}
+
+#[test]
 fn a_rom_without_an_image_holds_its_fill() {
     let zero = Rom::new(&Props::new().with("size", Value::Size(16))).unwrap();
     assert!(

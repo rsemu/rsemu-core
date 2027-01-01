@@ -4,6 +4,14 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 
 #[test]
+fn diagnostic_display_escapes_terminal_controls_without_altering_the_value() {
+    let value = "loader\nfailed\r\u{1b}[31m";
+    let field = Diagnostic::new("error", value);
+    assert_eq!(field.value, value);
+    assert_eq!(field.to_string(), r"error=loader\nfailed\r\u{1b}[31m");
+}
+
+#[test]
 fn a_wake_is_a_power_on_and_a_warm_reset_is_not() {
     assert!(ResetKind::Cold.is_power_on());
     assert!(ResetKind::Wake.is_power_on());

@@ -200,6 +200,14 @@ impl Device for Ram {
         }
     }
 
+    fn diagnostics(&self) -> alloc::vec::Vec<crate::Diagnostic> {
+        alloc::vec![
+            crate::Diagnostic::new("bytes", self.len()),
+            crate::Diagnostic::new("page_bytes", self.store.page_size()),
+            crate::Diagnostic::new("dirty_pages", self.store.dirty_page_count()),
+        ]
+    }
+
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
         let len = usize::try_from(self.store.len())
             .map_err(|_| Error::State(alloc::string::String::from("ram larger than this host")))?;
