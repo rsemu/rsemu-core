@@ -493,3 +493,28 @@ fn paired_exclusives_keep_address_order_in_both_byte_orders() {
         }
     }
 }
+
+#[test]
+fn bulk_dirty_ranges_merge_at_word_edges_and_clip_to_the_store() {
+    for pages in [0u64, 1, 63, 64, 65, 127, 128, 129, 247] {
+        let ram = RamStore::with_page_bits((pages * 2).saturating_sub(1), 1);
+        for first in [0u64, 1, 63, 64, 65, 127, 128, 191, 257, u64::MAX] {
+            for len in [0u64, 1, 2, 63, 64, 65, 130, u64::MAX] {
+                ram.clear_dirty();
+                ram.mark_dirty(35, 2);
+                ram.mark_dirty(first.saturating_mul(2), len.saturating_mul(2));
+                ram.mark_dirty(first.saturating_mul(2), len.saturating_mul(2));
+                let expected: Vec<_> = (0..pages)
+                    .filter(|&page| {
+                        (17..19).contains(&page) || (page >= first && page - first < len)
+                    })
+                    .collect();
+                let mut marked = Vec::new();
+                ram.for_each_dirty_page(|page| marked.push(page));
+                assert_eq!(marked, expected, "{pages} pages, {first}+{len}");
+                assert_eq!(ram.dirty_page_count(), expected.len() as u64);
+                assert!(!ram.is_page_dirty(pages), "padding bit");
+            }
+        }
+    }
+}

@@ -1833,9 +1833,7 @@ impl RamStore {
             self.mark_page(first);
             return;
         }
-        for page in first..=last {
-            self.mark_page(page);
-        }
+        self.mark_pages(first, last);
     }
 
     /// Set one page's dirty bit, testing before setting.
@@ -1896,8 +1894,25 @@ impl RamStore {
     #[cold]
     #[inline(never)]
     fn mark_pages(&self, first: u64, last: u64) {
-        for page in first..=last {
-            self.mark_page(page);
+        // Clip public marks before iterating. A borrowed store has no
+        // log, and even a saturating range can only touch our pages.
+        if first >= self.pages {
+            return;
+        }
+        let last = last.min(self.pages - 1);
+        let start = (first / 64) as usize;
+        let end = (last / 64) as usize;
+        let mut mask = u64::MAX << (first % 64);
+        for (i, word) in self.dirty[start..=end].iter().enumerate() {
+            if i == end - start {
+                mask &= u64::MAX >> (63 - last % 64);
+            }
+            // As for a single page, avoid a locked operation on a
+            // repeat. Merge concurrent writers' bits on partial words.
+            if word.load(Ordering::Relaxed) & mask != mask {
+                word.fetch_or(mask, Ordering::Relaxed);
+            }
+            mask = u64::MAX;
         }
     }
 
@@ -2035,12 +2050,15 @@ impl RamStore {
         Some(::core::ptr::from_ref(cell))
     }
 
-    /// How many pages are dirty.
+    /// How many pages are dirty. Call at a safe point, as for
+    /// [`for_each_dirty_page`](RamStore::for_each_dirty_page).
     #[must_use]
     pub fn dirty_page_count(&self) -> u64 {
-        let mut n = 0;
-        self.for_each_dirty_page(|_| n += 1);
-        n
+        // Neither marking path sets padding bits in the last word.
+        self.dirty
+            .iter()
+            .map(|word| u64::from(word.load(Ordering::Relaxed).count_ones()))
+            .sum()
     }
 }
 
