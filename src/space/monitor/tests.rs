@@ -32,6 +32,45 @@ fn a_store_outside_the_granule_leaves_it_alone() {
 }
 
 #[test]
+fn sole_registration_tracks_detach_without_changing_store_guards() {
+    let space = space();
+    let a = MonitorSlot::new(space.clone(), 3).unwrap();
+    assert!(a.is_sole_registration());
+    let b = MonitorSlot::new(space.clone(), 4).unwrap();
+    assert!(!a.is_sole_registration());
+    assert!(!b.is_sole_registration());
+    b.reserve(0x1230);
+    drop(a);
+    assert!(b.is_sole_registration());
+    assert!(space.monitor().is_shared());
+    assert!(b.holds());
+    let recycled = MonitorSlot::new(space.clone(), 5).unwrap();
+    assert!(!b.is_sole_registration());
+    drop(recycled);
+    assert!(b.is_sole_registration());
+    space.monitor().note_store(0x1234, 1);
+    assert!(!b.holds());
+}
+
+#[test]
+fn sole_registration_checks_every_word_of_the_table() {
+    let space = space();
+    let mut slots: alloc::vec::Vec<_> = (0..MONITOR_SLOTS)
+        .map(|_| MonitorSlot::new(space.clone(), 3).unwrap())
+        .collect();
+    let last = slots.pop().unwrap();
+    slots.truncate(1);
+    assert!(!last.is_sole_registration());
+    assert!(!slots[0].is_sole_registration());
+    drop(slots);
+    assert!(last.is_sole_registration());
+    let raw = space.monitor().register(3).unwrap();
+    assert!(!last.is_sole_registration());
+    space.monitor().release(raw);
+    assert!(last.is_sole_registration());
+}
+
+#[test]
 fn shared_mode_survives_releasing_all_slots() {
     let m = ExclusiveMonitor::new();
     assert!(!m.is_shared());

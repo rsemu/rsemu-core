@@ -774,6 +774,30 @@ impl MonitorSlot {
         self.space.monitor().clear(self.id);
     }
 
+    /// Whether this is the only registration in its address space.
+    ///
+    /// Unlike [`ExclusiveMonitor::is_shared`], this can become true again
+    /// after a sibling detaches. It counts registrations even if no core
+    /// has a reservation. Calling this never changes the monitor's store
+    /// guards or the reservations themselves.
+    ///
+    /// Check at a scheduling boundary where registrations are stable.
+    /// The words are read separately. The caller must keep registration
+    /// changes synchronized with runs that depend on this answer, just
+    /// as when starting a second CPU for the first time. This says
+    /// nothing about writers that do not register with the monitor.
+    #[inline]
+    #[must_use]
+    pub fn is_sole_registration(&self) -> bool {
+        let (index, bit) = split(self.id.slot);
+        self.space
+            .monitor()
+            .claimed
+            .iter()
+            .enumerate()
+            .all(|(i, word)| word.load(Ordering::Acquire) == if i == index { bit } else { 0 })
+    }
+
     /// The registration itself.
     #[must_use]
     pub fn id(&self) -> MonitorId {
