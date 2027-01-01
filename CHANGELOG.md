@@ -10,6 +10,15 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.21](https://github.com/rsemu/rsemu-core/compare/v0.2.20...v0.2.21) - 2027-01-01
+
+### Added
+
+- sample read-only device diagnostics at a machine safe point
+
+### Other
+
+- batch dirty RAM marks by bitmap word and count set bits directly
 ## [0.2.20](https://github.com/rsemu/rsemu-core/compare/v0.2.19...v0.2.20) - 2027-01-01
 
 ### Added
